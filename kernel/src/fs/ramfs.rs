@@ -269,7 +269,7 @@ impl Inode for RamDir {
             }),
             InodeKind::Directory => RamDir::new(&self.shared, self.this.clone()),
             // Device nodes live in devfs.
-            InodeKind::CharDevice => return Err(Errno::EINVAL),
+            InodeKind::CharDevice | InodeKind::Socket => return Err(Errno::EINVAL),
         };
         entries.insert(name.to_string(), inode.clone());
         Ok(inode)

@@ -35,6 +35,7 @@ run inside QEMU. The current codebase includes:
 - PCI enumeration (buses behind bridges, BARs, capabilities) with a
   driver-matching layer; `lspci` and `/proc/pci`
 - DMA buffers and MSI interrupts for drivers
+- QEMU E1000 Ethernet, DHCPv4, UDP sockets, DNS lookup, and userspace `ping`
 - Sound: Intel HD Audio and AC'97 drivers behind `/dev/dsp` (the OSS
   interface), with sample-rate conversion, and `play` for WAV files
 - `/dev/fb0` for programs, and `badapple`, which plays Bad Apple!! in
@@ -65,7 +66,8 @@ grows.
 - [ ] Syscalls
 - [ ] Processes
 - [ ] Filesystem
-- [ ] Networking
+- [x] IPv4 networking on QEMU E1000
+- [ ] TCP and additional network devices
 - [ ] Better hardware support
 - [ ] Rewrite the build system for fun
 - [ ] ...whatever madness comes next
@@ -184,6 +186,8 @@ make clippy        # Run Clippy with warnings denied
 make test          # All tests below plus the fault tests, on BIOS and UEFI
 make user-test     # Ring-3 tests: a test program runs as init (PID 1)
 make sound-test    # Play tones on AC'97 and HD Audio cards and check QEMU's recording
+make net-test      # BIOS and UEFI IPv4, DHCP, and ping timeout checks
+make net-peer-test # Also verify hostname ping against a private DNS fixture
 make fb-test       # Draw on /dev/fb0 and check QEMU screendumps, pixel for pixel
 make badapple-test # Play a short test clip and check its last frame and its sound
 make host-test     # Host tests (tools/host-tests): kernel and userspace code built for the host
@@ -214,6 +218,30 @@ with `CMDLINE`, for example `make run-debug CMDLINE="loglevel=debug"`; the
 kernel shows them in `/proc/cmdline`. See `kernel/src/fs/mod.rs` and
 `kernel/src/cmdline.rs` for the details.
 
+## Networking
+
+The default configuration uses DHCP on a QEMU Intel E1000 NIC. The toggle
+in `make menuconfig` is **Drivers → Intel E1000 networking**. The shell starts
+while the DHCP client acquires a lease. Read `/proc/netcfg` to see the link
+state, address, gateway, nameservers, and packet counters.
+
+```sh
+make run-debug QEMU_ARGS="-nic user,model=e1000"
+```
+
+At the SAEOS prompt, try `ping -c 3 10.0.2.2` to reach QEMU's virtual gateway.
+`ping -c 3 example.com` also resolves the hostname and tries the resulting
+IPv4 address. QEMU user networking reliably answers gateway pings. External
+ICMP depends on the host configuration. Hostname resolution uses UDP DNS
+and requires the guest CPU to expose RDRAND for `/dev/urandom`.
+
+Boot options are `net=off`, the default `net=dhcp`, and
+`net=static net.addr=10.0.2.15/24 net.gateway=10.0.2.2`. A static gateway
+is optional for local traffic. `net.dns=10.0.2.3` overrides DHCP DNS and
+accepts up to two comma-separated IPv4 addresses. With no configured
+resolver, use a numeric destination. The first driver targets the
+emulated 82540EM device.
+
 ## Debugging
 
 Panics and CPU exceptions print a backtrace. Resolve it to functions and
@@ -234,7 +262,9 @@ make gdb       # source-level: breaks at kernel_main_bios
 `make debug-uefi` / `make gdb-uefi` work the same way at the assembly level
 (the UEFI build's debug info is PDB, which GDB cannot read); `ksym [addr]`
 in that session resolves addresses to source. The shell's `dmesg` shows the
-kernel log, and `loglevel debug` enables debug tracing at runtime.
+kernel log, and `loglevel debug` enables debug diagnostics at runtime. Use
+`loglevel trace` in the kernel shell or `CMDLINE="loglevel=trace"` to include
+frequent events such as scheduler timer sleeps.
 
 ## Project layout
 

@@ -1,7 +1,7 @@
 [module]
 id = "kernel.drivers"
 name = "Drivers"
-description = "Console, input and display driver options."
+description = "Console, input, display and Ethernet driver options."
 
 [[option]]
 id = "serial"
@@ -42,3 +42,11 @@ type = "bool"
 default = true
 feature = "bochs-vbe"
 help = "Drive the Bochs/QEMU standard VGA (-vga std) in graphics mode for /dev/fb0 on BIOS boots. UEFI boots use the firmware's GOP framebuffer."
+
+[[option]]
+id = "e1000"
+name = "Intel E1000 networking"
+type = "bool"
+default = true
+feature = "e1000"
+help = "Enable the QEMU 82540EM driver and IPv4 networking. Uses procfs for interface and resolver configuration."

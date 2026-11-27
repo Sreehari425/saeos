@@ -21,6 +21,8 @@ pub mod klog;
 mod fault_tests;
 pub mod klog_ring;
 pub mod mm;
+#[cfg(feature = "e1000")]
+pub mod net;
 pub mod process;
 pub mod scheduler;
 #[cfg(feature = "kernel-shell")]
@@ -340,6 +342,8 @@ pub fn kernel_main_high(handoff: Handoff) -> ! {
     #[cfg(feature = "serial")]
     drivers::serial::enable_receive_interrupts();
     scheduler::init();
+    #[cfg(feature = "e1000")]
+    net::start();
     println!("[OK] Scheduler initialized; starting the first task.\n");
 
     // 5. Start the scheduler. The shell is now a kernel task and the idle

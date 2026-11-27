@@ -1,6 +1,6 @@
 //! Kernel log: everything printed to the serial port or console is kept in
 //! a 64 KiB ring (`dmesg` in the shell), and the leveled macros
-//! (`kerror!`, `kwarn!`, `kinfo!`, `kdebug!`) add a runtime threshold.
+//! (`kerror!` through `ktrace!`) add a runtime threshold.
 //!
 //! The ring never allocates and sits behind an `IrqSpinMutex`, so interrupt
 //! handlers and the fatal path (which steals the lock) may log.
@@ -23,6 +23,7 @@ pub enum Level {
     Warn = 1,
     Info = 2,
     Debug = 3,
+    Trace = 4,
 }
 
 impl Level {
@@ -32,6 +33,7 @@ impl Level {
             Level::Warn => "[WRN]",
             Level::Info => "[INF]",
             Level::Debug => "[DBG]",
+            Level::Trace => "[TRC]",
         }
     }
 
@@ -41,6 +43,7 @@ impl Level {
             "warn" => Some(Level::Warn),
             "info" => Some(Level::Info),
             "debug" => Some(Level::Debug),
+            "trace" => Some(Level::Trace),
             _ => None,
         }
     }
@@ -58,7 +61,8 @@ pub fn level() -> Level {
         0 => Level::Error,
         1 => Level::Warn,
         2 => Level::Info,
-        _ => Level::Debug,
+        3 => Level::Debug,
+        _ => Level::Trace,
     }
 }
 
@@ -127,4 +131,9 @@ macro_rules! kinfo {
 #[macro_export]
 macro_rules! kdebug {
     ($($arg:tt)*) => ($crate::klog::log($crate::klog::Level::Debug, format_args!($($arg)*)));
+}
+
+#[macro_export]
+macro_rules! ktrace {
+    ($($arg:tt)*) => ($crate::klog::log($crate::klog::Level::Trace, format_args!($($arg)*)));
 }

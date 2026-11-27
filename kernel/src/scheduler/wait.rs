@@ -25,7 +25,8 @@ pub fn sleep_until(deadline: u64) {
         let next = scheduler.current().expect("sleep has no idle task");
         dispatch_for(scheduler, current, next)
     });
-    scheduler_debug(format_args!("task blocked until tick {}", deadline));
+    // Periodic work such as NIC polling can sleep hundreds of times a second.
+    crate::ktrace!("[SCHED] task blocked until tick {deadline}");
     switch_dispatch(dispatch, interrupts_were_enabled)
 }
 

@@ -58,6 +58,7 @@ BIOS_TEST_IMAGE := ./scripts/runner-bios-x86_64.sh target/$(BIOS_TARGET)/debug/$
 UEFI_TEST_IMAGE := ./scripts/runner-uefi-x86_64.sh target/$(UEFI_TARGET)/debug/$(KERNEL).efi $(ACCEL_ARGS)
 
 .PHONY: check-std-lock userspace initramfs initramfs-test all bios uefi asm asm-bios asm-uefi run run-uefi run-debug run-uefi-debug debug debug-uefi gdb gdb-uefi symbolize check menuconfig defconfig tinyconfig olddefconfig savedefconfig
+.PHONY: net-test net-peer-test
 .PHONY: headers_check headers_install clean distclean mrproper nix-gc fmt-check clippy host-test kani kani-mapping verus-check lean-check verify mm-test miri mm-stress mm-stress-uefi mm-guard-test fault-test panic-lock-test boot-test user-test sound-test fb-test badapple-test badapple-data iso iso-test test help
 
 all: bios
@@ -68,7 +69,7 @@ all: bios
 # whose entry point is in its executable segment.
 USER_PROGRAMS := hello usertest init sh coreutils
 # The executables they produce (checked, and installed by initramfs.toml).
-USER_BINARIES := hello usertest init sh ls cat echo mkdir rm mv stat true false lspci sleep play fbinfo fbtest badapple
+USER_BINARIES := hello usertest init sh ls cat echo mkdir rm mv stat true false lspci sleep play fbinfo fbtest badapple ping
 USER_TARGET := userspace/x86_64-saeos.json
 USER_BUILD = cargo build --release -Zjson-target-spec \
 	-Zbuild-std=core,alloc -Zbuild-std-features=compiler-builtins-mem \
@@ -200,7 +201,7 @@ miri:
 
 # Host tests plus every QEMU test on both boot paths; each run ends with the
 # kernel's own verdict through isa-debug-exit.
-test: host-test miri boot-test user-test sound-test fb-test badapple-test iso-test mm-guard-test fault-test panic-lock-test
+test: host-test miri boot-test user-test net-peer-test sound-test fb-test badapple-test iso-test mm-guard-test fault-test panic-lock-test
 
 # Each target boots twice: on QEMU's default CPU, and with -cpu max, where
 # SMEP/SMAP exist and the user-memory test checks they are enforced.
@@ -254,6 +255,38 @@ define user_tests
 	CMDLINE='init=/test/bin/usertest -- shell' QEMU_TEST_EXPECT="usertest: shell PASS" $(USER_TEST_RUN) $(1) -m 2G
 	CMDLINE='init=/bin/sh saeos.test.exit=5' QEMU_TEST_INPUT_AFTER='saeos:/$$ ' QEMU_TEST_KEYS='$(SHELL_KEYS)' QEMU_TEST_EXPECT="$$(printf '^typed-ok$$\n^/etc$$')" $(USER_TEST_RUN) $(1) -m 2G
 endef
+
+# IPv4 client regressions use the emulated 82540EM and an isolated user network.
+NET_NIC := -device e1000,netdev=saenet,mac=52:54:00:12:34:56
+NET_USER := -netdev user,id=saenet,restrict=on,ipv6=off $(NET_NIC)
+# Slirp omits the gateway and DNS options when restrict=on.
+NET_DHCP := -netdev user,id=saenet,ipv6=off $(NET_NIC)
+NET_STATIC := net=static net.addr=10.0.2.15/24 net.gateway=10.0.2.2
+NET_INIT := init=/test/bin/usertest -- net
+NET_EXPECT := usertest: net PASS
+
+define net_tests
+	CMDLINE='$(NET_STATIC) $(NET_INIT) static' QEMU_TEST_EXPECT="$$(printf '3 packets transmitted, 3 received\n$(NET_EXPECT)')" $(USER_TEST_RUN) $(1) -m 2G $(NET_USER)
+	CMDLINE='$(NET_INIT) dhcp' QEMU_TEST_EXPECT="$$(printf '3 packets transmitted, 3 received\n$(NET_EXPECT)')" $(USER_TEST_RUN) $(1) -m 2G $(NET_DHCP)
+	CMDLINE='$(NET_STATIC) $(NET_INIT) timeout' QEMU_TEST_EXPECT="$$(printf '1 packets transmitted, 0 received\n$(NET_EXPECT)')" $(USER_TEST_RUN) $(1) -m 2G $(NET_USER)
+endef
+
+net-test: initramfs-test
+	cargo build -p $(KERNEL) --target $(BIOS_TARGET) --features $(BIOS_TEST_FEATURES),user-test,e1000
+	$(call net_tests,$(BIOS_TEST_IMAGE))
+	cargo build -p $(KERNEL) --target $(UEFI_TARGET) --features $(UEFI_TEST_FEATURES),user-test,e1000
+	$(call net_tests,$(UEFI_TEST_IMAGE))
+
+# The DNS fixture uses a private inherited socket, with no external resolver.
+define net_peer_test
+	CMDLINE='net=static net.addr=192.0.2.15/24 net.dns=192.0.2.53 $(NET_INIT) hostname' \
+	    QEMU_TEST_TIMEOUT=25 QEMU_TEST_EXPECT="$$(printf 'PING ping[.]test [(]192[.]0[.]2[.]2[)]\n1 packets transmitted, 1 received\n$(NET_EXPECT)')" \
+	    INITRAMFS=$(INITRAMFS_TEST_IMAGE) python3 ./scripts/net-peer.py ./scripts/run-qemu-test.sh $(1) -m 2G -cpu max
+endef
+
+net-peer-test: net-test
+	$(call net_peer_test,$(BIOS_TEST_IMAGE))
+	$(call net_peer_test,$(UEFI_TEST_IMAGE))
 
 # Sound: usertest plays tones on each sound card while QEMU records what
 # the card outputs; check-wav.py then requires each tone, in order, at its

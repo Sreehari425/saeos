@@ -54,6 +54,7 @@ fn main(args: Args) -> i32 {
         Some(b"shell") => shell(),
         Some(b"sound") => sound(),
         Some(b"fb") => fb(args.get(2)),
+        Some(b"net") => networking(args.get(2)),
         Some(b"ud") => {
             say(b"usertest: executing ud2\n");
             unsafe { core::arch::asm!("ud2", options(nomem, nostack)) };
@@ -1064,5 +1065,60 @@ fn fb(expected: Option<&[u8]>) -> ! {
     println!("usertest: fb released");
     time::sleep(1500 * time::NANOS_PER_MILLISECOND);
     println!("usertest: fb PASS");
+    exit(0)
+}
+
+/// Bring-up tests boot as PID 1 and exercise the installed ping binary.
+fn networking(mode: Option<&[u8]>) -> ! {
+    use libsaeos::time;
+
+    let (expected_address, target, count, expected_exit) = match mode {
+        Some(b"static" | b"dhcp") => ("address 10.0.2.15/24", "10.0.2.2", "3", 0),
+        Some(b"timeout") => ("address 10.0.2.15/24", "10.0.2.254", "1", 1),
+        Some(b"hostname") => ("address 192.0.2.15/24", "ping.test", "1", 0),
+        _ => fail(123, b"invalid networking test mode"),
+    };
+    let deadline = time::now().saturating_add(8 * time::NANOS_PER_SECOND);
+    let config = loop {
+        let config = fs::read_to_string("/proc/netcfg").unwrap_or_default();
+        if config.lines().any(|line| line == "link up")
+            && config.lines().any(|line| line == expected_address)
+        {
+            break config;
+        }
+        if time::now() >= deadline {
+            println!("{config}");
+            fail(125, b"interface not configured");
+        }
+        time::sleep(20 * time::NANOS_PER_MILLISECOND);
+    };
+    if mode == Some(b"dhcp")
+        && !["mode dhcp", "gateway 10.0.2.2", "nameserver 10.0.2.3"]
+            .iter()
+            .all(|wanted| config.lines().any(|line| line == *wanted))
+    {
+        println!("{config}");
+        fail(126, b"DHCP lease settings");
+    }
+    // QEMU's E1000 gates receive for one virtual second after RCTL setup, even
+    // when the PHY reports link up. Start the user's timeout after bring-up.
+    if mode != Some(b"dhcp") {
+        time::sleep(1100 * time::NANOS_PER_MILLISECOND);
+    }
+    match process::fork() {
+        Ok(process::Fork::Child) => {
+            let error = process::exec_inherit("/bin/ping", &["ping", "-c", count, target]);
+            eprintln!("usertest: exec ping: {error}");
+            process::exit(127);
+        }
+        Ok(process::Fork::Parent(pid)) => {
+            if process::wait(Some(pid)).map(|(_, status)| status.code()) != Ok(Some(expected_exit))
+            {
+                fail(128, b"ping exit status");
+            }
+        }
+        Err(_) => fail(129, b"fork for ping"),
+    }
+    say(b"usertest: net PASS\n");
     exit(0)
 }

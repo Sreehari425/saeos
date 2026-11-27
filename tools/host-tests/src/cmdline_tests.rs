@@ -72,6 +72,7 @@ fn log_levels_accept_names_and_linux_numbers() {
         ("error", Some("error")),
         ("warn", Some("warn")),
         ("debug", Some("debug")),
+        ("trace", Some("trace")),
         ("0", Some("error")),
         ("4", Some("error")),
         ("5", Some("warn")),

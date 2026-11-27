@@ -35,6 +35,7 @@ fn kind_label(kind: InodeKind) -> &'static str {
         InodeKind::File => "file",
         InodeKind::Directory => "dir",
         InodeKind::CharDevice => "chardev",
+        InodeKind::Socket => "socket",
     }
 }
 

@@ -14,6 +14,8 @@
 
 pub mod abi;
 pub mod memory;
+#[cfg(all(feature = "e1000", not(host_model)))]
+mod net;
 pub mod numbers;
 pub mod time;
 
@@ -131,6 +133,14 @@ pub fn dispatch<M: UserMemory>(context: &Context<M>, number: u64, args: [u64; 6]
         BRK => Ok(memory::brk(context.process, a0)),
         IOCTL => ioctl(context, a0, a1, a2),
         ARCH_PRCTL => memory::arch_prctl(context, a0, a1),
+        #[cfg(all(feature = "e1000", not(host_model)))]
+        SOCKET => net::socket(context, a0, a1, a2),
+        #[cfg(all(feature = "e1000", not(host_model)))]
+        BIND => net::bind(context, a0, a1, a2),
+        #[cfg(all(feature = "e1000", not(host_model)))]
+        SENDTO => net::sendto(context, args),
+        #[cfg(all(feature = "e1000", not(host_model)))]
+        RECVFROM => net::recvfrom(context, args),
         GETPID => Ok(context.process.getpid()),
         GETPPID => Ok(context.process.getppid()),
         DUP => fd(a0).and_then(|fd| context.files.dup(fd).map(u64::from)),

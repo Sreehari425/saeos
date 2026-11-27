@@ -19,6 +19,7 @@ pub enum InodeKind {
     File,
     Directory,
     CharDevice,
+    Socket,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

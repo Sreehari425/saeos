@@ -44,6 +44,12 @@ mod kernel {
 
     /// Drivers, tried in order; the first that matches claims a device.
     static DRIVERS: &[PciDriver] = &[
+        #[cfg(feature = "e1000")]
+        PciDriver {
+            name: "e1000",
+            matches: crate::drivers::e1000::matches,
+            probe: crate::drivers::e1000::probe,
+        },
         #[cfg(feature = "ac97")]
         PciDriver {
             name: "ac97",

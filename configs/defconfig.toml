@@ -23,6 +23,7 @@ framebuffer = true
 vga_text = true
 keyboard = true
 bochs_vbe = true
+e1000 = true
 
 [kernel.arch.x86_64]
 apic = true

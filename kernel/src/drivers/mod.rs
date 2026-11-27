@@ -3,6 +3,8 @@ pub mod ac97;
 #[cfg(feature = "bochs-vbe")]
 pub mod bochs_vbe;
 pub mod console;
+#[cfg(feature = "e1000")]
+pub mod e1000;
 pub mod fb;
 pub mod font;
 #[cfg(feature = "framebuffer")]

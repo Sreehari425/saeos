@@ -108,3 +108,12 @@ pub use task::*;
 #[path = "../../../kernel/src/process.rs"]
 mod process;
 pub use process::*;
+
+#[path = "../../../userspace/libsaeos/src/net/dns.rs"]
+mod dns_wire;
+#[path = "../../../kernel/src/net/mod.rs"]
+mod net;
+#[cfg(test)]
+mod net_tests;
+#[path = "../../../userspace/libsaeos/src/net/probe.rs"]
+mod ping_probe;

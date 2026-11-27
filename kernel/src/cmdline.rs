@@ -15,7 +15,7 @@
 //!
 //! | parameter         | effect                                            |
 //! |-------------------|---------------------------------------------------|
-//! | `loglevel=LEVEL`  | log threshold: `error`/`warn`/`info`/`debug`, or Linux's 0-8 |
+//! | `loglevel=LEVEL`  | log threshold: `error`/`warn`/`info`/`debug`/`trace`, or Linux-style numbers |
 //! | `quiet`           | same as `loglevel=warn`                           |
 //! | `init=PATH`       | the program PID 1 runs (`kernel/src/init.rs`) |
 //! | `saeos.kshell`    | run the in-kernel debug shell instead of userspace init |
@@ -130,15 +130,15 @@ impl<'a> Params<'a> {
     }
 }
 
-/// Normalize a `loglevel=` value to a level name: names pass through, and
-/// Linux's numbers map to the nearest level (console messages more
-/// important than N are shown: 4 shows errors, 5 warnings, 7 info, 8 all).
+/// Normalize a `loglevel=` value to a level name. Linux-style numbers map
+/// from `error` through `debug`. `trace` requires the explicit level name.
 pub fn level_name(value: &str) -> Option<&'static str> {
     match value {
         "error" => Some("error"),
         "warn" => Some("warn"),
         "info" => Some("info"),
         "debug" => Some("debug"),
+        "trace" => Some("trace"),
         number => Some(match number.parse::<u8>().ok()? {
             0..=4 => "error",
             5..=6 => "warn",
@@ -149,7 +149,16 @@ pub fn level_name(value: &str) -> Option<&'static str> {
 }
 
 /// The parameters the kernel itself understands.
-pub const KNOWN: &[&str] = &["loglevel", "quiet", "init", "saeos.kshell"];
+pub const KNOWN: &[&str] = &[
+    "loglevel",
+    "quiet",
+    "init",
+    "saeos.kshell",
+    "net",
+    "net.addr",
+    "net.gateway",
+    "net.dns",
+];
 
 #[cfg(not(host_model))]
 mod kernel {

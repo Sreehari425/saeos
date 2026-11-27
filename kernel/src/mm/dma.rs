@@ -158,6 +158,12 @@ mod kernel {
             self.len == 0
         }
 
+        /// Raw CPU address for volatile access to device-shared fields.
+        /// The caller is responsible for synchronization and descriptor ownership.
+        pub fn as_ptr(&self) -> *mut u8 {
+            self.pointer()
+        }
+
         pub fn as_slice(&self) -> &[u8] {
             unsafe { core::slice::from_raw_parts(self.pointer(), self.len) }
         }

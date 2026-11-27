@@ -45,7 +45,7 @@ pub fn execute(cmd: &str) {
             println!("  ls [path] / cat / stat / mkdir / rm <path> - Files");
             println!("  write <path> <text> - Create or replace a file");
             println!("  dmesg   - Show the kernel log");
-            println!("  loglevel [error|warn|info|debug] - Show or set the log threshold");
+            println!("  loglevel [error|warn|info|debug|trace] - Show or set the log threshold");
             println!("  <text>  - Echoes your input back to the screen");
         }
         "clear" => {
@@ -59,7 +59,7 @@ pub fn execute(cmd: &str) {
                     crate::klog::set_level(level);
                     println!("loglevel={:?}", level);
                 }
-                None => println!("Usage: loglevel [error|warn|info|debug]"),
+                None => println!("Usage: loglevel [error|warn|info|debug|trace]"),
             }
         }
         "tasks" => {

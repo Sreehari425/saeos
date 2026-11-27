@@ -3,5 +3,6 @@
 // than the kernel, independent of the target triple.
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(host_model)");
+    println!(r#"cargo::rustc-check-cfg=cfg(feature, values("e1000"))"#);
     println!("cargo::rustc-cfg=host_model");
 }

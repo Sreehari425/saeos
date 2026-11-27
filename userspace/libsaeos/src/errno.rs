@@ -28,6 +28,16 @@ impl Errno {
     pub const ENAMETOOLONG: Self = Self(36);
     pub const ENOSYS: Self = Self(38);
     pub const ENOTEMPTY: Self = Self(39);
+    pub const EAGAIN: Self = Self(11);
+    pub const ENOTSOCK: Self = Self(88);
+    pub const EMSGSIZE: Self = Self(90);
+    pub const EPROTONOSUPPORT: Self = Self(93);
+    pub const EOPNOTSUPP: Self = Self(95);
+    pub const EAFNOSUPPORT: Self = Self(97);
+    pub const EADDRINUSE: Self = Self(98);
+    pub const EADDRNOTAVAIL: Self = Self(99);
+    pub const ENETUNREACH: Self = Self(101);
+    pub const ENOBUFS: Self = Self(105);
 
     pub const fn name(self) -> &'static str {
         match self.0 {
@@ -53,6 +63,16 @@ impl Errno {
             36 => "ENAMETOOLONG",
             38 => "ENOSYS",
             39 => "ENOTEMPTY",
+            11 => "EAGAIN",
+            88 => "ENOTSOCK",
+            90 => "EMSGSIZE",
+            93 => "EPROTONOSUPPORT",
+            95 => "EOPNOTSUPP",
+            97 => "EAFNOSUPPORT",
+            98 => "EADDRINUSE",
+            99 => "EADDRNOTAVAIL",
+            101 => "ENETUNREACH",
+            105 => "ENOBUFS",
             _ => "E?",
         }
     }
@@ -82,6 +102,16 @@ impl Errno {
             36 => "File name too long",
             38 => "Function not implemented",
             39 => "Directory not empty",
+            11 => "Resource temporarily unavailable",
+            88 => "Socket operation on non-socket",
+            90 => "Message too long",
+            93 => "Protocol not supported",
+            95 => "Operation not supported",
+            97 => "Address family not supported",
+            98 => "Address already in use",
+            99 => "Cannot assign requested address",
+            101 => "Network is unreachable",
+            105 => "No buffer space available",
             _ => "Unknown error",
         }
     }
