@@ -225,8 +225,13 @@ in `make menuconfig` is **Drivers → Intel E1000 networking**. The shell starts
 while the DHCP client acquires a lease. Read `/proc/netcfg` to see the link
 state, address, gateway, nameservers, and packet counters.
 
+
 ```sh
+# Software emulation
 make run-debug KVM=false QEMU_ARGS="-cpu max -nic user,model=e1000"
+
+# Hardware acceleration, with RDRAND exposed by the host
+make run-debug KVM=true QEMU_ARGS="-cpu host -nic user,model=e1000"
 ```
 
 At the SAEOS prompt, try `ping -c 3 10.0.2.2` to reach QEMU's virtual gateway.
