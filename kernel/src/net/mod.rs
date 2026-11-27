@@ -6,20 +6,36 @@ pub mod socket;
 pub mod stack;
 pub mod wire;
 
+/// A single Ethernet adapter owned by the network worker after boot.
+#[cfg(not(host_model))]
+pub trait EthernetDevice: Send {
+    fn mac(&self) -> wire::Mac;
+    fn link_up(&self) -> bool;
+
+    /// Try to receive one frame with its FCS stripped. Return `None` when
+    /// no frame is ready, or `Some(0)` after consuming a discarded frame.
+    fn receive(&mut self, out: &mut [u8; wire::MAX_FRAME]) -> Option<usize>;
+
+    /// Copy a frame for transmission, including padding/FCS as required by
+    /// the adapter. Return `false` if the frame must be retried. Never block.
+    fn transmit(&mut self, frame: &[u8]) -> bool;
+}
+
 #[cfg(not(host_model))]
 mod runtime {
+    use super::EthernetDevice;
     use super::config::{Mode, Settings};
     use super::socket::{Kind, Socket};
     use super::stack::Stack;
     use super::wire::MAX_FRAME;
-    use crate::drivers::e1000::Device;
     use crate::fs::errno::{Errno, FsResult};
     use crate::sync::IrqSpinMutex;
+    use alloc::boxed::Box;
     use alloc::sync::Arc;
     use alloc::vec::Vec;
     use core::net::SocketAddrV4;
 
-    static DEVICE: IrqSpinMutex<Option<Device>> = IrqSpinMutex::new(None);
+    static DEVICE: IrqSpinMutex<Option<Box<dyn EthernetDevice>>> = IrqSpinMutex::new(None);
     static STACK: IrqSpinMutex<Option<Stack>> = IrqSpinMutex::new(None);
     const NS_PER_MS: u64 = 1_000_000;
     const POLL_MS: u64 = 10;
@@ -28,12 +44,19 @@ mod runtime {
         crate::time::now_ns() / NS_PER_MS
     }
 
-    pub fn present() -> bool {
-        DEVICE.lock().is_some()
-    }
-
-    pub fn install(device: Device) {
-        *DEVICE.lock() = Some(device);
+    /// Called by NIC probes during PCI discovery. Initialization runs only
+    /// while networking is enabled and the adapter slot is empty.
+    pub fn attach<D: EthernetDevice + 'static>(
+        initialize: impl FnOnce() -> Result<D, &'static str>,
+    ) -> Result<(), &'static str> {
+        if !matches!(Settings::parse(&crate::cmdline::params()), Ok(settings) if settings.mode != Mode::Off)
+            || DEVICE.lock().is_some()
+        {
+            return Ok(());
+        }
+        let device = initialize()?;
+        *DEVICE.lock() = Some(Box::new(device));
+        Ok(())
     }
 
     pub fn start() {
@@ -66,8 +89,8 @@ mod runtime {
     }
 
     fn run() -> ! {
-        // Probe runs only during boot. The worker owns the live DMA rings
-        // thereafter and releases the stack lock between frames.
+        // Probe runs only during boot. The worker owns the adapter thereafter
+        // and releases the stack lock between frames.
         let mut device = DEVICE.lock().take().expect("network worker requires a NIC");
         let mut buffer = [0; MAX_FRAME];
         loop {
@@ -85,7 +108,7 @@ mod runtime {
                     break;
                 };
                 if let Some(stack) = STACK.lock().as_mut() {
-                    stack.receive(&buffer[..length], time);
+                    stack.receive(buffer.get(..length).unwrap_or_default(), time);
                 }
             }
             if let Some(stack) = STACK.lock().as_mut() {
@@ -138,4 +161,4 @@ mod runtime {
 }
 
 #[cfg(not(host_model))]
-pub use runtime::{bind, install, open, present, send, start, status};
+pub use runtime::{attach, bind, open, send, start, status};

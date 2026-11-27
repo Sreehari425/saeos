@@ -98,7 +98,7 @@ pub fn init(boot_info: &BootInfo) {
             ("fb", generator(crate::drivers::fb::proc_text)),
             ("pci", generator(crate::drivers::pci::proc_text)),
             ("sound", generator(crate::sound::proc_text)),
-            #[cfg(feature = "e1000")]
+            #[cfg(feature = "net")]
             ("netcfg", generator(crate::net::status)),
         ]),
     );

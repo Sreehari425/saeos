@@ -21,7 +21,7 @@ pub mod klog;
 mod fault_tests;
 pub mod klog_ring;
 pub mod mm;
-#[cfg(feature = "e1000")]
+#[cfg(feature = "net")]
 pub mod net;
 pub mod process;
 pub mod scheduler;
@@ -342,7 +342,7 @@ pub fn kernel_main_high(handoff: Handoff) -> ! {
     #[cfg(feature = "serial")]
     drivers::serial::enable_receive_interrupts();
     scheduler::init();
-    #[cfg(feature = "e1000")]
+    #[cfg(feature = "net")]
     net::start();
     println!("[OK] Scheduler initialized; starting the first task.\n");
 

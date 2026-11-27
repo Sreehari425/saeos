@@ -2,6 +2,7 @@
 
 use crate::drivers::pci::{self, Enable, MappedBar, device::PciDevice};
 use crate::mm::dma::{DmaBuffer, DmaConstraints};
+use crate::net::EthernetDevice;
 use crate::net::wire::{MAX_FRAME, Mac};
 use core::ptr::{read_volatile, write_volatile};
 
@@ -23,7 +24,7 @@ const DESC: usize = 16;
 const BUFFER: usize = 2048;
 const DD: u8 = 1;
 
-pub struct Device {
+struct Device {
     base: u64,
     mac: Mac,
     rx: DmaBuffer,
@@ -49,12 +50,10 @@ pub fn matches(device: &PciDevice) -> bool {
 }
 
 pub fn probe(device: &PciDevice) -> Result<(), &'static str> {
-    use crate::net::config::{Mode, Settings};
-    if !matches!(Settings::parse(&crate::cmdline::params()), Ok(settings) if settings.mode != Mode::Off)
-        || crate::net::present()
-    {
-        return Ok(());
-    }
+    crate::net::attach(|| initialize(device))
+}
+
+fn initialize(device: &PciDevice) -> Result<Device, &'static str> {
     let MappedBar::Memory {
         address: base,
         size,
@@ -138,8 +137,7 @@ pub fn probe(device: &PciDevice) -> Result<(), &'static str> {
     write(base, TCTL, (1 << 1) | (1 << 3) | (16 << 4) | (64 << 12));
     // 2048-byte buffers, broadcast accepted, strip the Ethernet CRC.
     write(base, RCTL, (1 << 1) | (1 << 15) | (1 << 26));
-    crate::net::install(nic);
-    Ok(())
+    Ok(nic)
 }
 
 impl Device {
@@ -150,17 +148,19 @@ impl Device {
         write(self.base, register + 8, buffer.len() as u32);
         write(self.base, register + 0x10, 0);
     }
+}
 
-    pub fn mac(&self) -> Mac {
+impl EthernetDevice for Device {
+    fn mac(&self) -> Mac {
         self.mac
     }
 
-    pub fn link_up(&self) -> bool {
+    fn link_up(&self) -> bool {
         read(self.base, STATUS) & 2 != 0
     }
 
     /// Poll one descriptor. A discarded frame is reported as a length of zero.
-    pub fn receive(&mut self, out: &mut [u8; MAX_FRAME]) -> Option<usize> {
+    fn receive(&mut self, out: &mut [u8; MAX_FRAME]) -> Option<usize> {
         let index = self.rx_next;
         // The descriptor fields are DMA memory and are accessed only through raw
         // pointers. DD transfers ownership of the descriptor and packet to the CPU.
@@ -197,7 +197,7 @@ impl Device {
         Some(copied)
     }
 
-    pub fn transmit(&mut self, frame: &[u8]) -> bool {
+    fn transmit(&mut self, frame: &[u8]) -> bool {
         if !(14..=MAX_FRAME).contains(&frame.len()) {
             return false;
         }

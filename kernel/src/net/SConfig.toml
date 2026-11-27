@@ -1,0 +1,12 @@
+[module]
+id = "kernel.net"
+name = "Networking"
+description = "The shared IPv4 stack and userspace sockets."
+
+[[option]]
+id = "ipv4"
+name = "Standalone IPv4 stack"
+type = "bool"
+default = false
+feature = "net"
+help = "Compile the IPv4 stack without selecting an Ethernet driver. Ethernet driver features enable the stack automatically."

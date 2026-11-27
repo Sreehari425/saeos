@@ -9,6 +9,7 @@ children = [
     "src/time/SConfig.toml",
     "src/mm/SConfig.toml",
     "src/drivers/SConfig.toml",
+    "src/net/SConfig.toml",
     "src/arch/x86_64/SConfig.toml",
     "src/sound/SConfig.toml",
     "src/fs/SConfig.toml",
