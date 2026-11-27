@@ -117,3 +117,9 @@ mod net;
 mod net_tests;
 #[path = "../../../userspace/libsaeos/src/net/probe.rs"]
 mod ping_probe;
+
+#[cfg(test)]
+#[path = "../../../userspace/coreutils/src/http.rs"]
+mod http;
+#[cfg(test)]
+mod http_tests;

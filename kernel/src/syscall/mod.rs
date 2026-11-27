@@ -141,6 +141,16 @@ pub fn dispatch<M: UserMemory>(context: &Context<M>, number: u64, args: [u64; 6]
         SENDTO => net::sendto(context, args),
         #[cfg(all(feature = "net", not(host_model)))]
         RECVFROM => net::recvfrom(context, args),
+        #[cfg(all(feature = "net", not(host_model)))]
+        CONNECT => net::connect(context, a0, a1, a2),
+        #[cfg(all(feature = "net", not(host_model)))]
+        LISTEN => net::listen(context, a0, a1),
+        #[cfg(all(feature = "net", not(host_model)))]
+        ACCEPT => net::accept(context, a0, a1, a2, 0),
+        #[cfg(all(feature = "net", not(host_model)))]
+        ACCEPT4 => net::accept(context, a0, a1, a2, a3),
+        #[cfg(all(feature = "net", not(host_model)))]
+        SHUTDOWN => net::shutdown(context, a0, a1),
         GETPID => Ok(context.process.getpid()),
         GETPPID => Ok(context.process.getppid()),
         DUP => fd(a0).and_then(|fd| context.files.dup(fd).map(u64::from)),
@@ -309,6 +319,10 @@ fn read<M: UserMemory>(
         .min(MAX_TRANSFER);
     // Check the destination first, so a bad pointer does not consume data.
     check_range(buffer, count)?;
+    #[cfg(all(feature = "net", not(host_model)))]
+    if let Some(read) = net::read_stream(context, fd, buffer, count)? {
+        return Ok(read);
+    }
     let mut data = alloc::vec![0u8; count];
     let read = context.vfs.read(context.files, fd, &mut data)?;
     if let Err(error) = context.memory.write(buffer, &data[..read]) {

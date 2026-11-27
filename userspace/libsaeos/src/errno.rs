@@ -38,6 +38,14 @@ impl Errno {
     pub const EADDRNOTAVAIL: Self = Self(99);
     pub const ENETUNREACH: Self = Self(101);
     pub const ENOBUFS: Self = Self(105);
+    pub const EPIPE: Self = Self(32);
+    pub const ECONNRESET: Self = Self(104);
+    pub const EISCONN: Self = Self(106);
+    pub const ENOTCONN: Self = Self(107);
+    pub const ETIMEDOUT: Self = Self(110);
+    pub const ECONNREFUSED: Self = Self(111);
+    pub const EALREADY: Self = Self(114);
+    pub const EINPROGRESS: Self = Self(115);
 
     pub const fn name(self) -> &'static str {
         match self.0 {
@@ -73,6 +81,14 @@ impl Errno {
             99 => "EADDRNOTAVAIL",
             101 => "ENETUNREACH",
             105 => "ENOBUFS",
+            32 => "Broken pipe",
+            104 => "Connection reset by peer",
+            106 => "Socket is connected",
+            107 => "Socket is not connected",
+            110 => "Connection timed out",
+            111 => "Connection refused",
+            114 => "Operation already in progress",
+            115 => "Operation in progress",
             _ => "E?",
         }
     }

@@ -261,6 +261,9 @@ impl Vfs {
         if !file.flags.contains(OpenFlags::WRITE) {
             return Err(Errno::EBADF);
         }
+        if file.inode.kind() == InodeKind::Socket {
+            return file.inode.write_at(0, buf);
+        }
         let mut offset = file.offset.lock();
         if file.flags.contains(OpenFlags::APPEND) {
             *offset = file.inode.stat().size;

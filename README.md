@@ -244,6 +244,12 @@ and requires the guest CPU to expose RDRAND for `/dev/urandom`. The command
 above uses QEMU's emulated `max` CPU to provide it. If your host supports KVM
 and RDRAND, you can use `KVM=true` and replace `-cpu max` with `-cpu host`.
 
+Use `curl http://HOST[:PORT][/PATH]` for a single plain HTTP download. It
+prints the response body to stdout. TCP uses RDRAND for initial sequence
+numbers and ephemeral ports, including when the destination is numeric.
+`make tcp-test KVM=false` checks an HTTP download and a guest TCP listener
+against local host fixtures on BIOS and UEFI.
+
 Boot options are `net=off`, the default `net=dhcp`, and
 `net=static net.addr=10.0.2.15/24 net.gateway=10.0.2.2`. A static gateway
 is optional for local traffic. `net.dns=10.0.2.3` overrides DHCP DNS and

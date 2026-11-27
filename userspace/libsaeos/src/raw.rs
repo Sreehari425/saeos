@@ -22,9 +22,13 @@ pub mod nr {
     pub const NANOSLEEP: u64 = 35;
     pub const GETPID: u64 = 39;
     pub const SOCKET: u64 = 41;
+    pub const CONNECT: u64 = 42;
+    pub const ACCEPT: u64 = 43;
     pub const SENDTO: u64 = 44;
     pub const RECVFROM: u64 = 45;
+    pub const SHUTDOWN: u64 = 48;
     pub const BIND: u64 = 49;
+    pub const LISTEN: u64 = 50;
     pub const FORK: u64 = 57;
     pub const EXECVE: u64 = 59;
     pub const WAIT4: u64 = 61;
@@ -41,6 +45,7 @@ pub mod nr {
     pub const ARCH_PRCTL: u64 = 158;
     pub const EXIT: u64 = 60;
     pub const EXIT_GROUP: u64 = 231;
+    pub const ACCEPT4: u64 = 288;
 }
 
 /// Raw syscall: rax = number, args in rdi rsi rdx r10 r8 r9; the CPU

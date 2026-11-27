@@ -2,11 +2,15 @@ use super::{Context, UserMemory, fd};
 use crate::fs::file::OpenFile;
 use crate::fs::{Errno, FsResult, OpenFlags};
 use crate::net::socket::{Kind, Socket};
+use crate::net::tcp::Socket as Stream;
+use crate::net::wire::unicast;
+use crate::net::with_tcp;
 use alloc::sync::Arc;
 use core::any::Any;
 use core::net::{Ipv4Addr, SocketAddrV4};
 
 const AF_INET: u64 = 2;
+const SOCK_STREAM: u64 = 1;
 const SOCK_DGRAM: u64 = 2;
 const SOCK_NONBLOCK: u64 = 0x800;
 const MSG_DONTWAIT: u64 = 0x40;
@@ -15,7 +19,13 @@ const SOCKADDR_SIZE: usize = 16;
 fn get<M: UserMemory>(ctx: &Context<'_, M>, number: u64) -> FsResult<Arc<Socket>> {
     let file = ctx.files.get(fd(number)?)?;
     let inode: Arc<dyn Any + Send + Sync> = file.inode.clone();
-    inode.downcast().map_err(|_| Errno::ENOTSOCK)
+    inode.downcast().map_err(|inode| {
+        if inode.is::<Stream>() {
+            Errno::EOPNOTSUPP
+        } else {
+            Errno::ENOTSOCK
+        }
+    })
 }
 
 fn address<M: UserMemory>(ctx: &Context<'_, M>, pointer: u64, size: u64) -> FsResult<SocketAddrV4> {
@@ -42,8 +52,19 @@ pub fn socket<M: UserMemory>(
     if family != AF_INET {
         return Err(Errno::EAFNOSUPPORT);
     }
-    if ty != (SOCK_DGRAM | SOCK_NONBLOCK) {
-        return Err(Errno::EOPNOTSUPP);
+    match ty {
+        ty if ty == SOCK_STREAM | SOCK_NONBLOCK => {
+            if !matches!(protocol, 0 | 6) {
+                return Err(Errno::EPROTONOSUPPORT);
+            }
+            let stream = with_tcp(|tcp, _, _| tcp.open())?;
+            return ctx
+                .files
+                .insert(OpenFile::new(stream, OpenFlags::READ_WRITE))
+                .map(u64::from);
+        }
+        ty if ty == SOCK_DGRAM | SOCK_NONBLOCK => {}
+        _ => return Err(Errno::EOPNOTSUPP),
     }
     let kind = match protocol {
         0 | 17 => Kind::Udp,
@@ -62,7 +83,18 @@ pub fn bind<M: UserMemory>(
     pointer: u64,
     size: u64,
 ) -> FsResult<u64> {
-    crate::net::bind(&get(ctx, number)?, address(ctx, pointer, size)?)?;
+    let inode = ctx.files.get(fd(number)?)?.inode.clone();
+    if let Some(stream) = inode.as_any().downcast_ref::<Stream>() {
+        let addr = address(ctx, pointer, size)?;
+        with_tcp(|tcp, config, _| {
+            let local = config.map_or(Ipv4Addr::UNSPECIFIED, |config| config.ip);
+            tcp.bind(stream, addr, local, entropy)
+        })?;
+    } else {
+        let inode: Arc<dyn Any + Send + Sync> = inode;
+        let socket = inode.downcast::<Socket>().map_err(|_| Errno::ENOTSOCK)?;
+        crate::net::bind(&socket, address(ctx, pointer, size)?)?;
+    }
     Ok(0)
 }
 
@@ -96,23 +128,132 @@ pub fn recvfrom<M: UserMemory>(
     get(ctx, number)?.receive(|source, bytes| {
         let copied = (len.min(bytes.len() as u64)) as usize;
         if addr != 0 {
-            let mut size_bytes = [0; 4];
-            ctx.memory.read(size, &mut size_bytes)?;
-            let capacity = u32::from_le_bytes(size_bytes) as usize;
-            let mut sockaddr = [0; SOCKADDR_SIZE];
-            sockaddr[..2].copy_from_slice(&(AF_INET as u16).to_le_bytes());
-            sockaddr[2..4].copy_from_slice(&source.port().to_be_bytes());
-            sockaddr[4..8].copy_from_slice(&source.ip().octets());
-            if capacity != 0 {
-                ctx.memory
-                    .write(addr, &sockaddr[..capacity.min(SOCKADDR_SIZE)])?;
-            }
-            ctx.memory
-                .write(size, &(SOCKADDR_SIZE as u32).to_le_bytes())?;
+            copy_address(ctx, source, addr, size)?;
         }
         if copied != 0 {
             ctx.memory.write(buf, &bytes[..copied])?;
         }
         Ok(copied as u64)
+    })
+}
+
+fn entropy() -> Option<u64> {
+    crate::arch::x86_64::cpu::rdrand64()
+}
+
+fn stream<M: UserMemory>(ctx: &Context<'_, M>, number: u64) -> FsResult<Arc<Stream>> {
+    let inode: Arc<dyn Any + Send + Sync> = ctx.files.get(fd(number)?)?.inode.clone();
+    inode.downcast().map_err(|inode| {
+        if inode.is::<Socket>() {
+            Errno::EOPNOTSUPP
+        } else {
+            Errno::ENOTSOCK
+        }
+    })
+}
+
+fn copy_address<M: UserMemory>(
+    ctx: &Context<'_, M>,
+    source: SocketAddrV4,
+    addr: u64,
+    size: u64,
+) -> FsResult<()> {
+    let mut size_bytes = [0; 4];
+    ctx.memory.read(size, &mut size_bytes)?;
+    let capacity = u32::from_le_bytes(size_bytes) as usize;
+    let mut sockaddr = [0; SOCKADDR_SIZE];
+    sockaddr[..2].copy_from_slice(&(AF_INET as u16).to_le_bytes());
+    sockaddr[2..4].copy_from_slice(&source.port().to_be_bytes());
+    sockaddr[4..8].copy_from_slice(&source.ip().octets());
+    if capacity != 0 {
+        ctx.memory
+            .write(addr, &sockaddr[..capacity.min(SOCKADDR_SIZE)])?;
+    }
+    ctx.memory
+        .write(size, &(SOCKADDR_SIZE as u32).to_le_bytes())
+}
+
+pub fn connect<M: UserMemory>(
+    ctx: &Context<'_, M>,
+    number: u64,
+    pointer: u64,
+    size: u64,
+) -> FsResult<u64> {
+    let socket = stream(ctx, number)?;
+    let remote = address(ctx, pointer, size)?;
+    with_tcp(|tcp, config, now| {
+        let config = config.ok_or(Errno::EADDRNOTAVAIL)?;
+        if !unicast(*remote.ip()) || config.directed_broadcast(*remote.ip()) {
+            return Err(Errno::EADDRNOTAVAIL);
+        }
+        if config.next_hop(*remote.ip()).is_none() {
+            return Err(Errno::ENETUNREACH);
+        }
+        tcp.connect(&socket, remote, config.ip, now, entropy)
+    })?;
+    Ok(0)
+}
+
+pub fn listen<M: UserMemory>(ctx: &Context<'_, M>, number: u64, backlog: u64) -> FsResult<u64> {
+    let socket = stream(ctx, number)?;
+    if !crate::arch::x86_64::cpu::has_rdrand() {
+        return Err(Errno::ENODEV);
+    }
+    with_tcp(|tcp, _, _| tcp.listen(&socket, (backlog as i32).max(0) as usize))?;
+    Ok(0)
+}
+
+pub fn accept<M: UserMemory>(
+    ctx: &Context<'_, M>,
+    number: u64,
+    addr: u64,
+    size: u64,
+    flags: u64,
+) -> FsResult<u64> {
+    if flags & !SOCK_NONBLOCK != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let socket = stream(ctx, number)?;
+    with_tcp(|tcp, _, _| {
+        tcp.accept(&socket, |child, peer| {
+            if addr != 0 {
+                copy_address(ctx, peer, addr, size)?;
+            }
+            ctx.files
+                .insert(OpenFile::new(child, OpenFlags::READ_WRITE))
+                .map(u64::from)
+        })
+    })
+}
+
+pub fn shutdown<M: UserMemory>(ctx: &Context<'_, M>, number: u64, how: u64) -> FsResult<u64> {
+    let socket = stream(ctx, number)?;
+    if how != 1 {
+        return Err(Errno::EOPNOTSUPP);
+    }
+    with_tcp(|tcp, _, _| tcp.shutdown(&socket))?;
+    Ok(0)
+}
+
+pub fn read_stream<M: UserMemory>(
+    ctx: &Context<'_, M>,
+    fd: u32,
+    buffer: u64,
+    limit: usize,
+) -> FsResult<Option<u64>> {
+    let file = ctx.files.get(fd)?;
+    let Some(socket) = file.inode.as_any().downcast_ref::<Stream>() else {
+        return Ok(None);
+    };
+    if !file.flags.contains(OpenFlags::READ) {
+        return Err(Errno::EBADF);
+    }
+    with_tcp(|tcp, _, _| {
+        tcp.read(socket, limit, |data| {
+            if !data.is_empty() {
+                ctx.memory.write(buffer, data)?;
+            }
+            Ok(Some(data.len() as u64))
+        })
     })
 }

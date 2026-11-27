@@ -1,7 +1,10 @@
-//! IPv4 datagram sockets and a small userspace DNS resolver.
+//! IPv4 stream and datagram sockets and a small userspace DNS resolver.
 
 mod dns;
 pub mod probe;
+mod tcp;
+
+pub use tcp::{TcpListener, TcpStream};
 
 use crate::errno::{Errno, Result, check};
 use crate::{fs, io, raw, time};

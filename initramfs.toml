@@ -126,6 +126,11 @@ source = "target/x86_64-saeos/release/ip"
 target = "/bin/ip"
 mode = 0o755
 
+[[file]]
+source = "target/x86_64-saeos/release/curl"
+target = "/bin/curl"
+mode = 0o755
+
 # The sound test's WAV (made by scripts/make-test-tone.py).
 [[file]]
 source = "target/test-tone.wav"

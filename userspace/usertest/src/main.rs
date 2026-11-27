@@ -55,6 +55,7 @@ fn main(args: Args) -> i32 {
         Some(b"sound") => sound(),
         Some(b"fb") => fb(args.get(2)),
         Some(b"net") => networking(args.get(2)),
+        Some(b"tcp") => tcp_networking(args),
         Some(b"ud") => {
             say(b"usertest: executing ud2\n");
             unsafe { core::arch::asm!("ud2", options(nomem, nostack)) };
@@ -1120,5 +1121,96 @@ fn networking(mode: Option<&[u8]>) -> ! {
         Err(_) => fail(129, b"fork for ping"),
     }
     say(b"usertest: net PASS\n");
+    exit(0)
+}
+
+fn tcp_networking(args: Args) -> ! {
+    use core::net::{Ipv4Addr, SocketAddrV4};
+    use libsaeos::net::{TcpListener, TcpStream};
+    use libsaeos::{raw, time};
+
+    let port = |index| {
+        args.get(index)
+            .and_then(|bytes| core::str::from_utf8(bytes).ok())
+            .and_then(|text| text.parse::<u16>().ok())
+            .unwrap_or_else(|| fail(160, b"TCP fixture port"))
+    };
+    let http = port(2);
+    let closed = port(3);
+    let deadline = |seconds| time::now().saturating_add(seconds * time::NANOS_PER_SECOND);
+    // The E1000 receive engine can take a virtual second to become ready.
+    time::sleep(1100 * time::NANOS_PER_MILLISECOND);
+    let script = format!("curl http://10.0.2.2:{http}/body > /download");
+    let child = spawn(|| {
+        let error = process::exec_inherit("/bin/sh", &["sh", "-c", &script]);
+        eprintln!("usertest: TCP exec: {error}");
+        127
+    });
+    if process::wait(Some(child as u64)).map(|(_, status)| status.code()) != Ok(Some(0)) {
+        fail(161, b"curl exit status");
+    }
+    let body = fs::read_to_string("/download").unwrap_or_default();
+    let marker = "SAEOS TCP fixture.\n";
+    if body.len() != marker.len() * 512
+        || !body
+            .as_bytes()
+            .chunks(marker.len())
+            .all(|chunk| chunk == marker.as_bytes())
+    {
+        fail(162, b"curl multi-segment body");
+    }
+    let host = Ipv4Addr::new(10, 0, 2, 2);
+    if TcpStream::connect_until(SocketAddrV4::new(host, closed), deadline(4)).err()
+        != Some(Errno::ECONNREFUSED)
+    {
+        fail(163, b"closed port did not refuse TCP");
+    }
+    if TcpStream::connect_until(
+        SocketAddrV4::new(Ipv4Addr::new(10, 0, 2, 254), 80),
+        deadline(2),
+    )
+    .err()
+        != Some(Errno::ETIMEDOUT)
+    {
+        fail(164, b"silent peer did not time out");
+    }
+
+    let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 4040), 2)
+        .unwrap_or_else(|_| fail(165, b"TCP listen"));
+    if listener.accept().err() != Some(Errno::EAGAIN) {
+        fail(166, b"empty TCP backlog");
+    }
+    say(b"usertest: tcp listening\n");
+    let cutoff = deadline(10);
+    let (stream, _) = listener
+        .accept_until(cutoff)
+        .unwrap_or_else(|_| fail(167, b"TCP accept"));
+    let duplicate = unsafe { raw::syscall3(raw::nr::DUP, stream.fd().into(), 0, 0) };
+    if duplicate < 0 {
+        fail(168, b"dup stream");
+    }
+    drop(listener);
+    let mut buffer = [0; 2048];
+    loop {
+        let count = stream
+            .read_until(&mut buffer, cutoff)
+            .unwrap_or_else(|_| fail(169, b"TCP echo read"));
+        if count == 0 {
+            break;
+        }
+        stream
+            .write_all_until(&buffer[..count], cutoff)
+            .unwrap_or_else(|_| fail(170, b"TCP echo write"));
+    }
+    stream
+        .shutdown_write()
+        .unwrap_or_else(|_| fail(171, b"TCP shutdown"));
+    drop(stream);
+    if raw::close(duplicate as u32) != 0 {
+        fail(172, b"close duplicate stream");
+    }
+    // Let the worker send the queued echo and FIN before PID 1 exits QEMU.
+    time::sleep(500 * time::NANOS_PER_MILLISECOND);
+    say(b"usertest: tcp PASS\n");
     exit(0)
 }

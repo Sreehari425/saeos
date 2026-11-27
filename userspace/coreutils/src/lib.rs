@@ -5,6 +5,7 @@
 extern crate alloc;
 
 pub mod bav;
+pub mod http;
 pub mod wav;
 
 use libsaeos::prelude::*;

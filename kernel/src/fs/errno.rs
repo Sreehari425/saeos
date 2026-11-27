@@ -40,6 +40,14 @@ pub enum Errno {
     EADDRNOTAVAIL = 99,
     ENETUNREACH = 101,
     ENOBUFS = 105,
+    EPIPE = 32,
+    ECONNRESET = 104,
+    EISCONN = 106,
+    ENOTCONN = 107,
+    ETIMEDOUT = 110,
+    ECONNREFUSED = 111,
+    EALREADY = 114,
+    EINPROGRESS = 115,
 }
 
 impl Errno {
@@ -85,6 +93,14 @@ impl Errno {
             Errno::EADDRNOTAVAIL => "EADDRNOTAVAIL",
             Errno::ENETUNREACH => "ENETUNREACH",
             Errno::ENOBUFS => "ENOBUFS",
+            Errno::EPIPE => "EPIPE",
+            Errno::ECONNRESET => "ECONNRESET",
+            Errno::EISCONN => "EISCONN",
+            Errno::ENOTCONN => "ENOTCONN",
+            Errno::ETIMEDOUT => "ETIMEDOUT",
+            Errno::ECONNREFUSED => "ECONNREFUSED",
+            Errno::EALREADY => "EALREADY",
+            Errno::EINPROGRESS => "EINPROGRESS",
         }
     }
 }

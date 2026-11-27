@@ -4,6 +4,8 @@ pub mod config;
 pub mod dhcp;
 pub mod socket;
 pub mod stack;
+pub mod tcp;
+mod tcp_wire;
 pub mod wire;
 
 /// A single Ethernet adapter owned by the network worker after boot.
@@ -27,6 +29,7 @@ mod runtime {
     use super::config::{Mode, Settings};
     use super::socket::{Kind, Socket};
     use super::stack::Stack;
+    use super::tcp::{Socket as Stream, Tcp};
     use super::wire::MAX_FRAME;
     use crate::fs::errno::{Errno, FsResult};
     use crate::sync::IrqSpinMutex;
@@ -152,6 +155,19 @@ mod runtime {
             .send(socket, destination, payload, now())
     }
 
+    pub fn with_tcp<T>(
+        operation: impl FnOnce(&mut Tcp, Option<super::config::Config>, u64) -> FsResult<T>,
+    ) -> FsResult<T> {
+        let mut state = STACK.lock();
+        let stack = state.as_mut().ok_or(Errno::ENODEV)?;
+        let config = stack.config();
+        operation(&mut stack.tcp, config, now())
+    }
+
+    pub fn tcp_write(socket: &Stream, bytes: &[u8]) -> FsResult<usize> {
+        with_tcp(|tcp, _, _| tcp.write(socket, bytes))
+    }
+
     pub fn status() -> Vec<u8> {
         STACK.lock().as_ref().map_or_else(
             || b"link unavailable\n".to_vec(),
@@ -161,4 +177,4 @@ mod runtime {
 }
 
 #[cfg(not(host_model))]
-pub use runtime::{attach, bind, open, send, start, status};
+pub use runtime::{attach, bind, open, send, start, status, tcp_write, with_tcp};

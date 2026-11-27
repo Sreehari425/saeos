@@ -4,6 +4,7 @@ use super::socket::{Kind, Socket, Sockets};
 use super::wire::{
     self, Arp, BROADCAST_MAC, Datagram, ETH_ARP, ETH_IPV4, ICMP, IpPacket, Mac, UDP,
 };
+use super::{tcp::Tcp, tcp_wire};
 use crate::fs::errno::{Errno, FsResult};
 use alloc::collections::VecDeque;
 use alloc::string::String;
@@ -41,6 +42,7 @@ pub struct Stack {
     pending: VecDeque<Pending>,
     outgoing: VecDeque<Vec<u8>>,
     pub sockets: Sockets,
+    pub tcp: Tcp,
     pub link_up: bool,
     pub rx: u64,
     pub tx: u64,
@@ -61,11 +63,16 @@ impl Stack {
             pending: VecDeque::new(),
             outgoing: VecDeque::new(),
             sockets: Sockets::new(),
+            tcp: Tcp::default(),
             link_up: false,
             rx: 0,
             tx: 0,
             dropped: 0,
         }
+    }
+
+    pub fn config(&self) -> Option<Config> {
+        self.config
     }
 
     pub fn front(&self) -> Option<&[u8]> {
@@ -117,6 +124,12 @@ impl Stack {
                 }
             }
         }
+
+        let mut tcp = core::mem::take(&mut self.tcp);
+        tcp.poll(now, |endpoints, segment| {
+            self.emit_tcp(endpoints, segment, now)
+        });
+        self.tcp = tcp;
 
         let previous_pending = self.pending.len();
         self.pending.retain(|packet| packet.expires > now);
@@ -172,6 +185,25 @@ impl Stack {
         }
     }
 
+    fn emit_tcp(
+        &mut self,
+        endpoints: tcp_wire::Endpoints,
+        segment: &tcp_wire::Segment<'_>,
+        now: u64,
+    ) -> bool {
+        let payload = segment.encode(endpoints);
+        self.send_ip(
+            IpPacket {
+                src: *endpoints.local.ip(),
+                dst: *endpoints.remote.ip(),
+                protocol: tcp_wire::PROTOCOL,
+                payload: &payload,
+            },
+            now,
+        )
+        .is_ok()
+    }
+
     fn update_lease(&mut self, now: u64) {
         let config = self
             .dhcp
@@ -187,6 +219,9 @@ impl Stack {
             self.dropped += (self.pending.len() + self.outgoing.len()) as u64;
             self.pending.clear();
             self.outgoing.clear();
+        }
+        if self.config.map(|cfg| cfg.ip) != config.map(|cfg| cfg.ip) {
+            self.tcp.address_changed();
         }
         self.config = config;
     }
@@ -352,6 +387,27 @@ impl Stack {
                     socket.enqueue(SocketAddrV4::new(ip.src, datagram.src), datagram.payload)
                 });
         }
+        if ip.protocol == tcp_wire::PROTOCOL {
+            let Some(config) = self.config else {
+                return false;
+            };
+            if dest != self.mac || config.ip != ip.dst || config.directed_broadcast(ip.src) {
+                return false;
+            }
+            let Some((endpoints, segment)) = tcp_wire::parse(&ip) else {
+                return false;
+            };
+            let mut tcp = core::mem::take(&mut self.tcp);
+            tcp.input(
+                endpoints,
+                &segment,
+                now,
+                tcp_entropy,
+                |endpoints, segment| self.emit_tcp(endpoints, segment, now),
+            );
+            self.tcp = tcp;
+            return true;
+        }
         if dest != self.mac
             || self.config.is_none_or(|cfg| cfg.ip != ip.dst)
             || ip.protocol != ICMP
@@ -464,5 +520,16 @@ impl Stack {
             self.rx, self.tx, self.dropped
         );
         text
+    }
+}
+
+fn tcp_entropy() -> Option<u64> {
+    #[cfg(not(host_model))]
+    {
+        crate::arch::x86_64::cpu::rdrand64()
+    }
+    #[cfg(host_model)]
+    {
+        Some(0x0766_8421_3574_b328)
     }
 }
