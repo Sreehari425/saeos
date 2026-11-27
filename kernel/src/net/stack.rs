@@ -440,6 +440,12 @@ impl Stack {
         };
         let link = if self.link_up { "up" } else { "down" };
         let _ = writeln!(text, "interface eth0\nmode {mode}\nlink {link}");
+        let [a, b, c, d, e, f] = self.mac;
+        let _ = writeln!(
+            text,
+            "mac {a:02x}:{b:02x}:{c:02x}:{d:02x}:{e:02x}:{f:02x}\nmtu {}",
+            wire::MTU
+        );
         if let Some(config) = self.config {
             let _ = writeln!(text, "address {}/{}", config.ip, config.prefix);
             if let Some(gateway) = config.gateway {

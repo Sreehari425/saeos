@@ -222,8 +222,10 @@ kernel shows them in `/proc/cmdline`. See `kernel/src/fs/mod.rs` and
 
 The default configuration uses DHCP on a QEMU Intel E1000 NIC. The toggle
 in `make menuconfig` is **Drivers → Intel E1000 networking**. The shell starts
-while the DHCP client acquires a lease. Read `/proc/netcfg` to see the link
-state, address, gateway, nameservers, and packet counters.
+while the DHCP client acquires a lease. Run `ip a` (or `ip address show`) to
+see the Ethernet interface, link state, MAC address, MTU, and IPv4 address
+once assigned. Read `/proc/netcfg` for the gateway, nameservers, and packet
+counters.
 
 
 ```sh
