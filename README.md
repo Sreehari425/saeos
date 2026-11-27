@@ -226,14 +226,16 @@ while the DHCP client acquires a lease. Read `/proc/netcfg` to see the link
 state, address, gateway, nameservers, and packet counters.
 
 ```sh
-make run-debug QEMU_ARGS="-nic user,model=e1000"
+make run-debug KVM=false QEMU_ARGS="-cpu max -nic user,model=e1000"
 ```
 
 At the SAEOS prompt, try `ping -c 3 10.0.2.2` to reach QEMU's virtual gateway.
 `ping -c 3 example.com` also resolves the hostname and tries the resulting
 IPv4 address. QEMU user networking reliably answers gateway pings. External
 ICMP depends on the host configuration. Hostname resolution uses UDP DNS
-and requires the guest CPU to expose RDRAND for `/dev/urandom`.
+and requires the guest CPU to expose RDRAND for `/dev/urandom`. The command
+above uses QEMU's emulated `max` CPU to provide it. If your host supports KVM
+and RDRAND, you can use `KVM=true` and replace `-cpu max` with `-cpu host`.
 
 Boot options are `net=off`, the default `net=dhcp`, and
 `net=static net.addr=10.0.2.15/24 net.gateway=10.0.2.2`. A static gateway
