@@ -4,7 +4,7 @@
 //! saeos.kshell           -> the in-kernel debug shell instead of userspace
 //!                           (`kernel-shell` builds; otherwise a warning)
 //! init=PATH              -> run PATH; if it cannot start, panic
-//! otherwise              -> the first of /sbin/init /etc/init /bin/init /bin/sh
+//! otherwise              -> the first of /sbin/init /etc/init /bin/init
 //! nothing could start    -> "No working init found" panic
 //! ```
 //!
@@ -18,7 +18,7 @@ use crate::fs::{Errno, OpenFlags};
 use crate::task::ExitStatus;
 use alloc::vec::Vec;
 
-const DEFAULT_INITS: [&str; 4] = ["/sbin/init", "/etc/init", "/bin/init", "/bin/sh"];
+const DEFAULT_INITS: [&str; 3] = ["/sbin/init", "/etc/init", "/bin/init"];
 const ENVIRONMENT: [&str; 3] = ["HOME=/", "PATH=/bin:/sbin", "TERM=linux"];
 
 pub fn kernel_init() -> ! {

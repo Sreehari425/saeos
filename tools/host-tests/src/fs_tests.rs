@@ -763,13 +763,10 @@ fn relative_paths_resolve_against_the_cwd() {
         ("/", "etc/hello", "/etc/hello"),
         ("/etc", "hello", "/etc/hello"),
         ("/etc", "/bin/sh", "/bin/sh"),
-        ("/a/b", "../c", "/a/c"),
-        ("/a/b", "../../../..", "/"),
-        ("/", "..", "/"),
-        ("/a", ".", "/a"),
-        ("/a", "", "/a"),
-        ("/a/", "b//c/./", "/a/b/c"),
-        ("/a/b", "./../b/./c", "/a/b/c"),
+        ("/a/b", "../c", "/a/b/../c"),
+        ("/", "..", "/.."),
+        ("/a", ".", "/a/."),
+        ("/a/", "b//c/./", "/a/b//c/./"),
     ] {
         assert_eq!(resolve(cwd, path), expected, "{cwd} + {path}");
     }
@@ -809,4 +806,138 @@ fn the_root_filesystem_gets_half_the_ram() {
     assert_eq!(root_limit(16 << 30), 8 << 30);
     // Never below the old fixed limit, even on a tiny machine.
     assert_eq!(root_limit(64 << 20), DEFAULT_LIMIT);
+}
+
+#[test]
+fn owner_group_and_other_permissions_apply_to_opens_and_exec() {
+    use crate::fs::credentials::Credentials;
+
+    let (vfs, files) = setup();
+    let root = Credentials::ROOT;
+    let group = Credentials {
+        uid: 1001,
+        gid: 1001,
+        groups: vec![44],
+    };
+    let outsider = Credentials {
+        uid: 1002,
+        gid: 1002,
+        groups: Vec::new(),
+    };
+    let owner = Credentials {
+        uid: 1000,
+        gid: 1000,
+        groups: vec![44],
+    };
+    write_file(&vfs, &files, "/protected", b"contents");
+    vfs.chown("/protected", Some(1000), Some(44), &root)
+        .unwrap();
+    vfs.chmod("/protected", 0o050, &root).unwrap();
+
+    // The owner class takes precedence over membership in the file's group.
+    assert_eq!(
+        vfs.open_as(&files, "/protected", OpenFlags::READ, 0, &owner),
+        Err(Errno::EACCES)
+    );
+    assert_eq!(
+        vfs.open_as(&files, "/protected", OpenFlags::READ, 0, &outsider),
+        Err(Errno::EACCES)
+    );
+    let fd = vfs
+        .open_as(&files, "/protected", OpenFlags::READ, 0, &group)
+        .unwrap();
+    let destructive = OpenFlags::WRITE | OpenFlags::TRUNC;
+    assert_eq!(
+        vfs.open_as(&files, "/protected", destructive, 0, &group),
+        Err(Errno::EACCES)
+    );
+    assert!(vfs.executable("/protected", &group).is_ok());
+    assert_eq!(
+        vfs.executable("/protected", &owner).err(),
+        Some(Errno::EACCES)
+    );
+
+    vfs.chmod("/protected", 0, &owner).unwrap();
+    assert_eq!(
+        vfs.executable("/protected", &root).err(),
+        Some(Errno::EACCES)
+    );
+    let mut buffer = [0; 8];
+    assert_eq!(vfs.read(&files, fd, &mut buffer), Ok(8));
+    assert_eq!(&buffer, b"contents");
+    assert_eq!(vfs.fstat(&files, fd).unwrap().permissions.mode, 0);
+
+    assert_eq!(
+        vfs.open_as(&files, "/dev/fb0", RW, 0, &group),
+        Err(Errno::EACCES)
+    );
+    vfs.chown("/dev/fb0", None, Some(44), &root).unwrap();
+    vfs.chmod("/dev/fb0", 0o660, &root).unwrap();
+    // The host model has no framebuffer. ENODEV shows its open hook was reached.
+    assert_eq!(
+        vfs.open_as(&files, "/dev/fb0", RW, 0, &group),
+        Err(Errno::ENODEV)
+    );
+    assert_eq!(
+        vfs.open_as(&files, "/dev/fb0", RW, 0, &outsider),
+        Err(Errno::EACCES)
+    );
+}
+
+#[test]
+fn initramfs_permissions_survive_unpack_and_overrides() {
+    use crate::fs::credentials::{Credentials, Permissions};
+    use mkinitramfs::cpio::{Member, S_IFDIR, S_IFREG, write};
+
+    let (vfs, _) = setup();
+    let root = vfs.lookup("/").unwrap();
+    let account = Member {
+        path: "home/test".into(),
+        mode: S_IFDIR | 0o700,
+        uid: 1234,
+        gid: 2345,
+        data: Vec::new(),
+    };
+    let note = Member {
+        path: "home/test/note".into(),
+        mode: S_IFREG | 0o640,
+        uid: 1234,
+        gid: 2345,
+        data: b"note".to_vec(),
+    };
+    let archive = write(&[account.clone(), note.clone()]);
+    initramfs::unpack(&root, &archive).unwrap();
+    assert_eq!(
+        vfs.stat("/home").unwrap().permissions,
+        Permissions::root(0o755)
+    );
+    assert_eq!(
+        vfs.stat("/home/test").unwrap().permissions,
+        Permissions::new(1234, 2345, 0o700)
+    );
+    assert_eq!(
+        vfs.stat("/home/test/note").unwrap().permissions,
+        Permissions::new(1234, 2345, 0o640)
+    );
+    let other = Credentials {
+        uid: 1000,
+        gid: 2345,
+        groups: Vec::new(),
+    };
+    assert_eq!(vfs.stat_as("/home/test/note", &other), Err(Errno::EACCES));
+
+    let directory = Member {
+        mode: S_IFDIR | 0o750,
+        ..account
+    };
+    let file = Member {
+        mode: S_IFREG | 0o644,
+        uid: 0,
+        ..note
+    };
+    initramfs::unpack(&root, &write(&[directory, file])).unwrap();
+    assert_eq!(
+        vfs.stat_as("/home/test/note", &other).unwrap().permissions,
+        Permissions::new(0, 2345, 0o644)
+    );
 }

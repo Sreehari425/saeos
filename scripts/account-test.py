@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+"""Verify the default console, a renamed account, and root recovery in QEMU."""
+
+import os
+from pathlib import Path
+import re
+import select
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+
+class Guest:
+    def __init__(self, runner, image, cmdline=""):
+        self.process = subprocess.Popen(
+            [*runner, "-m", "2G", "-display", "none", "-monitor", "none",
+             "-audiodev", "none,id=snd", "-device", "AC97,audiodev=snd"],
+            env={**os.environ, "INITRAMFS": str(image), "CMDLINE": cmdline},
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        )
+        self.pending = b""
+        self.log = bytearray()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, error_type, _error, _traceback):
+        self.process.terminate()
+        try:
+            self.process.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.communicate()
+        if error_type:
+            sys.stderr.write(self.log.decode(errors="replace"))
+
+    def read(self, timeout):
+        if not select.select([self.process.stdout], [], [], timeout)[0]:
+            return False
+        chunk = os.read(self.process.stdout.fileno(), 65536)
+        if not chunk:
+            raise AssertionError(f"QEMU stopped unexpectedly ({self.process.poll()})")
+        self.log.extend(chunk)
+        self.pending += chunk
+        return True
+
+    def expect(self, marker, timeout=45):
+        deadline = time.monotonic() + timeout
+        while marker not in self.pending:
+            if not self.read(max(0, deadline - time.monotonic())):
+                raise AssertionError(f"missing output {marker!r}")
+        output, self.pending = self.pending.split(marker, 1)
+        return output
+
+    def command(self, text, prompt):
+        for byte in text.encode() + b"\r":
+            self.process.stdin.write(bytes([byte]))
+            self.process.stdin.flush()
+            time.sleep(0.01)
+        return self.expect(prompt).replace(b"\r", b"")
+
+
+def line(output, expected):
+    if not re.search(rb"^" + re.escape(expected) + rb"$", output, re.MULTILINE):
+        raise AssertionError(f"missing line {expected!r} in {output!r}")
+
+
+def overlay(directory, base, name, files, home=""):
+    manifest = []
+    for index, (target, contents) in enumerate(files.items()):
+        source = f"{name}-{index}"
+        (directory / source).write_text(contents)
+        manifest.append(f"[[file]]\nsource = '{source}'\ntarget = '{target}'\n")
+    if home:
+        manifest.append(f"[[directory]]\ntarget = '{home}'\nmode = 0o700\nuid = 1321\ngid = 1321\n")
+    manifest_path = directory / f"{name}.toml"
+    manifest_path.write_text("\n".join(manifest))
+    additions = directory / f"{name}-additions.cpio"
+    subprocess.run(["target/debug/mkinitramfs", "build", manifest_path, "-o", additions], check=True)
+    result = directory / f"{name}.cpio"
+    with result.open("wb") as output:
+        for path in (base, additions):
+            with path.open("rb") as source:
+                shutil.copyfileobj(source, output)
+    return result
+
+
+def main(base, runner):
+    with tempfile.TemporaryDirectory(prefix="saeos-accounts-") as temporary:
+        directory = Path(temporary)
+        alternative = overlay(directory, base, "renamed", {
+            "/etc/passwd": "root:!:0:0:root:/:/bin/sh\nvisitor:!:1321:1321::/home/visitor:/bin/sh\n",
+            "/etc/group": "root:!:0:\naudio:!:39:\ndisplay:!:54:\nvisitors:!:1321:\n",
+            "/etc/saeos/console-user": "visitor\n",
+            "/etc/saeos/devices": "/dev/fb0 display 0660\n/dev/dsp audio 0660\n",
+        }, "/home/visitor")
+        invalid = overlay(directory, base, "invalid", {"/etc/saeos/console-user": "root\n"})
+
+        prompt = b"saeos:/home/sae$ "
+        with Guest(runner, base) as guest:
+            guest.expect(prompt)
+            identity = b"uid=1000(sae) gid=1000(sae) groups=1000(sae),29(sound),44(video)"
+            line(guest.command("id", prompt), identity)
+            output = guest.command('echo "$HOME $USER $LOGNAME $SHELL $PATH $TERM"', prompt)
+            line(output, b"/home/sae sae sae /bin/sh /bin:/sbin linux")
+            line(guest.command("echo owned > note; cat note", prompt), b"owned")
+            output = guest.command("echo forbidden > /etc/hello; cat /etc/hello", prompt)
+            assert b"Permission denied" in output
+            line(output, b"Hello from the SaeOS initramfs!")
+            output = guest.command("/test/bin/usertest account-devices allowed", prompt)
+            line(output, b"usertest: account devices PASS")
+            guest.command("exit", prompt)
+            line(guest.command("id", prompt), identity)
+
+        prompt = b"saeos:/home/visitor$ "
+        with Guest(runner, alternative) as guest:
+            guest.expect(prompt)
+            line(guest.command("id", prompt), b"uid=1321(visitor) gid=1321(visitors) groups=1321(visitors)")
+            output = guest.command("/test/bin/usertest account-devices denied", prompt)
+            line(output, b"usertest: account devices PASS")
+
+        with Guest(runner, invalid) as guest:
+            guest.expect(b"init: console configuration failed: Operation not permitted")
+            deadline = time.monotonic() + 1
+            while time.monotonic() < deadline and guest.read(max(0, deadline - time.monotonic())):
+                pass
+            assert b"saeos:" not in guest.pending, "an invalid account opened a shell"
+
+        prompt = b"saeos:/$ "
+        with Guest(runner, invalid, "init=/bin/sh") as guest:
+            guest.expect(prompt)
+            line(guest.command("id", prompt), b"uid=0(root) gid=0(root) groups=0(root)")
+
+    print(f"account-test: PASS ({runner[0]})")
+
+
+if __name__ == "__main__":
+    main(Path(sys.argv[1]), sys.argv[2:])

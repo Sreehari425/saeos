@@ -10,9 +10,15 @@
 //! target = "/bin/init"
 //! mode = 0o755          # optional, default 0o644
 //! test = true           # optional: only in the test image (--test-fixtures)
+//!
+//! [[directory]]
+//! target = "/home/example"
+//! mode = 0o700
+//! uid = 1000            # optional on both file and directory, default 0
+//! gid = 1000
 //! ```
 
-use crate::Image;
+use crate::{Image, Metadata};
 use std::path::{Path, PathBuf};
 
 const DEFAULT_FILE_MODE: u32 = 0o644;
@@ -45,15 +51,15 @@ pub fn parse(text: &str, base: &Path, flavour: Flavour) -> Result<Image, String>
             let item = item
                 .as_table()
                 .ok_or_else(|| format!("`{key}` entries must be tables"))?;
-            let source = base.join(string(item, "source")?);
             let target = string(item, "target")?;
             match key.as_str() {
                 "tree" => {
                     reject_unknown(item, &["source", "target"])?;
-                    add_tree(&mut image, &source, target)?;
+                    add_tree(&mut image, &base.join(string(item, "source")?), target)?;
                 }
                 "file" => {
-                    reject_unknown(item, &["source", "target", "mode", "test"])?;
+                    reject_unknown(item, &["source", "target", "mode", "uid", "gid", "test"])?;
+                    let source = base.join(string(item, "source")?);
                     let test_only = match item.get("test") {
                         None => false,
                         Some(value) => value.as_bool().ok_or("`test` must be true or false")?,
@@ -61,23 +67,36 @@ pub fn parse(text: &str, base: &Path, flavour: Flavour) -> Result<Image, String>
                     if test_only && flavour == Flavour::Normal {
                         continue;
                     }
-                    let mode = match item.get("mode") {
-                        None => DEFAULT_FILE_MODE,
-                        Some(mode) => mode
-                            .as_integer()
-                            .and_then(|mode| u32::try_from(mode).ok())
-                            .filter(|&mode| mode <= 0o7777)
-                            .ok_or("`mode` must be a permission number such as 0o755")?,
-                    };
+                    let metadata = metadata(item, DEFAULT_FILE_MODE)?;
                     let data = std::fs::read(&source)
                         .map_err(|error| format!("{}: {error}", source.display()))?;
-                    image.add_file(target, mode, data)?;
+                    image.add_file_with_metadata(target, metadata, data)?;
+                }
+                "directory" => {
+                    reject_unknown(item, &["target", "mode", "uid", "gid"])?;
+                    image.set_directory(target, metadata(item, 0o755)?)?;
                 }
                 other => return Err(format!("unknown section `[[{other}]]`")),
             }
         }
     }
     Ok(image)
+}
+
+fn metadata(table: &toml::Table, default_mode: u32) -> Result<Metadata, String> {
+    let number = |key: &str, default, max| match table.get(key) {
+        None => Ok(default),
+        Some(value) => value
+            .as_integer()
+            .and_then(|number| u32::try_from(number).ok())
+            .filter(|&number| number <= max)
+            .ok_or_else(|| format!("`{key}` must be an integer from 0 to {max}")),
+    };
+    Ok(Metadata {
+        mode: number("mode", default_mode, 0o7777)?,
+        uid: number("uid", 0, u32::MAX - 1)?,
+        gid: number("gid", 0, u32::MAX - 1)?,
+    })
 }
 
 fn string<'a>(table: &'a toml::Table, key: &str) -> Result<&'a str, String> {

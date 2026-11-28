@@ -31,6 +31,7 @@
 //! also compiled into the host model (`tools/host-tests`) and tested there.
 
 pub mod block;
+pub mod credentials;
 pub mod devfs;
 pub mod errno;
 pub mod file;

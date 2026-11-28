@@ -17,7 +17,8 @@
 pub mod elf;
 pub mod stack;
 
-use crate::fs::{Errno, InodeKind};
+use crate::fs::Errno;
+use crate::fs::credentials::Credentials;
 use crate::mm::paging::{AddressSpace, PageFlags, phys_to_virt};
 use crate::mm::uaccess::USER_TOP;
 use crate::mm::{PhysAddr, PhysFrame, VirtAddr, frame};
@@ -79,12 +80,8 @@ fn memory_map(plan: &elf::LoadPlan) -> Result<crate::mm::vma::MemoryMap, Errno> 
     MemoryMap::new(&regions, brk_start, USER_STACK_GUARD).map_err(|_| Errno::ENOEXEC)
 }
 
-fn read_program(path: &str) -> Result<Vec<u8>, Errno> {
-    let inode = crate::fs::VFS.lookup(path)?;
-    match inode.kind() {
-        InodeKind::File => {}
-        _ => return Err(Errno::EACCES),
-    }
+fn read_program(path: &str, credentials: &Credentials) -> Result<Vec<u8>, Errno> {
+    let inode = crate::fs::VFS.executable(path, credentials)?;
     let size = inode.stat().size;
     if size > MAX_PROGRAM_SIZE {
         return Err(Errno::ENOEXEC);
@@ -148,7 +145,16 @@ fn random_bytes() -> [u8; 16] {
 
 /// Load `path` into a fresh address space with its initial stack.
 pub fn prepare(path: &str, argv: &[&str], envp: &[&str]) -> Result<PreparedImage, Errno> {
-    let file = read_program(path)?;
+    prepare_as(path, argv, envp, &Credentials::ROOT)
+}
+
+pub fn prepare_as(
+    path: &str,
+    argv: &[&str],
+    envp: &[&str],
+    credentials: &Credentials,
+) -> Result<PreparedImage, Errno> {
+    let file = read_program(path, credentials)?;
     let plan = elf::plan(&file, USER_STACK_GUARD)?;
     let map = memory_map(&plan)?;
     let space = AddressSpace::new().map_err(|_| Errno::ENOMEM)?;

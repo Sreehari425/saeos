@@ -69,7 +69,7 @@ all: bios
 # whose entry point is in its executable segment.
 USER_PROGRAMS := hello usertest init sh coreutils
 # The executables they produce (checked, and installed by initramfs.toml).
-USER_BINARIES := hello usertest init sh ls cat echo mkdir rm mv stat true false lspci sleep play fbinfo fbtest badapple ping ip curl
+USER_BINARIES := hello usertest init sh ls cat echo mkdir rm mv stat id true false lspci sleep play fbinfo fbtest badapple ping ip curl
 USER_TARGET := userspace/x86_64-saeos.json
 USER_BUILD = cargo build --release -Zjson-target-spec \
 	-Zbuild-std=core,alloc -Zbuild-std-features=compiler-builtins-mem \
@@ -254,6 +254,7 @@ define user_tests
 	CMDLINE='init=/test/bin/usertest -- tty' $(TTY_INPUT) QEMU_TEST_SERIAL='$(TTY_SERIAL)' QEMU_TEST_EXPECT="usertest: tty PASS" $(USER_TEST_RUN) $(1) -m 2G
 	CMDLINE='init=/test/bin/usertest -- shell' QEMU_TEST_EXPECT="usertest: shell PASS" $(USER_TEST_RUN) $(1) -m 2G
 	CMDLINE='init=/bin/sh saeos.test.exit=5' QEMU_TEST_INPUT_AFTER='saeos:/$$ ' QEMU_TEST_KEYS='$(SHELL_KEYS)' QEMU_TEST_EXPECT="$$(printf '^typed-ok$$\n^/etc$$')" $(USER_TEST_RUN) $(1) -m 2G
+	python3 ./scripts/account-test.py $(INITRAMFS_TEST_IMAGE) $(1)
 endef
 
 # IPv4 client regressions use the emulated 82540EM and an isolated user network.

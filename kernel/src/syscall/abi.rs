@@ -53,14 +53,12 @@ pub const S_IFDIR: u32 = 0o040000;
 pub const S_IFREG: u32 = 0o100000;
 const S_IFSOCK: u32 = 0o140000;
 
-/// `st_mode`: file type and the permissions every SaeOS file has (there
-/// are no owners or permission checks yet).
-pub fn mode(kind: InodeKind) -> u32 {
+fn file_type(kind: InodeKind) -> u32 {
     match kind {
-        InodeKind::File => S_IFREG | 0o644,
-        InodeKind::Directory => S_IFDIR | 0o755,
-        InodeKind::CharDevice => S_IFCHR | 0o666,
-        InodeKind::Socket => S_IFSOCK | 0o666,
+        InodeKind::File => S_IFREG,
+        InodeKind::Directory => S_IFDIR,
+        InodeKind::CharDevice => S_IFCHR,
+        InodeKind::Socket => S_IFSOCK,
     }
 }
 
@@ -76,8 +74,10 @@ pub fn encode_stat(stat: &Stat) -> [u8; STAT_SIZE] {
     put(0, &stat.fs_id.to_le_bytes()); // st_dev
     put(8, &stat.ino.to_le_bytes()); // st_ino
     put(16, &u64::from(stat.nlink).to_le_bytes()); // st_nlink
-    put(24, &mode(stat.kind).to_le_bytes()); // st_mode
-    // st_uid, st_gid, __pad0, st_rdev: 0.
+    let mode = file_type(stat.kind) | u32::from(stat.permissions.mode);
+    put(24, &mode.to_le_bytes()); // st_mode
+    put(28, &stat.permissions.uid.to_le_bytes()); // st_uid
+    put(32, &stat.permissions.gid.to_le_bytes()); // st_gid
     put(48, &stat.size.to_le_bytes()); // st_size
     put(56, &4096u64.to_le_bytes()); // st_blksize
     put(64, &stat.size.div_ceil(512).to_le_bytes()); // st_blocks

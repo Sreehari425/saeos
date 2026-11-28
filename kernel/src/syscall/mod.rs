@@ -19,8 +19,9 @@ mod net;
 pub mod numbers;
 pub mod time;
 
+use crate::fs::credentials::{CredentialChange, Credentials, MAX_GROUPS};
 use crate::fs::vfs::Vfs;
-use crate::fs::{Errno, FileTable, InodeKind};
+use crate::fs::{Errno, FileTable};
 use alloc::string::String;
 // The model includes `uaccess.rs` at the crate root rather than under `mm`.
 #[cfg(not(host_model))]
@@ -44,6 +45,8 @@ const MAX_TRANSFER: usize = 64 * 1024;
 pub trait ProcessOps {
     fn getpid(&self) -> u64;
     fn getppid(&self) -> u64;
+    fn credentials(&self) -> Credentials;
+    fn change_credentials(&self, change: CredentialChange) -> Result<(), Errno>;
     /// Wait for a child (`None`: any child) to exit; returns its pid and
     /// exit status, or `None` with `no_hang` when none has exited yet.
     fn wait(&self, pid: Option<u64>, no_hang: bool) -> Result<Option<(u64, i32)>, Errno>;
@@ -118,8 +121,10 @@ pub fn dispatch<M: UserMemory>(context: &Context<M>, number: u64, args: [u64; 6]
     let value = match number {
         READ => read(context, a0, a1, a2),
         WRITE => write(context, a0, a1, a2),
-        OPEN => open(context, a0, a1),
+        OPEN => open(context, a0, a1, a2 as u16),
         CLOSE => fd(a0).and_then(|fd| context.vfs.close(context.files, fd).map(|()| 0)),
+        CLOSE_RANGE if a2 == 0 => context.files.close_range(a0 as u32, a1 as u32).map(|()| 0),
+        CLOSE_RANGE => Err(Errno::EINVAL),
         STAT => stat(context, a0, a1),
         FSTAT => fd(a0).and_then(|fd| {
             let stat = context.vfs.fstat(context.files, fd)?;
@@ -153,6 +158,12 @@ pub fn dispatch<M: UserMemory>(context: &Context<M>, number: u64, args: [u64; 6]
         SHUTDOWN => net::shutdown(context, a0, a1),
         GETPID => Ok(context.process.getpid()),
         GETPPID => Ok(context.process.getppid()),
+        GETUID | GETEUID => Ok(u64::from(context.process.credentials().uid)),
+        GETGID | GETEGID => Ok(u64::from(context.process.credentials().gid)),
+        SETUID => change_id(context, a0 as u32, CredentialChange::Uid),
+        SETGID => change_id(context, a0 as u32, CredentialChange::Gid),
+        GETGROUPS => getgroups(context, a0 as i32, a1),
+        SETGROUPS => setgroups(context, a0, a1),
         DUP => fd(a0).and_then(|fd| context.files.dup(fd).map(u64::from)),
         DUP2 => fd(a0)
             .and_then(|old| Ok((old, fd(a1)?)))
@@ -165,10 +176,43 @@ pub fn dispatch<M: UserMemory>(context: &Context<M>, number: u64, args: [u64; 6]
         WAIT4 => wait4(context, a0, a1, a2, a3),
         RENAME => path(context, a0)
             .and_then(|old| Ok((old, path(context, a1)?)))
-            .and_then(|(old, new)| context.vfs.rename(&old, &new).map(|()| 0)),
-        MKDIR => path(context, a0).and_then(|path| context.vfs.mkdir(&path).map(|()| 0)),
-        RMDIR => path(context, a0).and_then(|path| context.vfs.rmdir(&path).map(|()| 0)),
-        UNLINK => path(context, a0).and_then(|path| context.vfs.unlink(&path).map(|()| 0)),
+            .and_then(|(old, new)| {
+                context
+                    .vfs
+                    .rename_as(&old, &new, &context.process.credentials())
+                    .map(|()| 0)
+            }),
+        MKDIR => path(context, a0).and_then(|path| {
+            context
+                .vfs
+                .mkdir_as(&path, a1 as u16, &context.process.credentials())
+                .map(|()| 0)
+        }),
+        RMDIR => path(context, a0).and_then(|path| {
+            context
+                .vfs
+                .rmdir_as(&path, &context.process.credentials())
+                .map(|()| 0)
+        }),
+        UNLINK => path(context, a0).and_then(|path| {
+            context
+                .vfs
+                .unlink_as(&path, &context.process.credentials())
+                .map(|()| 0)
+        }),
+        CHMOD => path(context, a0).and_then(|path| {
+            context
+                .vfs
+                .chmod(&path, a1 as u16, &context.process.credentials())
+                .map(|()| 0)
+        }),
+        CHOWN => path(context, a0).and_then(|path| {
+            let id = |raw: u64| (raw as u32 != u32::MAX).then_some(raw as u32);
+            context
+                .vfs
+                .chown(&path, id(a1), id(a2), &context.process.credentials())
+                .map(|()| 0)
+        }),
         GETDENTS64 => getdents64(context, a0, a1, a2),
         NANOSLEEP => time::nanosleep(context, a0),
         CLOCK_GETTIME => time::clock_gettime(context, a0, a1),
@@ -176,6 +220,57 @@ pub fn dispatch<M: UserMemory>(context: &Context<M>, number: u64, args: [u64; 6]
         _ => Err(Errno::ENOSYS),
     };
     result(value)
+}
+
+fn change_id<M: UserMemory>(
+    context: &Context<M>,
+    id: u32,
+    change: fn(u32) -> CredentialChange,
+) -> Result<u64, Errno> {
+    if id == u32::MAX {
+        return Err(Errno::EINVAL);
+    }
+    context.process.change_credentials(change(id)).map(|()| 0)
+}
+
+fn getgroups<M: UserMemory>(context: &Context<M>, size: i32, list: u64) -> Result<u64, Errno> {
+    let groups = context.process.credentials().groups;
+    if size != 0 {
+        if size < 0 || (size as usize) < groups.len() {
+            return Err(Errno::EINVAL);
+        }
+        if !groups.is_empty() {
+            let bytes: Vec<_> = groups.iter().flat_map(|gid| gid.to_le_bytes()).collect();
+            context.memory.write(list, &bytes)?;
+        }
+    }
+    Ok(groups.len() as u64)
+}
+
+fn setgroups<M: UserMemory>(context: &Context<M>, size: u64, list: u64) -> Result<u64, Errno> {
+    if context.process.credentials().uid != 0 {
+        return Err(Errno::EPERM);
+    }
+    if size > MAX_GROUPS as u64 {
+        return Err(Errno::EINVAL);
+    }
+    let mut bytes = alloc::vec![0; size as usize * 4];
+    if !bytes.is_empty() {
+        context.memory.read(list, &mut bytes)?;
+    }
+    let groups: Vec<_> = bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&gid| u32::from_le_bytes(gid))
+        .collect();
+    if groups.contains(&u32::MAX) {
+        return Err(Errno::EINVAL);
+    }
+    context
+        .process
+        .change_credentials(CredentialChange::Groups(groups))
+        .map(|()| 0)
 }
 
 fn fd(value: u64) -> Result<u32, Errno> {
@@ -300,10 +395,8 @@ fn getcwd<M: UserMemory>(context: &Context<M>, buffer: u64, size: u64) -> Result
 
 fn chdir<M: UserMemory>(context: &Context<M>, path_address: u64) -> Result<u64, Errno> {
     let path = path(context, path_address)?;
-    if context.vfs.stat(&path)?.kind != InodeKind::Directory {
-        return Err(Errno::ENOTDIR);
-    }
-    context.process.set_cwd(path);
+    let directory = context.vfs.chdir(&path, &context.process.credentials())?;
+    context.process.set_cwd(directory);
     Ok(0)
 }
 
@@ -356,15 +449,27 @@ fn write<M: UserMemory>(
     Ok(context.vfs.write(context.files, fd, &data)? as u64)
 }
 
-fn open<M: UserMemory>(context: &Context<M>, path_address: u64, flags: u64) -> Result<u64, Errno> {
+fn open<M: UserMemory>(
+    context: &Context<M>,
+    path_address: u64,
+    flags: u64,
+    mode: u16,
+) -> Result<u64, Errno> {
     let flags = abi::open_flags(flags)?;
     let path = path(context, path_address)?;
-    Ok(u64::from(context.vfs.open(context.files, &path, flags)?))
+    let credentials = context.process.credentials();
+    Ok(u64::from(context.vfs.open_as(
+        context.files,
+        &path,
+        flags,
+        mode,
+        &credentials,
+    )?))
 }
 
 fn stat<M: UserMemory>(context: &Context<M>, path_address: u64, buffer: u64) -> Result<u64, Errno> {
     let path = path(context, path_address)?;
-    let stat = context.vfs.stat(&path)?;
+    let stat = context.vfs.stat_as(&path, &context.process.credentials())?;
     context.memory.write(buffer, &abi::encode_stat(&stat))?;
     Ok(0)
 }
@@ -448,7 +553,9 @@ fn getdents64<M: UserMemory>(
 
 #[cfg(not(host_model))]
 mod kernel {
-    use super::{Context, Outcome, ProcessOps, Protection, dispatch};
+    use super::{
+        Context, CredentialChange, Credentials, Outcome, ProcessOps, Protection, dispatch,
+    };
     use crate::arch::x86_64::syscall::UserFrame;
     use crate::fs::Errno;
     use crate::mm::uaccess::KernelUserMemory;
@@ -471,6 +578,22 @@ mod kernel {
                 .process(process)
                 .and_then(|record| record.parent)
                 .map_or(0, |parent| parent.0)
+        }
+
+        fn credentials(&self) -> Credentials {
+            let pid = current_process().expect("syscall is running in a process");
+            let processes = crate::scheduler::PROCESSES.lock();
+            processes
+                .process(pid)
+                .expect("current process exists")
+                .credentials
+                .clone()
+        }
+
+        fn change_credentials(&self, change: CredentialChange) -> Result<(), Errno> {
+            let pid = current_process().ok_or(Errno::ENOSYS)?;
+            let mut processes = crate::scheduler::PROCESSES.lock();
+            change.apply(&mut processes.process_mut(pid).ok_or(Errno::ENOSYS)?.credentials)
         }
 
         fn wait(&self, pid: Option<u64>, no_hang: bool) -> Result<Option<(u64, i32)>, Errno> {
@@ -521,7 +644,7 @@ mod kernel {
 
         fn execve(&self, path: &str, argv: &[&str], envp: &[&str]) -> Result<(), Errno> {
             let frame = current_user_frame_mut().ok_or(Errno::ENOSYS)?;
-            let image = crate::exec::prepare(path, argv, envp)?;
+            let image = crate::exec::prepare_as(path, argv, envp, &self.credentials())?;
             // Past this point the old program is gone.
             let (entry, stack_pointer) = crate::exec::install_current(image);
             *frame = UserFrame {

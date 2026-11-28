@@ -54,6 +54,7 @@ fn main(args: Args) -> i32 {
         Some(b"shell") => shell(),
         Some(b"sound") => sound(),
         Some(b"fb") => fb(args.get(2)),
+        Some(b"account-devices") => return account_devices(args.get(2) == Some(b"allowed")),
         Some(b"net") => networking(args.get(2)),
         Some(b"rng") => {
             entropy_device(true, true);
@@ -103,6 +104,49 @@ fn main(args: Args) -> i32 {
     processes();
     library();
     say(b"usertest: PASS\n");
+    0
+}
+
+fn account_devices(allowed: bool) -> i32 {
+    use libsaeos::{Errno, fs, process, raw};
+
+    if process::uid() == 0
+        || process::uid() != process::effective_uid()
+        || process::gid() != process::effective_gid()
+    {
+        fail(130, b"expected a non-root console account");
+    }
+    if open(b"/dev/console\0", O_RDONLY) != -i64::from(Errno::EACCES.0) {
+        fail(131, b"opening the console by path");
+    }
+    for path in ["/dev/fb0", "/dev/dsp"] {
+        let mut name = path.as_bytes().to_vec();
+        name.push(0);
+        let fd = raw::open(&name, raw::O_RDWR);
+        let stat = fs::metadata(path).expect("device metadata");
+        if stat.uid != 0 || stat.mode != 0o660 {
+            fail(132, b"device owner or mode");
+        }
+        if allowed {
+            if fd < 0 {
+                fail(133, b"opening a device as a group member");
+            }
+            let mut metadata = [0; 144];
+            let result = unsafe {
+                raw::syscall3(raw::nr::FSTAT, fd as u64, metadata.as_mut_ptr() as u64, 0)
+            };
+            if result != 0 || metadata[32..36] != stat.gid.to_le_bytes() {
+                fail(134, b"opened device group");
+            }
+            close(fd as u32);
+        } else if fd != -i64::from(Errno::EACCES.0) {
+            fail(135, b"opening a device without group membership");
+        }
+    }
+    if process::exec("/etc/hello", &["hello"], &[]) != Errno::EACCES {
+        fail(136, b"execute permission");
+    }
+    say(b"usertest: account devices PASS\n");
     0
 }
 

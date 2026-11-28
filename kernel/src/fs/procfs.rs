@@ -31,6 +31,7 @@ impl Inode for ProcFile {
             kind: InodeKind::File,
             size: 0,
             nlink: 1,
+            permissions: crate::fs::credentials::Permissions::root(0o444),
         }
     }
 
@@ -77,6 +78,7 @@ impl Inode for ProcDirectory {
             kind: InodeKind::Directory,
             size: 0,
             nlink: 2,
+            permissions: crate::fs::credentials::Permissions::root(0o755),
         }
     }
 
@@ -92,7 +94,12 @@ impl Inode for ProcDirectory {
             .ok_or(Errno::ENOENT)
     }
 
-    fn create(&self, _name: &str, _kind: InodeKind) -> FsResult<Arc<dyn Inode>> {
+    fn create(
+        &self,
+        _name: &str,
+        _kind: InodeKind,
+        _permissions: super::credentials::Permissions,
+    ) -> FsResult<Arc<dyn Inode>> {
         Err(Errno::EROFS)
     }
 

@@ -207,3 +207,40 @@ fn test_only_files_are_left_out_of_the_normal_image() {
             .contains("`test`")
     );
 }
+
+#[test]
+fn explicit_owners_and_directory_modes_round_trip() {
+    let base = scratch("owners");
+    write(&base.join("root/home/test/example"), b"example");
+    write(&base.join("private"), b"private");
+    let manifest_text = format!(
+        "{TREE}
+        [[directory]]
+        target = '/home/test'
+        uid = 1234
+        gid = 2345
+        mode = 0o700
+
+        [[file]]
+        source = 'private'
+        target = '/home/test/private'
+        uid = 1234
+        gid = 2345
+        mode = 0o600"
+    );
+    let image = manifest::parse(&manifest_text, &base, Flavour::Normal).unwrap();
+    let summary: Vec<_> = cpio::read(&image.to_cpio())
+        .unwrap()
+        .into_iter()
+        .map(|member| (member.path, member.mode, member.uid, member.gid))
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            ("home".into(), S_IFDIR | 0o755, 0, 0),
+            ("home/test".into(), S_IFDIR | 0o700, 1234, 2345),
+            ("home/test/example".into(), S_IFREG | 0o644, 0, 0),
+            ("home/test/private".into(), S_IFREG | 0o600, 1234, 2345),
+        ]
+    );
+}

@@ -1,6 +1,7 @@
 //! Build the SaeOS initramfs: a deterministic cpio newc archive from a
 //! manifest (`initramfs.toml`). Entries are sorted and all metadata (owner,
-//! timestamps, inode numbers) is fixed, so the same inputs always give the
+//! timestamps, inode numbers) comes from the manifest or uses deterministic
+//! defaults, so the same inputs always give the
 //! same bytes.
 
 pub mod cpio;
@@ -11,8 +12,25 @@ use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Node {
-    Directory,
-    File { mode: u32, data: Vec<u8> },
+    Directory(Option<Metadata>),
+    File { metadata: Metadata, data: Vec<u8> },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Metadata {
+    mode: u32,
+    uid: u32,
+    gid: u32,
+}
+
+impl Metadata {
+    const fn root(mode: u32) -> Self {
+        Self {
+            mode,
+            uid: 0,
+            gid: 0,
+        }
+    }
 }
 
 /// The image being built, keyed by relative path (`etc/hello`). A
@@ -50,17 +68,41 @@ impl Image {
         }
         self.add_parents(&path)?;
         match self.nodes.get(&path) {
-            Some(Node::Directory) => Ok(()),
+            Some(Node::Directory(_)) => Ok(()),
             Some(Node::File { .. }) => Err(format!("`/{path}` is both a file and a directory")),
             None => {
-                self.nodes.insert(path, Node::Directory);
+                self.nodes.insert(path, Node::Directory(None));
                 Ok(())
             }
         }
     }
 
-    /// Add a file (and its parent directories). Each file may be added once.
+    fn set_directory(&mut self, target: &str, metadata: Metadata) -> Result<(), String> {
+        let path = relative(target)?;
+        if path.is_empty() {
+            return Err("cannot set the image root's metadata".into());
+        }
+        self.add_directory(target)?;
+        match self.nodes.get_mut(&path) {
+            Some(Node::Directory(slot @ None)) => {
+                *slot = Some(metadata);
+                Ok(())
+            }
+            _ => Err(format!("directory `/{path}` has duplicate metadata")),
+        }
+    }
+
+    /// Add a root-owned file (and its parent directories).
     pub fn add_file(&mut self, target: &str, mode: u32, data: Vec<u8>) -> Result<(), String> {
+        self.add_file_with_metadata(target, Metadata::root(mode), data)
+    }
+
+    fn add_file_with_metadata(
+        &mut self,
+        target: &str,
+        metadata: Metadata,
+        data: Vec<u8>,
+    ) -> Result<(), String> {
         let path = relative(target)?;
         if path.is_empty() {
             return Err("`/` cannot be a file".to_string());
@@ -69,7 +111,7 @@ impl Image {
         if self.nodes.contains_key(&path) {
             return Err(format!("`/{path}` is listed twice"));
         }
-        self.nodes.insert(path, Node::File { mode, data });
+        self.nodes.insert(path, Node::File { metadata, data });
         Ok(())
     }
 
@@ -107,17 +149,22 @@ impl Image {
     pub fn members(&self) -> Vec<Member> {
         self.nodes
             .iter()
-            .map(|(path, node)| match node {
-                Node::Directory => Member {
+            .map(|(path, node)| {
+                let (kind, metadata, data) = match node {
+                    Node::Directory(metadata) => (
+                        S_IFDIR,
+                        metadata.unwrap_or(Metadata::root(0o755)),
+                        Vec::new(),
+                    ),
+                    Node::File { metadata, data } => (S_IFREG, *metadata, data.clone()),
+                };
+                Member {
                     path: path.clone(),
-                    mode: S_IFDIR | 0o755,
-                    data: Vec::new(),
-                },
-                Node::File { mode, data } => Member {
-                    path: path.clone(),
-                    mode: S_IFREG | mode,
-                    data: data.clone(),
-                },
+                    mode: kind | metadata.mode,
+                    uid: metadata.uid,
+                    gid: metadata.gid,
+                    data,
+                }
             })
             .collect()
     }

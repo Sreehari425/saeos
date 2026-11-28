@@ -38,8 +38,9 @@ pub struct ProcessControlBlock {
     /// Open files. Shared through `Arc` so file I/O happens outside the
     /// (interrupt-disabling) process-table lock.
     pub files: Arc<FileTable>,
-    /// Current directory, an absolute normalised path (`fs::path::resolve`).
+    /// Current directory, an absolute path normalized by the VFS.
     pub cwd: String,
+    pub credentials: crate::fs::credentials::Credentials,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,6 +72,7 @@ impl ProcessControlBlock {
             references: 0,
             files: Arc::new(FileTable::new()),
             cwd: String::from("/"),
+            credentials: crate::fs::credentials::Credentials::ROOT,
         }
     }
 }
@@ -86,6 +88,33 @@ pub struct ProcessTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn children_inherit_independent_credentials() {
+        use crate::fs::credentials::Credentials;
+
+        let mut table = ProcessTable::new();
+        let parent = table.create_init(TaskId(1)).unwrap();
+        assert_eq!(
+            table.process(parent).unwrap().credentials,
+            Credentials::ROOT
+        );
+        let login = table.create_child(parent, None, TaskId(2)).unwrap();
+        let account = Credentials {
+            uid: 1000,
+            gid: 1000,
+            groups: vec![29, 44],
+        };
+        table.process_mut(login).unwrap().credentials = account.clone();
+        let command = table.create_child(login, None, TaskId(3)).unwrap();
+        assert_eq!(table.process(command).unwrap().credentials, account);
+        table.process_mut(login).unwrap().credentials.groups.clear();
+        assert_eq!(table.process(command).unwrap().credentials, account);
+        assert_eq!(
+            table.process(parent).unwrap().credentials,
+            Credentials::ROOT
+        );
+    }
 
     #[test]
     fn process_keeps_resources_separate_from_threads() {
@@ -281,11 +310,15 @@ impl ProcessTable {
         address_space: Option<AddressSpaceId>,
         thread: TaskId,
     ) -> Result<ProcessId, ProcessError> {
-        if self.process(parent).is_none() {
-            return Err(ProcessError::UnknownProcess);
-        }
+        let credentials = self
+            .process(parent)
+            .ok_or(ProcessError::UnknownProcess)?
+            .credentials
+            .clone();
         let child = self.create(address_space, thread);
-        self.process_mut(child).expect("new process exists").parent = Some(parent);
+        let record = self.process_mut(child).expect("new process exists");
+        record.parent = Some(parent);
+        record.credentials = credentials;
         self.process_mut(parent)
             .ok_or(ProcessError::UnknownProcess)?
             .children

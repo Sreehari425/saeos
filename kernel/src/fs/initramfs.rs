@@ -17,6 +17,7 @@
 //! left out and reported, rather than left behind empty; the rest of the
 //! archive still unpacks.
 
+use super::credentials::Permissions;
 use super::errno::Errno;
 use super::inode::{Inode, InodeKind};
 use alloc::string::String;
@@ -57,6 +58,7 @@ pub struct Entry<'a> {
     pub path: String,
     pub kind: EntryKind,
     pub data: &'a [u8],
+    pub permissions: Permissions,
 }
 
 fn hex(field: &[u8]) -> Result<usize, CpioError> {
@@ -144,7 +146,13 @@ pub fn parse(archive: &[u8]) -> Result<Vec<Entry<'_>>, CpioError> {
             S_IFDIR => EntryKind::Directory,
             _ => return Err(CpioError::UnsupportedType(mode)),
         };
-        entries.push(Entry { path, kind, data });
+        let permissions = Permissions::new(fields[2] as u32, fields[3] as u32, mode as u16);
+        entries.push(Entry {
+            path,
+            kind,
+            data,
+            permissions,
+        });
     }
 }
 
@@ -159,9 +167,10 @@ pub struct Unpacked {
 }
 
 /// Unpack `archive` below `root`, creating parent directories as needed.
-/// A file that already exists (from an earlier archive) is replaced; an
-/// existing directory is kept. A damaged archive is an error; a file that
-/// cannot be written is skipped (see [`Unpacked::skipped`]).
+/// A file that already exists (from an earlier archive) is replaced. An
+/// explicit directory entry updates its metadata and keeps its children.
+/// A damaged archive is an error. A file that cannot be written is skipped
+/// (see [`Unpacked::skipped`]).
 pub fn unpack(root: &Arc<dyn Inode>, archive: &[u8]) -> Result<Unpacked, CpioError> {
     let entries = parse(archive)?;
     let mut unpacked = Unpacked::default();
@@ -178,7 +187,7 @@ pub fn unpack(root: &Arc<dyn Inode>, archive: &[u8]) -> Result<Unpacked, CpioErr
                     }
                     Ok(_) => return Err(CpioError::Filesystem(Errno::EISDIR)),
                     Err(Errno::ENOENT) => directory
-                        .create(component, InodeKind::File)
+                        .create(component, InodeKind::File, entry.permissions)
                         .map_err(CpioError::Filesystem)?,
                     Err(error) => return Err(CpioError::Filesystem(error)),
                 };
@@ -191,6 +200,11 @@ pub fn unpack(root: &Arc<dyn Inode>, archive: &[u8]) -> Result<Unpacked, CpioErr
                         .push((entry.path.clone(), error, entry.data.len() as u64));
                     continue;
                 }
+                file.update_permissions(&|permissions| {
+                    *permissions = entry.permissions;
+                    Ok(())
+                })
+                .map_err(CpioError::Filesystem)?;
                 unpacked.files += 1;
                 unpacked.bytes += entry.data.len() as u64;
             } else {
@@ -198,10 +212,26 @@ pub fn unpack(root: &Arc<dyn Inode>, archive: &[u8]) -> Result<Unpacked, CpioErr
                     Ok(existing) if existing.kind() == InodeKind::Directory => existing,
                     Ok(_) => return Err(CpioError::Filesystem(Errno::ENOTDIR)),
                     Err(Errno::ENOENT) => directory
-                        .create(component, InodeKind::Directory)
+                        .create(
+                            component,
+                            InodeKind::Directory,
+                            if last {
+                                entry.permissions
+                            } else {
+                                Permissions::root(0o755)
+                            },
+                        )
                         .map_err(CpioError::Filesystem)?,
                     Err(error) => return Err(CpioError::Filesystem(error)),
                 };
+                if last {
+                    directory
+                        .update_permissions(&|permissions| {
+                            *permissions = entry.permissions;
+                            Ok(())
+                        })
+                        .map_err(CpioError::Filesystem)?;
+                }
             }
         }
     }

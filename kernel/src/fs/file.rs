@@ -52,6 +52,7 @@ pub type Fd = u32;
 /// (after `dup` or `fork`), so they also share the offset, as in POSIX.
 pub struct OpenFile {
     pub inode: Arc<dyn Inode>,
+    node: Option<Arc<dyn Inode>>,
     pub flags: OpenFlags,
     /// Held for the whole read or write, so concurrent users of one open
     /// file see whole, sequential transfers.
@@ -60,11 +61,32 @@ pub struct OpenFile {
 
 impl OpenFile {
     pub fn new(inode: Arc<dyn Inode>, flags: OpenFlags) -> Arc<Self> {
+        Self::from_open(inode, None, flags)
+    }
+
+    pub(super) fn from_open(
+        node: Arc<dyn Inode>,
+        session: Option<Arc<dyn Inode>>,
+        flags: OpenFlags,
+    ) -> Arc<Self> {
+        let (inode, node) = match session {
+            Some(inode) => (inode, Some(node)),
+            None => (node, None),
+        };
         Arc::new(Self {
             inode,
+            node,
             flags,
             offset: Mutex::new(0),
         })
+    }
+
+    pub(super) fn stat(&self) -> super::Stat {
+        let mut stat = self.inode.stat();
+        if let Some(node) = &self.node {
+            stat.permissions = node.permissions();
+        }
+        stat
     }
 }
 
@@ -120,6 +142,28 @@ impl FileTable {
             slots.pop();
         }
         Ok(file)
+    }
+
+    pub fn close_range(&self, first: Fd, last: Fd) -> FsResult<()> {
+        if first > last {
+            return Err(Errno::EINVAL);
+        }
+        // Close device sessions outside the table lock.
+        let removed: Vec<_> = {
+            let mut slots = self.slots.lock();
+            let end = (last as usize).saturating_add(1).min(slots.len());
+            let start = (first as usize).min(end);
+            let removed = slots[start..end]
+                .iter_mut()
+                .filter_map(Option::take)
+                .collect();
+            while slots.last().is_some_and(Option::is_none) {
+                slots.pop();
+            }
+            removed
+        };
+        drop(removed);
+        Ok(())
     }
 
     pub fn open_count(&self) -> usize {

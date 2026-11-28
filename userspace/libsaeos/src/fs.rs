@@ -39,16 +39,24 @@ pub struct Metadata {
     pub file_type: FileType,
     pub size: u64,
     pub inode: u64,
+    pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
 }
 
 pub fn metadata(path: &str) -> Result<Metadata> {
     let mut stat = [0u8; 144];
     check(raw::stat(&c_path(path)?, &mut stat))?;
-    let field = |offset: usize| u64::from_le_bytes(stat[offset..offset + 8].try_into().unwrap());
+    let field64 = |offset: usize| u64::from_le_bytes(stat[offset..offset + 8].try_into().unwrap());
+    let field32 = |offset: usize| u32::from_le_bytes(stat[offset..offset + 4].try_into().unwrap());
+    let mode = field32(24);
     Ok(Metadata {
-        file_type: FileType::from_mode(field(24) as u32),
-        size: field(48),
-        inode: field(8),
+        file_type: FileType::from_mode(mode),
+        size: field64(48),
+        inode: field64(8),
+        mode: mode & 0o777,
+        uid: field32(28),
+        gid: field32(32),
     })
 }
 
@@ -119,6 +127,25 @@ pub fn remove_file(path: &str) -> Result<()> {
 
 pub fn remove_dir(path: &str) -> Result<()> {
     check(raw::rmdir(&c_path(path)?)).map(|_| ())
+}
+
+pub fn chmod(path: &str, mode: u32) -> Result<()> {
+    let path = c_path(path)?;
+    check(unsafe { raw::syscall3(raw::nr::CHMOD, path.as_ptr() as u64, mode.into(), 0) })
+        .map(|_| ())
+}
+
+pub fn chown(path: &str, uid: Option<u32>, gid: Option<u32>) -> Result<()> {
+    let path = c_path(path)?;
+    check(unsafe {
+        raw::syscall3(
+            raw::nr::CHOWN,
+            path.as_ptr() as u64,
+            uid.unwrap_or(u32::MAX).into(),
+            gid.unwrap_or(u32::MAX).into(),
+        )
+    })
+    .map(|_| ())
 }
 
 pub fn rename(old: &str, new: &str) -> Result<()> {

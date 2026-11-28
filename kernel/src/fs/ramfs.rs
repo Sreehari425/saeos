@@ -12,6 +12,7 @@
 //! as Linux's `lock_rename` does. Parent links have their own lock and are
 //! only read with entry maps unlocked.
 
+use super::credentials::Permissions;
 use super::errno::{Errno, FsResult};
 use super::inode::{DirEntry, FileSystem, Inode, InodeKind, Stat, check_name, new_fs_id};
 use super::lock::Mutex;
@@ -80,7 +81,7 @@ impl RamFs {
             limit,
             rename_lock: Mutex::new(()),
         });
-        let root = RamDir::new(&shared, Weak::new());
+        let root = RamDir::new(&shared, Weak::new(), Permissions::root(0o755));
         Arc::new(Self { root, shared })
     }
 
@@ -104,6 +105,7 @@ pub struct RamFile {
     ino: u64,
     shared: Arc<Shared>,
     data: Mutex<Vec<u8>>,
+    permissions: Mutex<Permissions>,
 }
 
 impl Drop for RamFile {
@@ -143,7 +145,19 @@ impl Inode for RamFile {
             kind: InodeKind::File,
             size: self.data.lock().len() as u64,
             nlink: 1,
+            permissions: self.permissions(),
         }
+    }
+
+    fn permissions(&self) -> Permissions {
+        *self.permissions.lock()
+    }
+
+    fn update_permissions(
+        &self,
+        change: &dyn Fn(&mut Permissions) -> FsResult<()>,
+    ) -> FsResult<()> {
+        change(&mut self.permissions.lock())
     }
 
     fn kind(&self) -> InodeKind {
@@ -192,13 +206,14 @@ pub struct RamDir {
     this: Weak<RamDir>,
     parent: Mutex<Weak<RamDir>>,
     entries: Mutex<BTreeMap<String, Arc<dyn Inode>>>,
+    permissions: Mutex<Permissions>,
     /// Set (with `entries` locked) when the directory is removed, so a task
     /// that already resolved it cannot create entries in it afterwards.
     dead: AtomicBool,
 }
 
 impl RamDir {
-    fn new(shared: &Arc<Shared>, parent: Weak<RamDir>) -> Arc<Self> {
+    fn new(shared: &Arc<Shared>, parent: Weak<RamDir>, permissions: Permissions) -> Arc<Self> {
         let ino = shared.allocate_ino();
         Arc::new_cyclic(|this| Self {
             ino,
@@ -206,6 +221,7 @@ impl RamDir {
             this: this.clone(),
             parent: Mutex::new(parent),
             entries: Mutex::new(BTreeMap::new()),
+            permissions: Mutex::new(permissions),
             dead: AtomicBool::new(false),
         })
     }
@@ -241,7 +257,19 @@ impl Inode for RamDir {
             kind: InodeKind::Directory,
             size: 0,
             nlink: 2 + subdirectories,
+            permissions: self.permissions(),
         }
+    }
+
+    fn permissions(&self) -> Permissions {
+        *self.permissions.lock()
+    }
+
+    fn update_permissions(
+        &self,
+        change: &dyn Fn(&mut Permissions) -> FsResult<()>,
+    ) -> FsResult<()> {
+        change(&mut self.permissions.lock())
     }
 
     fn kind(&self) -> InodeKind {
@@ -252,7 +280,12 @@ impl Inode for RamDir {
         self.entries.lock().get(name).cloned().ok_or(Errno::ENOENT)
     }
 
-    fn create(&self, name: &str, kind: InodeKind) -> FsResult<Arc<dyn Inode>> {
+    fn create(
+        &self,
+        name: &str,
+        kind: InodeKind,
+        permissions: Permissions,
+    ) -> FsResult<Arc<dyn Inode>> {
         check_name(name)?;
         let mut entries = self.entries.lock();
         if self.is_dead() {
@@ -266,8 +299,9 @@ impl Inode for RamDir {
                 ino: self.shared.allocate_ino(),
                 shared: self.shared.clone(),
                 data: Mutex::new(Vec::new()),
+                permissions: Mutex::new(permissions),
             }),
-            InodeKind::Directory => RamDir::new(&self.shared, self.this.clone()),
+            InodeKind::Directory => RamDir::new(&self.shared, self.this.clone(), permissions),
             // Device nodes live in devfs.
             InodeKind::CharDevice | InodeKind::Socket => return Err(Errno::EINVAL),
         };

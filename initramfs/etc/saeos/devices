@@ -1,0 +1,3 @@
+# Device       Group  Mode
+/dev/fb0       video  0660
+/dev/dsp       sound  0660

@@ -1,6 +1,7 @@
 //! The syscall table against the real VFS and a fake user address space.
 
 use crate::fake_user::FakeUser;
+use crate::fs::credentials::{CredentialChange, Credentials};
 use crate::fs::devfs::DevFs;
 use crate::fs::ramfs::RamFs;
 use crate::fs::vfs::Vfs;
@@ -23,6 +24,7 @@ pub(crate) struct FakeProcess {
     map: RefCell<MemoryMap>,
     fs_base: Cell<u64>,
     cwd: RefCell<String>,
+    credentials: RefCell<Credentials>,
     /// Whether child 9 has exited yet (for WNOHANG).
     child_exited: Cell<bool>,
     /// What execve was asked to run.
@@ -42,6 +44,14 @@ impl ProcessOps for FakeProcess {
 
     fn getppid(&self) -> u64 {
         1
+    }
+
+    fn credentials(&self) -> Credentials {
+        self.credentials.borrow().clone()
+    }
+
+    fn change_credentials(&self, change: CredentialChange) -> Result<(), Errno> {
+        change.apply(&mut self.credentials.borrow_mut())
     }
 
     fn wait(&self, pid: Option<u64>, no_hang: bool) -> Result<Option<(u64, i32)>, Errno> {
@@ -164,6 +174,7 @@ impl World {
                 map: RefCell::new(MemoryMap::new(&[], 0x50_0000, 0x7000_0000).unwrap()),
                 fs_base: Cell::new(0),
                 cwd: RefCell::new("/".to_string()),
+                credentials: RefCell::new(Credentials::ROOT),
                 child_exited: Cell::new(true),
                 exec: RefCell::new(None),
                 clock: Cell::new(0),
@@ -330,7 +341,7 @@ fn paths_flags_and_errors_follow_linux() {
 fn stat_layout_matches_x86_64() {
     let world = World::new();
     let path = world.string(0, "/sized");
-    let fd = world.call(OPEN, &[path, O_RDWR_CREAT]) as u64;
+    let fd = world.call(OPEN, &[path, O_RDWR_CREAT, 0o644]) as u64;
     let data = world.put(100, &[7; 1000]);
     world.call(WRITE, &[fd, data, 1000]);
     assert_eq!(world.call(STAT, &[path, BASE + 2000]), 0);
@@ -502,6 +513,7 @@ impl crate::fs::Inode for FakeDevice {
             kind: crate::fs::InodeKind::CharDevice,
             size: DEVICE_BYTES,
             nlink: 1,
+            permissions: crate::fs::credentials::Permissions::root(0o666),
         }
     }
 
@@ -845,4 +857,69 @@ fn ioctl_answers_terminal_queries_only_for_the_console() {
         world.call(IOCTL, &[console, abi::TCGETS, 0]),
         errno(Errno::EFAULT)
     );
+}
+
+#[test]
+fn credential_syscalls_set_groups_and_drop_ids() {
+    let world = World::new();
+    let console = world.string(0, "/dev/console");
+    let inherited = world.call(OPEN, &[console, O_RDWR_CREAT]) as u64;
+    let bytes = [44u32.to_le_bytes(), 29u32.to_le_bytes()].concat();
+    let groups = world.put(256, &bytes);
+    assert_eq!(world.call(GETUID, &[]), 0);
+    assert_eq!(world.call(SETGROUPS, &[2, 1]), errno(Errno::EFAULT));
+    assert_eq!(world.call(SETGROUPS, &[33, groups]), errno(Errno::EINVAL));
+    assert_eq!(world.call(SETGROUPS, &[2, groups]), 0);
+    assert_eq!(world.call(SETGID, &[1000]), 0);
+    assert_eq!(world.call(SETUID, &[1000]), 0);
+    for getter in [GETUID, GETEUID, GETGID, GETEGID] {
+        assert_eq!(world.call(getter, &[]), 1000);
+    }
+    assert_eq!(world.call(GETGROUPS, &[0, 0]), 2);
+    assert_eq!(
+        world.call(GETGROUPS, &[1, BASE + 512]),
+        errno(Errno::EINVAL)
+    );
+    assert_eq!(world.call(GETGROUPS, &[2, BASE + 512]), 2);
+    assert_eq!(world.user(512, 8), bytes);
+    assert_eq!(world.call(SETUID, &[1000]), 0);
+    assert_eq!(world.call(SETGID, &[1000]), 0);
+    for setter in [SETUID, SETGID] {
+        assert_eq!(world.call(setter, &[0]), errno(Errno::EPERM));
+    }
+    assert_eq!(world.call(SETGROUPS, &[0, 0]), errno(Errno::EPERM));
+    assert_eq!(world.call(OPEN, &[console, O_RDONLY]), errno(Errno::EACCES));
+    assert_eq!(world.call(WRITE, &[inherited, groups, 0]), 0);
+}
+
+#[test]
+fn permission_checks_apply_at_syscall_entry_points() {
+    let world = World::new();
+    let public = world.string(0, "/shared");
+    let secret = world.string(64, "/secret");
+    let through_secret = world.string(128, "/secret/../shared");
+    let relocated = world.string(192, "/secret/relocated");
+    assert_eq!(world.call(MKDIR, &[public, 0o777]), 0);
+    assert_eq!(world.call(MKDIR, &[secret, 0o700]), 0);
+    assert_eq!(world.call(SETGID, &[1000]), 0);
+    assert_eq!(world.call(SETUID, &[1000]), 0);
+    assert_eq!(
+        world.call(STAT, &[through_secret, BASE + 1024]),
+        errno(Errno::EACCES)
+    );
+    assert_eq!(world.call(CHDIR, &[secret]), errno(Errno::EACCES));
+    assert_eq!(world.call(CHDIR, &[public]), 0);
+    let note = world.string(256, "note");
+    let fd = world.call(OPEN, &[note, O_RDWR_CREAT, 0o640]);
+    assert!(fd >= 0);
+    assert_eq!(world.call(FSTAT, &[fd as u64, BASE + 1024]), 0);
+    for (offset, value) in [(24, abi::S_IFREG | 0o640), (28, 1000), (32, 1000)] {
+        assert_eq!(world.user(1024 + offset, 4), value.to_le_bytes());
+    }
+    assert_eq!(world.call(RENAME, &[note, relocated]), errno(Errno::EACCES));
+    assert_eq!(world.call(CHOWN, &[note, 0, 0]), errno(Errno::EPERM));
+    assert_eq!(world.call(CHMOD, &[note, 0]), 0);
+    assert_eq!(world.call(OPEN, &[note, O_RDONLY]), errno(Errno::EACCES));
+    assert_eq!(world.call(WRITE, &[fd as u64, BASE + 1200, 1]), 1);
+    assert_eq!(world.call(UNLINK, &[note]), 0);
 }

@@ -7,6 +7,7 @@
 //! for an inode that does not support it, so each filesystem implements only
 //! what it supports.
 
+use super::credentials::Permissions;
 use super::errno::{Errno, FsResult};
 use super::file::OpenFlags;
 use alloc::string::String;
@@ -31,6 +32,7 @@ pub struct Stat {
     pub kind: InodeKind,
     pub size: u64,
     pub nlink: u32,
+    pub permissions: Permissions,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,6 +44,17 @@ pub struct DirEntry {
 
 pub trait Inode: Send + Sync + Any {
     fn stat(&self) -> Stat;
+
+    fn permissions(&self) -> Permissions {
+        self.stat().permissions
+    }
+
+    fn update_permissions(
+        &self,
+        _change: &dyn Fn(&mut Permissions) -> FsResult<()>,
+    ) -> FsResult<()> {
+        Err(Errno::EROFS)
+    }
 
     fn kind(&self) -> InodeKind {
         self.stat().kind
@@ -65,7 +78,12 @@ pub trait Inode: Send + Sync + Any {
         Err(Errno::ENOTDIR)
     }
 
-    fn create(&self, _name: &str, _kind: InodeKind) -> FsResult<Arc<dyn Inode>> {
+    fn create(
+        &self,
+        _name: &str,
+        _kind: InodeKind,
+        _permissions: Permissions,
+    ) -> FsResult<Arc<dyn Inode>> {
         Err(Errno::ENOTDIR)
     }
 

@@ -38,7 +38,17 @@ pub mod nr {
     pub const MKDIR: u64 = 83;
     pub const RMDIR: u64 = 84;
     pub const UNLINK: u64 = 87;
+    pub const CHMOD: u64 = 90;
+    pub const CHOWN: u64 = 92;
+    pub const GETUID: u64 = 102;
+    pub const GETGID: u64 = 104;
+    pub const SETUID: u64 = 105;
+    pub const SETGID: u64 = 106;
+    pub const GETEUID: u64 = 107;
+    pub const GETEGID: u64 = 108;
     pub const GETPPID: u64 = 110;
+    pub const GETGROUPS: u64 = 115;
+    pub const SETGROUPS: u64 = 116;
     pub const GETDENTS64: u64 = 217;
     pub const CLOCK_GETTIME: u64 = 228;
     pub const CLOCK_NANOSLEEP: u64 = 230;
@@ -46,6 +56,7 @@ pub mod nr {
     pub const EXIT: u64 = 60;
     pub const EXIT_GROUP: u64 = 231;
     pub const ACCEPT4: u64 = 288;
+    pub const CLOSE_RANGE: u64 = 436;
 }
 
 /// Raw syscall: rax = number, args in rdi rsi rdx r10 r8 r9; the CPU
@@ -103,10 +114,18 @@ pub fn read(fd: u32, buffer: &mut [u8]) -> i64 {
 
 /// `path` must end with a NUL byte.
 pub fn open(path: &[u8], flags: u64) -> i64 {
+    open_mode(path, flags, 0o644)
+}
+
+pub fn open_mode(path: &[u8], flags: u64, mode: u32) -> i64 {
     if path.last() != Some(&0) {
         return -22; // EINVAL
     }
-    unsafe { syscall3(nr::OPEN, path.as_ptr() as u64, flags, 0) }
+    unsafe { syscall3(nr::OPEN, path.as_ptr() as u64, flags, u64::from(mode)) }
+}
+
+pub fn close_range(first: u32, last: u32) -> i64 {
+    unsafe { syscall3(nr::CLOSE_RANGE, first.into(), last.into(), 0) }
 }
 
 pub fn close(fd: u32) -> i64 {

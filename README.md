@@ -206,10 +206,19 @@ it runs on.
 
 ## Userspace
 
-A normal boot starts `/sbin/init`, which runs `/bin/sh` on the console
-(type `help` there). Boot with `CMDLINE="init=/bin/sh"` to skip init, or
+A normal boot starts `/sbin/init` as root. Init opens a console shell as
+`sae` in `/home/sae` (type `help` there and use `id` to see the current
+account). Boot with `CMDLINE="init=/bin/sh"` for a root recovery shell or
 `CMDLINE=saeos.kshell` for the in-kernel debug shell. Programs live in
 `userspace/` and build with `make userspace`.
+
+The boot image defines accounts in `/etc/passwd` and group membership in
+`/etc/group`. Set the console account in `/etc/saeos/console-user` and
+provision its home directory with a matching owner in `initramfs.toml`.
+Init reads `/etc/saeos/devices` for device group permissions. Its rows
+contain a device path, group name, and octal mode. The shipped policy gives
+the `video` group access to `/dev/fb0` and the `sound` group access to
+`/dev/dsp`. Changes to the running ramfs are lost on reboot.
 
 ## Initramfs and command line
 

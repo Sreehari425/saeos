@@ -116,6 +116,51 @@ pub fn parent_id() -> u64 {
     raw::getppid() as u64
 }
 
+pub fn uid() -> u32 {
+    unsafe { raw::syscall3(raw::nr::GETUID, 0, 0, 0) as u32 }
+}
+
+pub fn effective_uid() -> u32 {
+    unsafe { raw::syscall3(raw::nr::GETEUID, 0, 0, 0) as u32 }
+}
+
+pub fn gid() -> u32 {
+    unsafe { raw::syscall3(raw::nr::GETGID, 0, 0, 0) as u32 }
+}
+
+pub fn effective_gid() -> u32 {
+    unsafe { raw::syscall3(raw::nr::GETEGID, 0, 0, 0) as u32 }
+}
+
+pub fn groups() -> Result<Vec<u32>> {
+    let count = check(unsafe { raw::syscall3(raw::nr::GETGROUPS, 0, 0, 0) })?;
+    let mut groups = alloc::vec![0u32; count as usize];
+    let count =
+        check(unsafe { raw::syscall3(raw::nr::GETGROUPS, count, groups.as_mut_ptr() as u64, 0) })?;
+    groups.truncate(count as usize);
+    Ok(groups)
+}
+
+pub fn set_uid(uid: u32) -> Result<()> {
+    check(unsafe { raw::syscall3(raw::nr::SETUID, uid.into(), 0, 0) }).map(|_| ())
+}
+
+pub fn set_gid(gid: u32) -> Result<()> {
+    check(unsafe { raw::syscall3(raw::nr::SETGID, gid.into(), 0, 0) }).map(|_| ())
+}
+
+pub fn set_groups(groups: &[u32]) -> Result<()> {
+    check(unsafe {
+        raw::syscall3(
+            raw::nr::SETGROUPS,
+            groups.len() as u64,
+            groups.as_ptr() as u64,
+            0,
+        )
+    })
+    .map(|_| ())
+}
+
 pub fn set_current_dir(path: &str) -> Result<()> {
     check(raw::chdir(&c_path(path)?)).map(|_| ())
 }

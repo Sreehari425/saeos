@@ -24,19 +24,33 @@ pub const S_IFDIR: u32 = 0o040000;
 pub struct Member {
     pub path: String,
     pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
     pub data: Vec<u8>,
 }
 
 /// Append one entry. Any mode is accepted, so tests can write types the
 /// kernel must reject.
 pub fn push_entry(archive: &mut Vec<u8>, ino: u32, mode: u32, path: &str, data: &[u8]) {
+    push_with_owner(archive, ino, mode, 0, 0, path, data);
+}
+
+fn push_with_owner(
+    archive: &mut Vec<u8>,
+    ino: u32,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    path: &str,
+    data: &[u8],
+) {
     let start = archive.len();
     let nlink = if mode & S_IFMT == S_IFDIR { 2 } else { 1 };
     let fields = [
         ino,
         mode,
-        0, // uid
-        0, // gid
+        uid,
+        gid,
         nlink,
         0, // mtime: fixed, so builds are reproducible
         u32::try_from(data.len()).expect("cpio newc files are limited to 4 GiB"),
@@ -67,7 +81,15 @@ fn pad(archive: &mut Vec<u8>, start: usize) {
 pub fn write(members: &[Member]) -> Vec<u8> {
     let mut archive = Vec::new();
     for (member, ino) in members.iter().zip(1u32..) {
-        push_entry(&mut archive, ino, member.mode, &member.path, &member.data);
+        push_with_owner(
+            &mut archive,
+            ino,
+            member.mode,
+            member.uid,
+            member.gid,
+            &member.path,
+            &member.data,
+        );
     }
     push_entry(&mut archive, 0, 0, TRAILER, &[]);
     archive
@@ -106,6 +128,8 @@ pub fn read(archive: &[u8]) -> Result<Vec<Member>, String> {
         members.push(Member {
             path,
             mode: mode as u32,
+            uid: field(2)? as u32,
+            gid: field(3)? as u32,
             data: data.to_vec(),
         });
         offset = data_start + size.next_multiple_of(4);

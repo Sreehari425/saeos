@@ -8,6 +8,7 @@
 //! The operations mirror their Linux system calls, including which errno
 //! each failure returns, so the syscall layer can be a thin wrapper.
 
+use super::credentials::{Credentials, EXECUTE, Permissions, READ, WRITE};
 use super::errno::{Errno, FsResult};
 use super::file::{Fd, FileTable, OpenFile, OpenFlags, Whence};
 use super::inode::{DirEntry, FileSystem, Inode, InodeKind, NAME_MAX, Stat};
@@ -71,7 +72,7 @@ impl Vfs {
             }
             String::from("/")
         } else {
-            let (inode, normalized) = self.walk(path)?;
+            let (inode, normalized) = self.walk(path, &Credentials::ROOT)?;
             if inode.kind() != InodeKind::Directory {
                 return Err(Errno::ENOTDIR);
             }
@@ -112,20 +113,32 @@ impl Vfs {
     }
 
     /// Resolve a user-supplied `path`; empty paths do not exist (Linux).
-    fn walk(&self, path: &str) -> FsResult<(Arc<dyn Inode>, String)> {
+    fn walk(&self, path: &str, credentials: &Credentials) -> FsResult<(Arc<dyn Inode>, String)> {
         if path.is_empty() {
             return Err(Errno::ENOENT);
         }
-        self.walk_from_root(path)
+        self.walk_from_root(path, credentials)
     }
 
     /// Resolve `path` to an inode and its normalized path; "" is `/`.
-    fn walk_from_root(&self, path: &str) -> FsResult<(Arc<dyn Inode>, String)> {
+    fn walk_from_root(
+        &self,
+        path: &str,
+        credentials: &Credentials,
+    ) -> FsResult<(Arc<dyn Inode>, String)> {
         let root = self.mounted_root("/").ok_or(Errno::ENOENT)?;
         let mut stack: Vec<(String, Arc<dyn Inode>)> = alloc::vec![(String::from("/"), root)];
         for component in path.split('/') {
+            if component.is_empty() {
+                continue;
+            }
+            let (current_path, current) = stack.last().expect("walk stack is never empty");
+            if current.kind() != InodeKind::Directory {
+                return Err(Errno::ENOTDIR);
+            }
+            current.permissions().check(credentials, EXECUTE)?;
             match component {
-                "" | "." => {}
+                "." => {}
                 ".." => {
                     if stack.len() > 1 {
                         stack.pop();
@@ -134,10 +147,6 @@ impl Vfs {
                 name => {
                     if name.len() > NAME_MAX {
                         return Err(Errno::ENAMETOOLONG);
-                    }
-                    let (current_path, current) = stack.last().expect("walk stack is never empty");
-                    if current.kind() != InodeKind::Directory {
-                        return Err(Errno::ENOTDIR);
                     }
                     let child_path = join(current_path, name);
                     let child = match self.mounted_root(&child_path) {
@@ -153,8 +162,11 @@ impl Vfs {
             }
         }
         let (normalized, inode) = stack.pop().expect("walk stack is never empty");
-        if path.ends_with('/') && inode.kind() != InodeKind::Directory {
-            return Err(Errno::ENOTDIR);
+        if path.ends_with('/') {
+            if inode.kind() != InodeKind::Directory {
+                return Err(Errno::ENOTDIR);
+            }
+            inode.permissions().check(credentials, EXECUTE)?;
         }
         Ok((inode, normalized))
     }
@@ -162,7 +174,7 @@ impl Vfs {
     /// Resolve all but the last component. Paths that end in `.`, `..`, or
     /// name `/` itself have no entry to create or remove: `EINVAL`, or
     /// `EBUSY` for the root.
-    fn parent(&self, path: &str) -> FsResult<Parent> {
+    fn parent(&self, path: &str, credentials: &Credentials) -> FsResult<Parent> {
         if path.is_empty() {
             return Err(Errno::ENOENT);
         }
@@ -180,10 +192,13 @@ impl Vfs {
         if name.len() > NAME_MAX {
             return Err(Errno::ENAMETOOLONG);
         }
-        let (directory, directory_normalized) = self.walk_from_root(directory_path)?;
+        let (directory, directory_normalized) = self.walk_from_root(directory_path, credentials)?;
         if directory.kind() != InodeKind::Directory {
             return Err(Errno::ENOTDIR);
         }
+        directory
+            .permissions()
+            .check(credentials, WRITE | EXECUTE)?;
         Ok(Parent {
             path: join(&directory_normalized, name),
             directory,
@@ -192,33 +207,107 @@ impl Vfs {
     }
 
     pub fn stat(&self, path: &str) -> FsResult<Stat> {
-        self.walk(path).map(|(inode, _)| inode.stat())
+        self.stat_as(path, &Credentials::ROOT)
+    }
+
+    pub fn stat_as(&self, path: &str, credentials: &Credentials) -> FsResult<Stat> {
+        self.walk(path, credentials).map(|(inode, _)| inode.stat())
+    }
+
+    pub fn chdir(&self, path: &str, credentials: &Credentials) -> FsResult<String> {
+        let (inode, normalized) = self.walk(path, credentials)?;
+        if inode.kind() != InodeKind::Directory {
+            return Err(Errno::ENOTDIR);
+        }
+        inode.permissions().check(credentials, EXECUTE)?;
+        Ok(normalized)
+    }
+
+    pub fn chmod(&self, path: &str, mode: u16, credentials: &Credentials) -> FsResult<()> {
+        let (inode, _) = self.walk(path, credentials)?;
+        inode.update_permissions(&|permissions| {
+            if credentials.uid != 0 && credentials.uid != permissions.uid {
+                return Err(Errno::EPERM);
+            }
+            permissions.mode = mode & 0o777;
+            Ok(())
+        })
+    }
+
+    pub fn chown(
+        &self,
+        path: &str,
+        uid: Option<u32>,
+        gid: Option<u32>,
+        credentials: &Credentials,
+    ) -> FsResult<()> {
+        if credentials.uid != 0 {
+            return Err(Errno::EPERM);
+        }
+        let (inode, _) = self.walk(path, credentials)?;
+        inode.update_permissions(&|permissions| {
+            if let Some(uid) = uid {
+                permissions.uid = uid;
+            }
+            if let Some(gid) = gid {
+                permissions.gid = gid;
+            }
+            Ok(())
+        })
     }
 
     pub fn open(&self, files: &FileTable, path: &str, flags: OpenFlags) -> FsResult<Fd> {
+        self.open_as(files, path, flags, 0o644, &Credentials::ROOT)
+    }
+
+    pub fn open_as(
+        &self,
+        files: &FileTable,
+        path: &str,
+        flags: OpenFlags,
+        mode: u16,
+        credentials: &Credentials,
+    ) -> FsResult<Fd> {
         if !flags.contains(OpenFlags::READ) && !flags.contains(OpenFlags::WRITE) {
             return Err(Errno::EINVAL);
         }
-        let inode = match self.walk(path) {
+        let (inode, created) = match self.walk(path, credentials) {
             Ok((inode, _)) => {
                 if flags.contains(OpenFlags::CREATE | OpenFlags::EXCL) {
                     return Err(Errno::EEXIST);
                 }
-                inode
+                (inode, false)
             }
             Err(Errno::ENOENT) if flags.contains(OpenFlags::CREATE) => {
-                let parent = self.parent(path)?;
-                match parent.directory.create(&parent.name, InodeKind::File) {
-                    Ok(inode) => inode,
+                if path.ends_with('/') {
+                    return Err(Errno::EISDIR);
+                }
+                let parent = self.parent(path, credentials)?;
+                let permissions = Permissions::new(credentials.uid, credentials.gid, mode);
+                match parent
+                    .directory
+                    .create(&parent.name, InodeKind::File, permissions)
+                {
+                    Ok(inode) => (inode, true),
                     // Lost a race with another creator.
                     Err(Errno::EEXIST) if !flags.contains(OpenFlags::EXCL) => {
-                        parent.directory.lookup(&parent.name)?
+                        (parent.directory.lookup(&parent.name)?, false)
                     }
                     Err(error) => return Err(error),
                 }
             }
             Err(error) => return Err(error),
         };
+        if !created {
+            let mut requested = 0;
+            if flags.contains(OpenFlags::READ) {
+                requested |= READ;
+            }
+            if flags.contains(OpenFlags::WRITE) {
+                requested |= WRITE;
+            }
+            inode.permissions().check(credentials, requested)?;
+        }
         match inode.kind() {
             InodeKind::Directory => {
                 if flags.contains(OpenFlags::WRITE) || flags.contains(OpenFlags::TRUNC) {
@@ -234,8 +323,8 @@ impl Vfs {
             InodeKind::CharDevice => {}
             InodeKind::Socket => return Err(Errno::EOPNOTSUPP),
         }
-        let inode = inode.open(flags)?.unwrap_or(inode);
-        files.insert(OpenFile::new(inode, flags))
+        let session = inode.open(flags)?;
+        files.insert(OpenFile::from_open(inode, session, flags))
     }
 
     pub fn close(&self, files: &FileTable, fd: Fd) -> FsResult<()> {
@@ -312,7 +401,7 @@ impl Vfs {
     }
 
     pub fn fstat(&self, files: &FileTable, fd: Fd) -> FsResult<Stat> {
-        Ok(files.get(fd)?.inode.stat())
+        Ok(files.get(fd)?.stat())
     }
 
     pub fn ftruncate(&self, files: &FileTable, fd: Fd, size: u64) -> FsResult<()> {
@@ -366,19 +455,31 @@ impl Vfs {
     }
 
     pub fn mkdir(&self, path: &str) -> FsResult<()> {
-        let parent = match self.parent(path) {
+        self.mkdir_as(path, 0o755, &Credentials::ROOT)
+    }
+
+    pub fn mkdir_as(&self, path: &str, mode: u16, credentials: &Credentials) -> FsResult<()> {
+        let parent = match self.parent(path, credentials) {
             // `mkdir /` and `mkdir /a/..`: the target exists.
             Err(Errno::EBUSY | Errno::EINVAL) => return Err(Errno::EEXIST),
             result => result?,
         };
         parent
             .directory
-            .create(&parent.name, InodeKind::Directory)
+            .create(
+                &parent.name,
+                InodeKind::Directory,
+                Permissions::new(credentials.uid, credentials.gid, mode),
+            )
             .map(|_| ())
     }
 
     pub fn unlink(&self, path: &str) -> FsResult<()> {
-        let parent = match self.parent(path) {
+        self.unlink_as(path, &Credentials::ROOT)
+    }
+
+    pub fn unlink_as(&self, path: &str, credentials: &Credentials) -> FsResult<()> {
+        let parent = match self.parent(path, credentials) {
             Err(Errno::EBUSY) => return Err(Errno::EISDIR),
             result => result?,
         };
@@ -389,7 +490,11 @@ impl Vfs {
     }
 
     pub fn rmdir(&self, path: &str) -> FsResult<()> {
-        let parent = self.parent(path)?;
+        self.rmdir_as(path, &Credentials::ROOT)
+    }
+
+    pub fn rmdir_as(&self, path: &str, credentials: &Credentials) -> FsResult<()> {
+        let parent = self.parent(path, credentials)?;
         if self.is_mount_point(&parent.path) {
             return Err(Errno::EBUSY);
         }
@@ -397,8 +502,12 @@ impl Vfs {
     }
 
     pub fn rename(&self, old: &str, new: &str) -> FsResult<()> {
-        let source = self.parent(old)?;
-        let target = self.parent(new)?;
+        self.rename_as(old, new, &Credentials::ROOT)
+    }
+
+    pub fn rename_as(&self, old: &str, new: &str, credentials: &Credentials) -> FsResult<()> {
+        let source = self.parent(old, credentials)?;
+        let target = self.parent(new, credentials)?;
         if self.is_mount_point(&source.path) || self.is_mount_point(&target.path) {
             return Err(Errno::EBUSY);
         }
@@ -412,6 +521,18 @@ impl Vfs {
 
     /// The inode at `path` (for in-kernel users that hold no descriptor).
     pub fn lookup(&self, path: &str) -> FsResult<Arc<dyn Inode>> {
-        self.walk(path).map(|(inode, _)| inode)
+        self.walk(path, &Credentials::ROOT).map(|(inode, _)| inode)
+    }
+
+    pub fn executable(&self, path: &str, credentials: &Credentials) -> FsResult<Arc<dyn Inode>> {
+        let (inode, _) = self.walk(path, credentials)?;
+        let permissions = inode.permissions();
+        if inode.kind() != InodeKind::File
+            || (credentials.uid == 0 && permissions.mode & 0o111 == 0)
+        {
+            return Err(Errno::EACCES);
+        }
+        permissions.check(credentials, EXECUTE)?;
+        Ok(inode)
     }
 }

@@ -147,3 +147,14 @@ test = true
 source = "target/clip.wav"
 target = "/test/clip.wav"
 test = true
+
+[[directory]]
+target = "/home/sae"
+uid = 1000
+gid = 1000
+mode = 0o700
+
+[[file]]
+source = "target/x86_64-saeos/release/id"
+target = "/bin/id"
+mode = 0o755

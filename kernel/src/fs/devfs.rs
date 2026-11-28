@@ -4,9 +4,11 @@
 //! as files; `/dev/dsp` and `/dev/fb0` hand each open its own inode
 //! (`sound/mod.rs`, `drivers/fb.rs`).
 
+use super::credentials::Permissions;
 use super::errno::{Errno, FsResult};
 use super::file::OpenFlags;
 use super::inode::{DirEntry, FileSystem, Inode, InodeKind, Stat, new_fs_id};
+use super::lock::Mutex;
 use alloc::string::ToString;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -44,6 +46,7 @@ struct DeviceNode {
     ino: u64,
     fs_id: u64,
     device: Device,
+    permissions: Mutex<Permissions>,
 }
 
 impl Inode for DeviceNode {
@@ -54,7 +57,19 @@ impl Inode for DeviceNode {
             kind: InodeKind::CharDevice,
             size: 0,
             nlink: 1,
+            permissions: self.permissions(),
         }
+    }
+
+    fn permissions(&self) -> Permissions {
+        *self.permissions.lock()
+    }
+
+    fn update_permissions(
+        &self,
+        change: &dyn Fn(&mut Permissions) -> FsResult<()>,
+    ) -> FsResult<()> {
+        change(&mut self.permissions.lock())
     }
 
     fn kind(&self) -> InodeKind {
@@ -162,6 +177,7 @@ impl Inode for DeviceDirectory {
             kind: InodeKind::Directory,
             size: 0,
             nlink: 2,
+            permissions: Permissions::root(0o755),
         }
     }
 
@@ -178,7 +194,12 @@ impl Inode for DeviceDirectory {
     }
 
     // The device set is fixed: nothing can be added or removed.
-    fn create(&self, _name: &str, _kind: InodeKind) -> FsResult<Arc<dyn Inode>> {
+    fn create(
+        &self,
+        _name: &str,
+        _kind: InodeKind,
+        _permissions: Permissions,
+    ) -> FsResult<Arc<dyn Inode>> {
         Err(Errno::EROFS)
     }
 
@@ -221,7 +242,23 @@ impl DevFs {
         let nodes = DEVICES
             .iter()
             .zip(2u64..)
-            .map(|(&(name, device), ino)| (name, Arc::new(DeviceNode { ino, fs_id, device })))
+            .map(|(&(name, device), ino)| {
+                let mode = match device {
+                    Device::Null | Device::Zero => 0o666,
+                    Device::Urandom => 0o444,
+                    Device::Console | Device::Dsp | Device::Fb => 0o600,
+                };
+                let permissions = Mutex::new(Permissions::root(mode));
+                (
+                    name,
+                    Arc::new(DeviceNode {
+                        ino,
+                        fs_id,
+                        device,
+                        permissions,
+                    }),
+                )
+            })
             .collect();
         Arc::new(Self {
             root: Arc::new(DeviceDirectory { fs_id, nodes }),

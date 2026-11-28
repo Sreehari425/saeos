@@ -660,7 +660,7 @@ pub fn exec_test() -> bool {
             after
         );
     }
-    let errors_ok = exec::prepare("/etc/hello", &[], &[]).err() == Some(Errno::ENOEXEC)
+    let errors_ok = exec::prepare("/etc/hello", &[], &[]).err() == Some(Errno::EACCES)
         && exec::prepare("/missing", &[], &[]).err() == Some(Errno::ENOENT)
         && exec::prepare("/bin", &[], &[]).err() == Some(Errno::EACCES);
     if !errors_ok {
