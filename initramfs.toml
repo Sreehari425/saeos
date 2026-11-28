@@ -6,6 +6,12 @@
 source = "initramfs"
 target = "/"
 
+# Demo console password. Set the mode explicitly outside the default tree.
+[[file]]
+source = "configs/console.shadow"
+target = "/etc/shadow"
+mode = 0o600
+
 # User programs (built by `make userspace` for userspace/x86_64-saeos.json).
 [[file]]
 source = "target/x86_64-saeos/release/hello"

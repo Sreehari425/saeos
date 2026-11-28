@@ -2,11 +2,11 @@
 
 ## Userspace
 
-A normal boot starts `/sbin/init` as root. Init starts `/bin/login --autologin`,
-which opens a console shell as `sae` in `/home/sae`. After the shell exits,
-init starts a fresh login that rereads the account and group files. Type
-`help` in the shell or use `id` to see the current account. Boot with
-`CMDLINE="init=/bin/sh"` for a root recovery shell or
+A normal boot starts `/sbin/init` as root and opens a console shell as `sae`
+in `/home/sae`. Type `logout` or `exit` to return to the login prompt. Sign
+back in as `sae` with the demo password `1234`. Each login rereads the account
+and group files. Type `help` in the shell or use `id` to see the current
+account. Boot with `CMDLINE="init=/bin/sh"` for a root recovery shell or
 `CMDLINE=saeos.kshell` for the in-kernel debug shell. Programs live in
 [`userspace/`](../userspace/) and build with `make userspace`.
 
@@ -21,12 +21,15 @@ the `video` group access to `/dev/fb0` and the `sound` group access to
 
 ### Console password login
 
-Set `/etc/saeos/console-mode` in the boot image to `password` to prompt for
-a username and password. For each non-root account, add a `username:hash`
-line to `/etc/shadow`. Install it through the initramfs manifest as
-UID and GID `0` with mode `0o600`. A `!` in place of the hash locks the
-account for password login. Boot with `CMDLINE="init=/bin/sh"` for root
-recovery.
+The shipped `/etc/saeos/console-mode` is `autologin-once`, which opens the
+first shell automatically and requires a password for subsequent logins.
+Set it to `password` to prompt from boot, or `autologin` to open a shell
+automatically after every exit. A missing mode file also selects `autologin`.
+
+The initramfs manifest installs [`configs/console.shadow`](../configs/console.shadow)
+as `/etc/shadow`, with UID and GID `0` and mode `0o600`. Add a `username:hash`
+line per non-root account. A `!` in place of the hash locks the account for
+password login.
 
 Generate a compatible Argon2id hash on the host with the `argon2` CLI and
 `openssl`. The password is read without echo and passed on standard input.

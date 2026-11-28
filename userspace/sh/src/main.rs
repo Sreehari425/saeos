@@ -8,7 +8,7 @@
 //!
 //! Each line is parsed by `parse.rs` (quotes, `$VAR`, `$?`, `>`, `>>`,
 //! `<`, `;`). Builtins: `cd`, `pwd`, `echo`, `export`, `unset`, `exit`,
-//! `help`. Anything else is looked up in `PATH` and run with `fork` +
+//! `logout`, `help`. Anything else is looked up in `PATH` and run with `fork` +
 //! `execve` + `wait4`; its redirections are applied in the child with
 //! `dup2`. The exit status is the last command's (`$?`): its exit code,
 //! 127 if not found, or 128 + the signal that killed it.
@@ -33,13 +33,13 @@ entry!(main);
 struct Shell {
     variables: BTreeMap<String, String>,
     status: i32,
-    /// Set by `exit`: stop and exit with this.
+    /// Exit status requested by `exit` or `logout`.
     exit: Option<i32>,
 }
 
 const HELP: &str = "\
 builtins: cd [DIR], pwd, echo [-n] ARGS, export NAME=VALUE, unset NAME,
-          exit [CODE], help
+          exit [CODE], logout [CODE], help
 programs in $PATH run with fork + exec; redirect with > >> <, chain with ;
 quote with '...' or \"...\"; $NAME and $? expand
 ";
@@ -175,7 +175,7 @@ impl Shell {
                     }
                 }
             }
-            "exit" => {
+            "exit" | "logout" => {
                 let code = match arguments.first() {
                     None => self.status,
                     Some(code) => code.parse().unwrap_or(2),

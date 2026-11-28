@@ -95,6 +95,12 @@ def overlay(directory, base, name, files, home="", modes=None):
     return result
 
 
+def sign_in(guest, prompt):
+    guest.command("sae", b"Password: ")
+    output = guest.command("1234", prompt)
+    assert b"1234" not in output, "password was echoed"
+
+
 def password_login(runner, image, prompt, identity):
     with Guest(runner, image) as guest:
         guest.expect(b"login: ")
@@ -105,9 +111,7 @@ def password_login(runner, image, prompt, identity):
             assert prompt not in output, "rejected login opened a shell"
             guest.expect(b"login: ")
 
-        guest.command("sae", b"Password: ")
-        output = guest.command("1234", prompt)
-        assert b"1234" not in output, "password was echoed"
+        sign_in(guest, prompt)
         output = guest.command("id", prompt)
         line(output, b"id")  # Terminal echo is enabled again.
         line(output, identity)
@@ -125,8 +129,9 @@ def main(base, runner):
             "/etc/saeos/console-user": "visitor\n",
             "/etc/saeos/devices": "/dev/fb0 display 0660\n/dev/dsp audio 0660\n",
         }, "/home/visitor")
-        invalid = overlay(directory, base, "invalid", {"/etc/saeos/console-user": "root\n"})
-        malformed = overlay(directory, base, "malformed", {"/etc/passwd": "invalid account record\n"})
+        autologin = overlay(directory, base, "autologin", {"/etc/saeos/console-mode": "autologin\n"})
+        invalid = overlay(directory, autologin, "invalid", {"/etc/saeos/console-user": "root\n"})
+        malformed = overlay(directory, autologin, "malformed", {"/etc/passwd": "invalid account record\n"})
         shadow = Path("userspace/tests/shadow.fixture").read_text()
         password_image = overlay(directory, base, "password", {
             "/etc/saeos/console-mode": "password\n",
@@ -149,6 +154,15 @@ def main(base, runner):
             output = guest.command("/bin/login --autologin", prompt)
             line(output, b"login: autologin requires UID 0")
             line(guest.command("echo $?", prompt), b"1")
+            output = guest.command("logout", b"login: ")
+            assert prompt not in output, "logout started another autologin shell"
+            sign_in(guest, prompt)
+            line(guest.command("id", prompt), identity)
+            assert b"Permission denied" in guest.command("cat /etc/shadow", prompt)
+            guest.command("logout", b"login: ")
+
+        with Guest(runner, autologin) as guest:
+            guest.expect(prompt)
             guest.command("exit 127", prompt)
             line(guest.command("id", prompt), identity)
 

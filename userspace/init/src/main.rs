@@ -55,11 +55,12 @@ fn configure_devices() -> Result<()> {
     Ok(())
 }
 
-fn login_option() -> Result<&'static str> {
+fn login_option(first_login: bool) -> Result<&'static str> {
     match fs::read_to_string("/etc/saeos/console-mode") {
         Ok(mode) => match mode.trim() {
             "autologin" => Ok("--autologin"),
-            "password" => Ok("--password"),
+            "autologin-once" if first_login => Ok("--autologin"),
+            "autologin-once" | "password" => Ok("--password"),
             _ => Err(Errno::EINVAL),
         },
         Err(Errno::ENOENT) => Ok("--autologin"),
@@ -67,13 +68,13 @@ fn login_option() -> Result<&'static str> {
     }
 }
 
-fn start_login() -> Result<u64> {
+fn start_login(first_login: bool) -> Result<u64> {
     let console = File::open_read_write("/dev/console")?;
     tty::renew_console(console.fd())?;
     session::install_stdio(console.fd())?;
     drop(console);
 
-    let option = login_option()?;
+    let option = login_option(first_login)?;
     match process::fork()? {
         Fork::Child => {
             let error = process::exec_inherit(LOGIN, &["login", option]);
@@ -101,6 +102,7 @@ fn main(_args: Args) -> i32 {
     println!("init: SaeOS userspace is up (pid {})", process::id());
     let mut next_launch = time::now();
     let mut devices_configured = false;
+    let mut first_login = true;
     loop {
         time::sleep_until(next_launch);
         // Collect any adopted children that exited during the restart delay.
@@ -114,8 +116,11 @@ fn main(_args: Args) -> i32 {
             devices_configured = true;
         }
         next_launch = time::now().saturating_add(time::NANOS_PER_SECOND);
-        match start_login() {
-            Ok(pid) => wait_for_login(pid),
+        match start_login(first_login) {
+            Ok(pid) => {
+                first_login = false;
+                wait_for_login(pid);
+            }
             Err(error) => eprintln!("init: cannot prepare or fork console login ({error})"),
         }
     }
