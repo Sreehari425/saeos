@@ -7,7 +7,15 @@ more
 content
 more
 file.txt
-file          13 file.txt
+.
+..
+.hidden
+file.txt
+-rw-r--r--   1       13 root                -  file.txt
+drwxr-xr-x   2        - root                -  .
+drwxr-xr-x   3        - root                -  ..
+-rw-r--r--   1        7 root                -  .secret
+-dash
 status 1
 status 0
 not found 127
