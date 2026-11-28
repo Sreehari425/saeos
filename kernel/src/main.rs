@@ -24,6 +24,7 @@ pub mod mm;
 #[cfg(feature = "net")]
 pub mod net;
 pub mod process;
+mod random;
 pub mod scheduler;
 #[cfg(feature = "kernel-shell")]
 pub mod shell;
@@ -342,6 +343,7 @@ pub fn kernel_main_high(handoff: Handoff) -> ! {
     #[cfg(feature = "serial")]
     drivers::serial::enable_receive_interrupts();
     scheduler::init();
+    random::start();
     #[cfg(feature = "net")]
     net::start();
     println!("[OK] Scheduler initialized; starting the first task.\n");

@@ -16,6 +16,8 @@ pub mod pci;
 pub mod serial;
 pub mod tty;
 pub mod vga;
+#[cfg(feature = "virtio-rng")]
+pub mod virtio_rng;
 
 pub use console::{backspace, clear_screen, set_color};
 pub use keyboard::pop_key;

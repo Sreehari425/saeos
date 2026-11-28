@@ -81,8 +81,8 @@ mod runtime {
             return;
         };
         // DHCP transactions need a per-client identifier even on CPUs without RDRAND.
-        let xid = crate::arch::x86_64::cpu::rdrand64().map_or_else(
-            || u32::from_be_bytes([mac[2], mac[3], mac[4], mac[5]]) ^ crate::time::now_ns() as u32,
+        let xid = crate::random::word().map_or_else(
+            |_| u32::from_be_bytes([mac[2], mac[3], mac[4], mac[5]]) ^ crate::time::now_ns() as u32,
             |value| value as u32,
         );
         let mut stack = Stack::new(mac, settings, xid, now());

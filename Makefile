@@ -58,7 +58,7 @@ BIOS_TEST_IMAGE := ./scripts/runner-bios-x86_64.sh target/$(BIOS_TARGET)/debug/$
 UEFI_TEST_IMAGE := ./scripts/runner-uefi-x86_64.sh target/$(UEFI_TARGET)/debug/$(KERNEL).efi $(ACCEL_ARGS)
 
 .PHONY: check-std-lock userspace initramfs initramfs-test all bios uefi asm asm-bios asm-uefi run run-uefi run-debug run-uefi-debug debug debug-uefi gdb gdb-uefi symbolize check menuconfig defconfig tinyconfig olddefconfig savedefconfig
-.PHONY: net-test net-peer-test tcp-test
+.PHONY: net-test net-peer-test tcp-test rng-test
 .PHONY: headers_check headers_install clean distclean mrproper nix-gc fmt-check clippy host-test kani kani-mapping verus-check lean-check verify mm-test miri mm-stress mm-stress-uefi mm-guard-test fault-test panic-lock-test boot-test user-test sound-test fb-test badapple-test badapple-data iso iso-test test help
 
 all: bios
@@ -201,7 +201,7 @@ miri:
 
 # Host tests plus every QEMU test on both boot paths; each run ends with the
 # kernel's own verdict through isa-debug-exit.
-test: host-test miri boot-test user-test net-peer-test tcp-test sound-test fb-test badapple-test iso-test mm-guard-test fault-test panic-lock-test
+test: host-test miri boot-test user-test net-peer-test tcp-test rng-test sound-test fb-test badapple-test iso-test mm-guard-test fault-test panic-lock-test
 
 # Each target boots twice: on QEMU's default CPU, and with -cpu max, where
 # SMEP/SMAP exist and the user-memory test checks they are enforced.
@@ -279,9 +279,9 @@ net-test: initramfs-test
 
 # The DNS fixture uses a private inherited socket, with no external resolver.
 define net_peer_test
-	CMDLINE='net=static net.addr=192.0.2.15/24 net.dns=192.0.2.53 $(NET_INIT) hostname' \
-	    QEMU_TEST_TIMEOUT=25 QEMU_TEST_EXPECT="$$(printf 'PING ping[.]test [(]192[.]0[.]2[.]2[)]\n1 packets transmitted, 1 received\n$(NET_EXPECT)')" \
-	    INITRAMFS=$(INITRAMFS_TEST_IMAGE) python3 ./scripts/net-peer.py ./scripts/run-qemu-test.sh $(1) -m 2G -cpu max
+	CMDLINE='net=static net.addr=192.0.2.15/24 net.dns=192.0.2.53 $(NET_INIT) $(or $(2),hostname)' \
+	    QEMU_TEST_TIMEOUT=25 QEMU_TEST_EXPECT="$$(printf 'PING ping[.]test [(]192[.]0[.]2[.]2[)]\n1 packets transmitted, 1 received\n$(NET_EXPECT)$(if $(2),\nusertest: rng ready)')" \
+	    INITRAMFS=$(INITRAMFS_TEST_IMAGE) python3 ./scripts/net-peer.py ./scripts/run-qemu-test.sh $(1) -m 2G $(or $(3),-cpu max)
 endef
 
 net-peer-test: net-test
@@ -290,7 +290,7 @@ net-peer-test: net-test
 
 # A local HTTP server and a localhost-only forwarding rule exercise both TCP directions.
 define tcp_test
-	INITRAMFS=$(INITRAMFS_TEST_IMAGE) python3 ./scripts/tcp-test.py ./scripts/run-qemu-test.sh $(1) -m 2G -cpu max
+	INITRAMFS=$(INITRAMFS_TEST_IMAGE) python3 ./scripts/tcp-test.py ./scripts/run-qemu-test.sh $(1) -m 2G $(or $(2),-cpu max)
 endef
 
 tcp-test: initramfs-test
@@ -298,6 +298,22 @@ tcp-test: initramfs-test
 	$(call tcp_test,$(BIOS_TEST_IMAGE))
 	cargo build -p $(KERNEL) --target $(UEFI_TARGET) --features $(UEFI_TEST_FEATURES),user-test,e1000
 	$(call tcp_test,$(UEFI_TEST_IMAGE))
+
+RNG_NO_CPU := -cpu max$(COMMA)-rdrand
+RNG_VIRTIO := $(RNG_NO_CPU) -object rng-random$(COMMA)id=hostrng$(COMMA)filename=/dev/urandom -device virtio-rng-pci$(COMMA)rng=hostrng$(COMMA)disable-legacy=on
+
+define rng_tests
+	CMDLINE='init=/test/bin/usertest -- rng' QEMU_TEST_TIMEOUT=25 QEMU_TEST_EXPECT='usertest: rng ready' $(USER_TEST_RUN) $(1) -m 2G -cpu max -nic none
+	$(call net_peer_test,$(1),hostname-rng,$(RNG_VIRTIO))
+	$(call tcp_test,$(1),$(RNG_VIRTIO))
+	CMDLINE='$(NET_INIT) dhcp-no-rng' QEMU_TEST_TIMEOUT=25 QEMU_TEST_EXPECT="$$(printf 'usertest: rng unavailable\n3 packets transmitted, 3 received\n$(NET_EXPECT)')" $(USER_TEST_RUN) $(1) -m 2G $(RNG_NO_CPU) $(NET_DHCP)
+endef
+
+rng-test: initramfs-test
+	cargo build -p $(KERNEL) --target $(BIOS_TARGET) --features $(BIOS_TEST_FEATURES),user-test,e1000,virtio-rng
+	$(call rng_tests,$(BIOS_TEST_IMAGE))
+	cargo build -p $(KERNEL) --target $(UEFI_TARGET) --features $(UEFI_TEST_FEATURES),user-test,e1000,virtio-rng
+	$(call rng_tests,$(UEFI_TEST_IMAGE))
 
 # Sound: usertest plays tones on each sound card while QEMU records what
 # the card outputs; check-wav.py then requires each tone, in order, at its
@@ -467,11 +483,14 @@ nix-gc:
 help:
 	@echo "SaeOS build targets:"
 	@echo "  all bios uefi asm asm-bios asm-uefi run run-uefi run-debug run-uefi-debug check"
-	@echo "  run options: make run-uefi QEMU_ARGS=\"-m 16g\" CMDLINE=\"loglevel=debug\" SOUND=pipewire SOUND_CARD=hda"
+	@printf '%s\n' '  UEFI example with DHCP networking and HDA audio' \
+	    '    make run-uefi KVM=false RUN_MEM=16G CMDLINE="loglevel=debug" \' \
+	    '      QEMU_ARGS="-cpu max -nic user,model=e1000" SOUND=pipewire SOUND_CARD=hda' \
+	    '    With KVM and host RDRAND, use KVM=true and -cpu host.'
 	@echo "  userspace initramfs initramfs-test (from initramfs.toml)"
 	@echo "  iso: target/saeos.iso for BIOS and UEFI, CD or USB stick (CMDLINE built in)"
 	@echo "  menuconfig defconfig tinyconfig olddefconfig savedefconfig"
-	@echo "  test boot-test user-test net-test net-peer-test tcp-test sound-test fb-test badapple-test iso-test host-test miri mm-stress mm-stress-uefi mm-guard-test fault-test panic-lock-test"
+	@echo "  test boot-test user-test net-test net-peer-test tcp-test rng-test sound-test fb-test badapple-test iso-test host-test miri mm-stress mm-stress-uefi mm-guard-test fault-test panic-lock-test"
 	@echo "  kani-mapping (bounded Kani checks of the production mapping planner)"
 	@echo "  verify (kani + verus-check + lean-check); each proof tool is optional"
 	@echo "  fmt-check clippy"

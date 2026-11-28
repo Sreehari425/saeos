@@ -344,11 +344,12 @@ fn filesystem_test() -> bool {
         let zero_ok = fs::read(zero, &mut buffer)? == 16 && buffer == [0; 16];
         fs::close(zero)?;
         let urandom = fs::open("/dev/urandom", OpenFlags::READ)?;
+        let readiness = crate::random::ready();
         let random_read = fs::read(urandom, &mut buffer);
         fs::close(urandom)?;
         let random_ok = match random_read {
             Ok(16) => true,
-            Err(Errno::ENODEV) => !crate::arch::x86_64::cpu::has_rdrand(),
+            Err(error @ (Errno::ENODEV | Errno::EAGAIN)) => readiness == Err(error),
             _ => false,
         };
         let console = fs::open("/dev/console", OpenFlags::WRITE)?;

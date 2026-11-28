@@ -35,6 +35,11 @@ mod kernel {
     static CONFIG: PortConfig = PortConfig::new();
     static DEVICES: SpinMutex<Vec<PciDevice>> = SpinMutex::new(Vec::new());
 
+    #[cfg(feature = "virtio-rng")]
+    pub fn config_space() -> &'static impl ConfigSpace {
+        &CONFIG
+    }
+
     /// A driver for some PCI devices.
     pub struct PciDriver {
         pub name: &'static str,
@@ -44,6 +49,12 @@ mod kernel {
 
     /// Drivers, tried in order; the first that matches claims a device.
     static DRIVERS: &[PciDriver] = &[
+        #[cfg(feature = "virtio-rng")]
+        PciDriver {
+            name: "virtio-rng",
+            matches: crate::drivers::virtio_rng::matches,
+            probe: crate::drivers::virtio_rng::probe,
+        },
         #[cfg(feature = "e1000")]
         PciDriver {
             name: "e1000",

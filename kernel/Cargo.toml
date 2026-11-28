@@ -12,8 +12,6 @@ default-target = "x86_64-unknown-none"
 # Set by tools/host-tests/build.rs when the task code is built into the model.
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(host_model)"] }
 
-[dependencies]
-
 [features]
 default = []
 serial = []
@@ -39,6 +37,7 @@ hda = []
 bochs-vbe = []
 net = ["procfs"]
 e1000 = ["net"]
+virtio-rng = []
 procfs = []
 kernel-shell = []
 pit = []

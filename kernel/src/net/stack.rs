@@ -523,13 +523,13 @@ impl Stack {
     }
 }
 
-fn tcp_entropy() -> Option<u64> {
+fn tcp_entropy() -> FsResult<u64> {
     #[cfg(not(host_model))]
     {
-        crate::arch::x86_64::cpu::rdrand64()
+        crate::random::word()
     }
     #[cfg(host_model)]
     {
-        Some(0x0766_8421_3574_b328)
+        Ok(0x0766_8421_3574_b328)
     }
 }

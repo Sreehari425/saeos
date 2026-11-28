@@ -651,7 +651,7 @@ impl Tcp {
         socket: &Socket,
         mut address: SocketAddrV4,
         local: Ipv4Addr,
-        entropy: impl FnOnce() -> Option<u64>,
+        entropy: impl FnOnce() -> FsResult<u64>,
     ) -> FsResult<()> {
         let handle = self.handle(socket)?;
         if handle.address.port() != 0 {
@@ -661,7 +661,7 @@ impl Tcp {
             return Err(Errno::EADDRNOTAVAIL);
         }
         if address.port() == 0 {
-            address.set_port(self.ephemeral(entropy().ok_or(Errno::ENODEV)? as u16)?);
+            address.set_port(self.ephemeral(entropy()? as u16)?);
         } else if self.port_used(address.port(), socket.0) {
             return Err(Errno::EADDRINUSE);
         }
@@ -684,7 +684,7 @@ impl Tcp {
         remote: SocketAddrV4,
         local: Ipv4Addr,
         now: u64,
-        entropy: impl FnOnce() -> Option<u64>,
+        entropy: impl FnOnce() -> FsResult<u64>,
     ) -> FsResult<()> {
         if let Some(connection) = self.connection(socket) {
             return Err(match connection.phase {
@@ -707,7 +707,7 @@ impl Tcp {
         if remote.port() == 0 {
             return Err(Errno::EINVAL);
         }
-        let random = entropy().ok_or(Errno::ENODEV)?;
+        let random = entropy()?;
         if bound.port() == 0 {
             bound.set_port(self.ephemeral((random >> 32) as u16)?);
         }
@@ -774,7 +774,7 @@ impl Tcp {
         endpoints: Endpoints,
         segment: &Segment<'_>,
         now: u64,
-        entropy: impl FnOnce() -> Option<u64>,
+        entropy: impl FnOnce() -> FsResult<u64>,
         mut emit: impl FnMut(Endpoints, &Segment<'_>) -> bool,
     ) {
         if let Some(connection) = self.connections.iter_mut().find(|connection| {
@@ -807,7 +807,7 @@ impl Tcp {
                     })
                     .count()
                     < listener.backlog
-                && let Some(random) = entropy()
+                && let Ok(random) = entropy()
             {
                 let mut connection = Connection::new(endpoints, random as u32, now);
                 connection.phase = Phase::SynReceived;

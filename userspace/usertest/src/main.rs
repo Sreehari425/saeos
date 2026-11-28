@@ -55,6 +55,10 @@ fn main(args: Args) -> i32 {
         Some(b"sound") => sound(),
         Some(b"fb") => fb(args.get(2)),
         Some(b"net") => networking(args.get(2)),
+        Some(b"rng") => {
+            entropy_device(true, true);
+            exit(0)
+        }
         Some(b"tcp") => tcp_networking(args),
         Some(b"ud") => {
             say(b"usertest: executing ud2\n");
@@ -1069,14 +1073,50 @@ fn fb(expected: Option<&[u8]>) -> ! {
     exit(0)
 }
 
+fn entropy_device(cpu: bool, seeded: bool) {
+    use libsaeos::{io::File, time};
+
+    let feature = core::arch::x86_64::__cpuid(1).ecx & (1 << 30) != 0;
+    if feature != cpu {
+        fail(173, b"unexpected guest RDRAND feature");
+    }
+    let mut random = File::open("/dev/urandom").unwrap_or_else(|_| fail(174, b"open urandom"));
+    if random.read(&mut []) != Ok(0) {
+        fail(175, b"zero-length urandom read");
+    }
+    let mut sample = [0; 32];
+    if seeded {
+        let deadline = time::now().saturating_add(5 * time::NANOS_PER_SECOND);
+        loop {
+            match random.read(&mut sample) {
+                Ok(32) => break,
+                Err(Errno::EAGAIN) if time::now() < deadline => {
+                    time::sleep(10 * time::NANOS_PER_MILLISECOND);
+                }
+                _ => fail(176, b"urandom did not become ready"),
+            }
+        }
+        let mut next = [0; 32];
+        if random.read(&mut next) != Ok(32) || next == sample {
+            fail(177, b"urandom did not produce a second sample");
+        }
+        say(b"usertest: rng ready\n");
+    } else {
+        if random.read(&mut sample) != Err(Errno::ENODEV) {
+            fail(178, b"urandom returned data without entropy");
+        }
+        say(b"usertest: rng unavailable\n");
+    }
+}
+
 /// Bring-up tests boot as PID 1 and exercise the installed ping binary.
 fn networking(mode: Option<&[u8]>) -> ! {
     use libsaeos::time;
 
     let (expected_address, target, count, expected_exit) = match mode {
-        Some(b"static" | b"dhcp") => ("address 10.0.2.15/24", "10.0.2.2", "3", 0),
+        Some(b"static" | b"dhcp" | b"dhcp-no-rng") => ("address 10.0.2.15/24", "10.0.2.2", "3", 0),
         Some(b"timeout") => ("address 10.0.2.15/24", "10.0.2.254", "1", 1),
-        Some(b"hostname") => ("address 192.0.2.15/24", "ping.test", "1", 0),
+        Some(b"hostname" | b"hostname-rng") => ("address 192.0.2.15/24", "ping.test", "1", 0),
         _ => fail(123, b"invalid networking test mode"),
     };
     let deadline = time::now().saturating_add(8 * time::NANOS_PER_SECOND);
@@ -1093,7 +1133,8 @@ fn networking(mode: Option<&[u8]>) -> ! {
         }
         time::sleep(20 * time::NANOS_PER_MILLISECOND);
     };
-    if mode == Some(b"dhcp")
+    let dhcp = matches!(mode, Some(b"dhcp" | b"dhcp-no-rng"));
+    if dhcp
         && !["mode dhcp", "gateway 10.0.2.2", "nameserver 10.0.2.3"]
             .iter()
             .all(|wanted| config.lines().any(|line| line == *wanted))
@@ -1103,7 +1144,20 @@ fn networking(mode: Option<&[u8]>) -> ! {
     }
     // QEMU's E1000 gates receive for one virtual second after RCTL setup, even
     // when the PHY reports link up. Start the user's timeout after bring-up.
-    if mode != Some(b"dhcp") {
+    match mode {
+        Some(b"hostname-rng") => entropy_device(false, true),
+        Some(b"dhcp-no-rng") => {
+            entropy_device(false, false);
+            let host = "10.0.2.2:80".parse().expect("static TCP endpoint");
+            let deadline = time::now().saturating_add(time::NANOS_PER_SECOND);
+            if libsaeos::net::TcpStream::connect_until(host, deadline).err() != Some(Errno::ENODEV)
+            {
+                fail(179, b"TCP did not report unavailable entropy");
+            }
+        }
+        _ => {}
+    }
+    if !dhcp {
         time::sleep(1100 * time::NANOS_PER_MILLISECOND);
     }
     match process::fork() {

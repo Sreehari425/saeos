@@ -123,3 +123,9 @@ mod ping_probe;
 mod http;
 #[cfg(test)]
 mod http_tests;
+
+#[path = "../../../kernel/src/random/mod.rs"]
+mod random;
+#[cfg(test)]
+#[path = "../../../kernel/src/drivers/virtio_rng.rs"]
+mod virtio_rng;

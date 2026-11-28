@@ -34,19 +34,21 @@ fn capture(tcp: &mut Tcp, now: u64) -> Vec<Packet> {
 }
 
 fn input(tcp: &mut Tcp, ends: Endpoints, seg: &Segment<'_>, now: u64) {
-    tcp.input(ends, seg, now, || Some(123), |_, _| true);
+    tcp.input(ends, seg, now, || Ok(123), |_, _| true);
 }
 
 fn connected(tcp: &mut Tcp) -> (Arc<Socket>, Endpoints) {
     let socket = tcp.open().unwrap();
     assert_eq!(
-        tcp.connect(&socket, endpoints(0).remote, LOCAL, 0, || Some(
+        tcp.connect(&socket, endpoints(0).remote, LOCAL, 0, || Ok(
             u32::MAX.into()
         )),
         Err(Errno::EINPROGRESS)
     );
     assert_eq!(
-        tcp.connect(&socket, endpoints(0).remote, LOCAL, 0, || None),
+        tcp.connect(&socket, endpoints(0).remote, LOCAL, 0, || Err(
+            Errno::ENODEV
+        )),
         Err(Errno::EALREADY)
     );
     tcp.poll(0, |_, _| false);
@@ -55,7 +57,7 @@ fn connected(tcp: &mut Tcp) -> (Arc<Socket>, Endpoints) {
     assert_eq!((*seq, *flags), (u32::MAX, SYN));
     input(tcp, *ends, &segment(500, 0, SYN | ACK, &[]), 11);
     assert_eq!(
-        tcp.connect(&socket, ends.remote, LOCAL, 11, || None),
+        tcp.connect(&socket, ends.remote, LOCAL, 11, || Err(Errno::ENODEV)),
         Err(Errno::EISCONN)
     );
     assert_eq!(capture(tcp, 12)[0].3, ACK);
@@ -96,7 +98,8 @@ fn passive_backlog_and_accept_commit() {
     let mut tcp = Tcp::default();
     let listener = tcp.open().unwrap();
     let mut ends = endpoints(9000);
-    tcp.bind(&listener, ends.local, LOCAL, || None).unwrap();
+    tcp.bind(&listener, ends.local, LOCAL, || Err(Errno::ENODEV))
+        .unwrap();
     tcp.listen(&listener, 1).unwrap();
     input(&mut tcp, ends, &segment(20, 0, SYN, &[]), 0);
     ends.remote.set_port(8081);
@@ -171,17 +174,19 @@ fn handshake_timeout_and_address_removal() {
     let ends = endpoints(1234);
     let socket = tcp.open().unwrap();
     assert_eq!(
-        tcp.connect(&socket, ends.remote, LOCAL, 0, || None),
+        tcp.connect(&socket, ends.remote, LOCAL, 0, || Err(Errno::ENODEV)),
         Err(Errno::ENODEV)
     );
     assert_eq!(
-        tcp.connect(&socket, ends.remote, LOCAL, 0, || Some(1)),
+        tcp.connect(&socket, ends.remote, LOCAL, 0, || Ok(1)),
         Err(Errno::EINPROGRESS)
     );
     capture(&mut tcp, 1);
     capture(&mut tcp, HANDSHAKE_MS);
     assert_eq!(
-        tcp.connect(&socket, ends.remote, LOCAL, HANDSHAKE_MS, || None),
+        tcp.connect(&socket, ends.remote, LOCAL, HANDSHAKE_MS, || Err(
+            Errno::ENODEV
+        )),
         Err(Errno::ETIMEDOUT)
     );
     drop(socket);
@@ -219,7 +224,8 @@ fn expired_unaccepted_stream_releases_backlog() {
     let mut tcp = Tcp::default();
     let listener = tcp.open().unwrap();
     let ends = endpoints(9000);
-    tcp.bind(&listener, ends.local, LOCAL, || None).unwrap();
+    tcp.bind(&listener, ends.local, LOCAL, || Err(Errno::ENODEV))
+        .unwrap();
     tcp.listen(&listener, 1).unwrap();
     input(&mut tcp, ends, &segment(20, 0, SYN, &[]), 0);
     capture(&mut tcp, 1);
@@ -238,7 +244,7 @@ fn connection_cap_releases_records_after_timeout_and_close() {
         .map(|_| {
             let socket = tcp.open().unwrap();
             assert_eq!(
-                tcp.connect(&socket, remote, LOCAL, 0, || Some(1)),
+                tcp.connect(&socket, remote, LOCAL, 0, || Ok(1)),
                 Err(Errno::EINPROGRESS)
             );
             socket
@@ -246,14 +252,14 @@ fn connection_cap_releases_records_after_timeout_and_close() {
         .collect();
     let extra = tcp.open().unwrap();
     assert_eq!(
-        tcp.connect(&extra, remote, LOCAL, 0, || Some(1)),
+        tcp.connect(&extra, remote, LOCAL, 0, || Ok(1)),
         Err(Errno::ENOBUFS)
     );
     capture(&mut tcp, HANDSHAKE_MS);
     drop(sockets);
     capture(&mut tcp, HANDSHAKE_MS + 1);
     assert_eq!(
-        tcp.connect(&extra, remote, LOCAL, HANDSHAKE_MS + 1, || Some(1)),
+        tcp.connect(&extra, remote, LOCAL, HANDSHAKE_MS + 1, || Ok(1)),
         Err(Errno::EINPROGRESS)
     );
 }

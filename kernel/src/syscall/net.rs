@@ -88,7 +88,7 @@ pub fn bind<M: UserMemory>(
         let addr = address(ctx, pointer, size)?;
         with_tcp(|tcp, config, _| {
             let local = config.map_or(Ipv4Addr::UNSPECIFIED, |config| config.ip);
-            tcp.bind(stream, addr, local, entropy)
+            tcp.bind(stream, addr, local, crate::random::word)
         })?;
     } else {
         let inode: Arc<dyn Any + Send + Sync> = inode;
@@ -135,10 +135,6 @@ pub fn recvfrom<M: UserMemory>(
         }
         Ok(copied as u64)
     })
-}
-
-fn entropy() -> Option<u64> {
-    crate::arch::x86_64::cpu::rdrand64()
 }
 
 fn stream<M: UserMemory>(ctx: &Context<'_, M>, number: u64) -> FsResult<Arc<Stream>> {
@@ -189,16 +185,14 @@ pub fn connect<M: UserMemory>(
         if config.next_hop(*remote.ip()).is_none() {
             return Err(Errno::ENETUNREACH);
         }
-        tcp.connect(&socket, remote, config.ip, now, entropy)
+        tcp.connect(&socket, remote, config.ip, now, crate::random::word)
     })?;
     Ok(0)
 }
 
 pub fn listen<M: UserMemory>(ctx: &Context<'_, M>, number: u64, backlog: u64) -> FsResult<u64> {
     let socket = stream(ctx, number)?;
-    if !crate::arch::x86_64::cpu::has_rdrand() {
-        return Err(Errno::ENODEV);
-    }
+    crate::random::ready()?;
     with_tcp(|tcp, _, _| tcp.listen(&socket, (backlog as i32).max(0) as usize))?;
     Ok(0)
 }

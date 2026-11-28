@@ -1,7 +1,7 @@
 [module]
 id = "kernel.drivers"
 name = "Drivers"
-description = "Console, input, display and Ethernet driver options."
+description = "Console, input, display, Ethernet, and entropy driver options."
 
 [[option]]
 id = "serial"
@@ -50,3 +50,11 @@ type = "bool"
 default = true
 feature = "e1000"
 help = "Enable the QEMU 82540EM driver and IPv4 networking. Uses procfs for interface and resolver configuration."
+
+[[option]]
+id = "virtio_rng"
+name = "VirtIO entropy"
+type = "bool"
+default = true
+feature = "virtio-rng"
+help = "Accept host entropy from a modern VirtIO PCI entropy device."

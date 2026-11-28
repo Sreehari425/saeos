@@ -188,6 +188,7 @@ make user-test     # Ring-3 tests: a test program runs as init (PID 1)
 make sound-test    # Play tones on AC'97 and HD Audio cards and check QEMU's recording
 make net-test      # BIOS and UEFI IPv4, DHCP, and ping timeout checks
 make net-peer-test # Also verify hostname ping against a private DNS fixture
+make rng-test KVM=false # Check CPU entropy, VirtIO entropy, and no entropy
 make fb-test       # Draw on /dev/fb0 and check QEMU screendumps, pixel for pixel
 make badapple-test # Play a short test clip and check its last frame and its sound
 make host-test     # Host tests (tools/host-tests): kernel and userspace code built for the host
@@ -240,15 +241,24 @@ At the SAEOS prompt, try `ping -c 3 10.0.2.2` to reach QEMU's virtual gateway.
 `ping -c 3 example.com` also resolves the hostname and tries the resulting
 IPv4 address. QEMU user networking reliably answers gateway pings. External
 ICMP depends on the host configuration. Hostname resolution uses UDP DNS
-and requires the guest CPU to expose RDRAND for `/dev/urandom`. The command
-above uses QEMU's emulated `max` CPU to provide it. If your host supports KVM
-and RDRAND, you can use `KVM=true` and replace `-cpu max` with `-cpu host`.
+and reads random bytes from the kernel CSPRNG via `/dev/urandom`. The CSPRNG
+can seed from CPU RDRAND or a modern VirtIO entropy device. To use host
+entropy with guest RDRAND disabled, enable **Drivers → VirtIO entropy**
+and use this QEMU command.
+
+```sh
+make run-debug KVM=false QEMU_ARGS="-cpu max,-rdrand -nic user,model=e1000 -object rng-random,id=hostrng,filename=/dev/urandom -device virtio-rng-pci,rng=hostrng,disable-legacy=on"
+```
+
+If no entropy source is available, random reads report `ENODEV`. While
+the kernel is waiting for a seed, reads report `EAGAIN`. Numeric ping and
+DHCP remain available.
 
 Use `curl http://HOST[:PORT][/PATH]` for a single plain HTTP download. It
-prints the response body to stdout. TCP uses RDRAND for initial sequence
-numbers and ephemeral ports, including when the destination is numeric.
-`make tcp-test KVM=false` checks an HTTP download and a guest TCP listener
-against local host fixtures on BIOS and UEFI.
+prints the response body to stdout. TCP gets its initial sequence numbers
+and ephemeral ports from the same CSPRNG. `make rng-test KVM=false` checks
+the CPU, VirtIO, and no-entropy paths on BIOS and UEFI. The VirtIO tests
+include hostname ping and a local HTTP download.
 
 Boot options are `net=off`, the default `net=dhcp`, and
 `net=static net.addr=10.0.2.15/24 net.gateway=10.0.2.2`. A static gateway
