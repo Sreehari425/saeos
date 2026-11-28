@@ -6,6 +6,7 @@
 
 #[cfg(feature = "apic-timer")]
 pub mod apic_timer;
+mod calendar;
 #[cfg(feature = "tsc")]
 pub mod tsc;
 
@@ -26,6 +27,8 @@ pub const TICK_HZ: u32 = 1_000;
 const PIT_DIVISOR: u16 = (PIT_BASE_HZ / TICK_HZ) as u16;
 
 static TICKS: AtomicU64 = AtomicU64::new(0);
+/// Unix time at boot in nanoseconds, initialized from the RTC on first use.
+static BOOT_EPOCH_NS: AtomicU64 = AtomicU64::new(0);
 /// An explicit reschedule request, consumed at the next timer interrupt.
 /// The tick itself no longer forces a switch; the scheduler decides.
 static NEED_RESCHEDULE: AtomicBool = AtomicBool::new(false);
@@ -89,6 +92,33 @@ pub fn now_ns() -> u64 {
         return tsc::cycles_to_nanos(cycles);
     }
     ticks().saturating_mul(1_000_000_000 / TICK_HZ as u64)
+}
+
+/// Nanoseconds since the Unix epoch, if the RTC is available.
+pub fn realtime_ns() -> Option<u64> {
+    let mut epoch = BOOT_EPOCH_NS.load(Ordering::Relaxed);
+    if epoch == 0 {
+        let rtc = read_rtc()?;
+        let seconds = calendar::unix_seconds(
+            i64::from(rtc.year),
+            u32::from(rtc.month),
+            u32::from(rtc.day),
+            u32::from(rtc.hour),
+            u32::from(rtc.minute),
+            u32::from(rtc.second),
+        );
+        epoch = u64::try_from(seconds)
+            .ok()?
+            .saturating_mul(1_000_000_000)
+            .saturating_sub(now_ns())
+            .max(1);
+        if let Err(existing) =
+            BOOT_EPOCH_NS.compare_exchange(0, epoch, Ordering::Relaxed, Ordering::Relaxed)
+        {
+            epoch = existing;
+        }
+    }
+    Some(epoch.saturating_add(now_ns()))
 }
 
 pub fn ticks() -> u64 {
@@ -209,6 +239,9 @@ mod rtc {
 
 #[cfg(feature = "rtc")]
 pub fn read_rtc() -> Option<RtcTime> {
+    // The CMOS index and data ports are shared across CPUs.
+    static LOCK: crate::sync::SpinMutex<()> = crate::sync::SpinMutex::new(());
+    let _guard = LOCK.lock();
     rtc::read()
 }
 

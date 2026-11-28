@@ -236,6 +236,50 @@ fn rename_rules() {
 }
 
 #[test]
+fn ramfs_mtime_tracks_successful_changes() {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static CLOCK: AtomicU64 = AtomicU64::new(1);
+
+    let vfs = Vfs::new();
+    vfs.mount(
+        "/",
+        RamFs::with_limit_and_clock(1, || Some(CLOCK.load(Relaxed))),
+    )
+    .unwrap();
+    let files = FileTable::new();
+    vfs.mkdir("/from").unwrap();
+    vfs.mkdir("/to").unwrap();
+    let mtime = |path| vfs.stat(path).unwrap().mtime_ns;
+
+    CLOCK.store(2, Relaxed);
+    let fd = vfs.open(&files, "/from/f", RW | CREATE).unwrap();
+    assert_eq!(mtime("/from/f"), 2);
+    assert_eq!(mtime("/from"), 2);
+
+    CLOCK.store(3, Relaxed);
+    vfs.write(&files, fd, b"x").unwrap();
+    assert_eq!(vfs.fstat(&files, fd).unwrap().mtime_ns, 3);
+    assert_eq!(mtime("/from"), 2);
+
+    CLOCK.store(4, Relaxed);
+    assert_eq!(vfs.write(&files, fd, b""), Ok(0));
+    assert_eq!(vfs.write(&files, fd, b"x"), Err(Errno::ENOSPC));
+    assert_eq!(vfs.ftruncate(&files, fd, 2), Err(Errno::ENOSPC));
+    assert_eq!(mtime("/from/f"), 3);
+    vfs.ftruncate(&files, fd, 0).unwrap();
+    assert_eq!(mtime("/from/f"), 4);
+
+    CLOCK.store(5, Relaxed);
+    vfs.rename("/from/f", "/to/f").unwrap();
+    assert_eq!([mtime("/from"), mtime("/to"), mtime("/to/f")], [5, 5, 4]);
+
+    CLOCK.store(6, Relaxed);
+    vfs.unlink("/to/f").unwrap();
+    vfs.rmdir("/from").unwrap();
+    assert_eq!([mtime("/to"), mtime("/")], [6, 6]);
+}
+
+#[test]
 fn unlinked_files_live_until_closed() {
     let filesystem = RamFs::new();
     let vfs = Vfs::new();

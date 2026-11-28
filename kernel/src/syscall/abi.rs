@@ -65,7 +65,7 @@ fn file_type(kind: InodeKind) -> u32 {
 /// `sizeof(struct stat)` on x86_64.
 pub const STAT_SIZE: usize = 144;
 
-/// Encode `struct stat` (x86_64 layout). Times are zero: SaeOS keeps none.
+/// Encode `struct stat` (x86_64 layout). Only modification time is tracked.
 pub fn encode_stat(stat: &Stat) -> [u8; STAT_SIZE] {
     let mut bytes = [0u8; STAT_SIZE];
     let mut put = |offset: usize, value: &[u8]| {
@@ -81,6 +81,7 @@ pub fn encode_stat(stat: &Stat) -> [u8; STAT_SIZE] {
     put(48, &stat.size.to_le_bytes()); // st_size
     put(56, &4096u64.to_le_bytes()); // st_blksize
     put(64, &stat.size.div_ceil(512).to_le_bytes()); // st_blocks
+    put(88, &super::time::encode_timespec(stat.mtime_ns)); // st_mtim
     bytes
 }
 

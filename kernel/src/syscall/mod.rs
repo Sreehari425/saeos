@@ -917,7 +917,7 @@ mod kernel {
         }
 
         fn realtime_ns(&self) -> Option<u64> {
-            realtime_ns()
+            crate::time::realtime_ns()
         }
 
         fn sleep_until_ns(&self, deadline: u64) {
@@ -935,34 +935,6 @@ mod kernel {
                 );
             }
         }
-    }
-
-    /// The Unix time at boot in nanoseconds (0: not read yet), from the RTC
-    /// the first time someone asks.
-    static BOOT_EPOCH_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-
-    fn realtime_ns() -> Option<u64> {
-        use core::sync::atomic::Ordering;
-        let monotonic = crate::time::now_ns();
-        let mut epoch = BOOT_EPOCH_NS.load(Ordering::Relaxed);
-        if epoch == 0 {
-            let rtc = crate::time::read_rtc()?;
-            let seconds = super::time::unix_seconds(
-                i64::from(rtc.year),
-                u32::from(rtc.month),
-                u32::from(rtc.day),
-                u32::from(rtc.hour),
-                u32::from(rtc.minute),
-                u32::from(rtc.second),
-            );
-            epoch = u64::try_from(seconds)
-                .ok()?
-                .saturating_mul(1_000_000_000)
-                .saturating_sub(monotonic)
-                .max(1);
-            BOOT_EPOCH_NS.store(epoch, Ordering::Relaxed);
-        }
-        Some(epoch.saturating_add(monotonic))
     }
 
     /// The current task's saved user registers: a syscall from user mode

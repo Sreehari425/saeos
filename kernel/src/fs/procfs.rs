@@ -31,6 +31,7 @@ impl Inode for ProcFile {
             kind: InodeKind::File,
             size: 0,
             nlink: 1,
+            mtime_ns: 0,
             permissions: crate::fs::credentials::Permissions::root(0o444),
         }
     }
@@ -78,6 +79,7 @@ impl Inode for ProcDirectory {
             kind: InodeKind::Directory,
             size: 0,
             nlink: 2,
+            mtime_ns: 0,
             permissions: crate::fs::credentials::Permissions::root(0o755),
         }
     }

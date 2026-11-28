@@ -1,11 +1,12 @@
 //! Clocks and sleeps through the syscall table, against a fake clock that
 //! a sleep advances to its deadline.
 
+use crate::calendar::{days_from_civil, unix_seconds};
 use crate::fs::Errno;
 use crate::syscall::numbers::{CLOCK_GETTIME, CLOCK_NANOSLEEP, NANOSLEEP};
 use crate::syscall::time::{
-    CLOCK_BOOTTIME, CLOCK_MONOTONIC, CLOCK_REALTIME, TIMER_ABSTIME, days_from_civil,
-    decode_timespec, encode_timespec, unix_seconds,
+    CLOCK_BOOTTIME, CLOCK_MONOTONIC, CLOCK_REALTIME, TIMER_ABSTIME, decode_timespec,
+    encode_timespec,
 };
 use crate::syscall_tests::{BASE, World, errno};
 

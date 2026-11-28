@@ -372,6 +372,7 @@ mod kernel {
                 kind: InodeKind::CharDevice,
                 size: 0,
                 nlink: 1,
+                mtime_ns: 0,
                 permissions: crate::fs::credentials::Permissions::root(0o600),
             }
         }

@@ -76,6 +76,7 @@ impl Inode for DeviceNode {
             kind: InodeKind::CharDevice,
             size: 0,
             nlink: 1,
+            mtime_ns: 0,
             permissions: self.permissions(),
         }
     }
@@ -505,6 +506,7 @@ impl Inode for DeviceDirectory {
             kind: InodeKind::Directory,
             size: 0,
             nlink: 2,
+            mtime_ns: 0,
             permissions: Permissions::root(0o755),
         }
     }

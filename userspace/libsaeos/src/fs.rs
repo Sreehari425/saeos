@@ -39,6 +39,9 @@ pub struct Metadata {
     pub file_type: FileType,
     pub size: u64,
     pub inode: u64,
+    pub nlink: u64,
+    /// Nanoseconds since the Unix epoch, when the filesystem supplies a time.
+    pub mtime_ns: Option<u64>,
     pub mode: u32,
     pub uid: u32,
     pub gid: u32,
@@ -61,10 +64,13 @@ fn decode_metadata(stat: &[u8; 144]) -> Metadata {
     let field64 = |offset: usize| u64::from_le_bytes(stat[offset..offset + 8].try_into().unwrap());
     let field32 = |offset: usize| u32::from_le_bytes(stat[offset..offset + 4].try_into().unwrap());
     let mode = field32(24);
+    let mtime_ns = field64(88) * crate::time::NANOS_PER_SECOND + field64(96);
     Metadata {
         file_type: FileType::from_mode(mode),
         size: field64(48),
         inode: field64(8),
+        nlink: field64(16),
+        mtime_ns: (mtime_ns != 0).then_some(mtime_ns),
         mode: mode & 0o777,
         uid: field32(28),
         gid: field32(32),

@@ -16,6 +16,7 @@ use crate::syscall::{Context, Outcome, ProcessOps, dispatch};
 use crate::task::{ProcessId, TaskId};
 use crate::vma::{MemoryMap, Protection};
 use std::cell::{Cell, RefCell};
+use std::sync::Arc;
 
 pub(crate) const BASE: u64 = 0x40_0000;
 
@@ -218,8 +219,12 @@ pub(crate) struct World {
 
 impl World {
     pub(crate) fn new() -> Self {
+        Self::with_ramfs(RamFs::new())
+    }
+
+    fn with_ramfs(root: Arc<RamFs>) -> Self {
         let vfs = Vfs::new();
-        vfs.mount("/", RamFs::new()).unwrap();
+        vfs.mount("/", root).unwrap();
         vfs.mkdir("/dev").unwrap();
         vfs.mount("/dev", DevFs::new()).unwrap();
         let mut jobs = ProcessTable::new();
@@ -471,7 +476,7 @@ fn paths_flags_and_errors_follow_linux() {
 
 #[test]
 fn stat_layout_matches_x86_64() {
-    let world = World::new();
+    let world = World::with_ramfs(RamFs::with_limit_and_clock(1024, || Some(1_234_567_890)));
     let path = world.string(0, "/sized");
     let fd = world.call(OPEN, &[path, O_RDWR_CREAT, 0o644]) as u64;
     let data = world.put(100, &[7; 1000]);
@@ -489,12 +494,15 @@ fn stat_layout_matches_x86_64() {
     assert_eq!(field(48, 8), 1000, "st_size");
     assert_eq!(field(56, 8), 4096, "st_blksize");
     assert_eq!(field(64, 8), 2, "st_blocks (512-byte units)");
+    assert_eq!(field(88, 8), 1, "st_mtime");
+    assert_eq!(field(96, 8), 234_567_890, "st_mtime_nsec");
     assert_eq!(world.call(FSTAT, &[fd, BASE + 3000]), 0);
     assert_eq!(world.user(3000, STAT_SIZE), stat, "fstat agrees");
     let dev = world.string(400, "/dev/zero");
     assert_eq!(world.call(STAT, &[dev, BASE + 4000]), 0);
     let mode = u32::from_le_bytes(world.user(4000 + 24, 4).try_into().unwrap());
     assert_eq!(mode & 0o170000, abi::S_IFCHR);
+    assert_eq!(world.user(4000 + 88, 16), [0; 16]);
 }
 
 /// Parse `linux_dirent64` records: (ino, off, type, name).
@@ -645,6 +653,7 @@ impl crate::fs::Inode for FakeDevice {
             kind: crate::fs::InodeKind::CharDevice,
             size: DEVICE_BYTES,
             nlink: 1,
+            mtime_ns: 0,
             permissions: crate::fs::credentials::Permissions::root(0o666),
         }
     }

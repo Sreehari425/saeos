@@ -38,12 +38,17 @@ struct Shared {
     next_ino: AtomicU64,
     used: AtomicU64,
     limit: u64,
+    realtime_ns: fn() -> Option<u64>,
     /// Serializes renames: only rename changes which directory is whose
     /// parent, so ancestry checks stay valid while it is held.
     rename_lock: Mutex<()>,
 }
 
 impl Shared {
+    fn mtime_now(&self) -> u64 {
+        (self.realtime_ns)().unwrap_or(0)
+    }
+
     fn allocate_ino(&self) -> u64 {
         self.next_ino.fetch_add(1, Ordering::Relaxed)
     }
@@ -74,14 +79,28 @@ impl RamFs {
     }
 
     pub fn with_limit(limit: u64) -> Arc<Self> {
+        #[cfg(not(host_model))]
+        let realtime_ns = crate::time::realtime_ns;
+        #[cfg(host_model)]
+        let realtime_ns = || None;
+        Self::with_limit_and_clock(limit, realtime_ns)
+    }
+
+    pub(crate) fn with_limit_and_clock(limit: u64, realtime_ns: fn() -> Option<u64>) -> Arc<Self> {
         let shared = Arc::new(Shared {
             fs_id: new_fs_id(),
             next_ino: AtomicU64::new(1),
             used: AtomicU64::new(0),
             limit,
+            realtime_ns,
             rename_lock: Mutex::new(()),
         });
-        let root = RamDir::new(&shared, Weak::new(), Permissions::root(0o755));
+        let root = RamDir::new(
+            &shared,
+            Weak::new(),
+            Permissions::root(0o755),
+            shared.mtime_now(),
+        );
         Arc::new(Self { root, shared })
     }
 
@@ -105,6 +124,8 @@ pub struct RamFile {
     ino: u64,
     shared: Arc<Shared>,
     data: Mutex<Vec<u8>>,
+    // Read and changed with `data` locked.
+    mtime_ns: AtomicU64,
     permissions: Mutex<Permissions>,
 }
 
@@ -139,12 +160,17 @@ impl RamFile {
 
 impl Inode for RamFile {
     fn stat(&self) -> Stat {
+        let data = self.data.lock();
+        let size = data.len() as u64;
+        let mtime_ns = self.mtime_ns.load(Ordering::Relaxed);
+        drop(data);
         Stat {
             ino: self.ino,
             fs_id: self.shared.fs_id,
             kind: InodeKind::File,
-            size: self.data.lock().len() as u64,
+            size,
             nlink: 1,
+            mtime_ns,
             permissions: self.permissions(),
         }
     }
@@ -184,15 +210,22 @@ impl Inode for RamFile {
         if end > data.len() {
             // Bytes between the old end and `start` read back as zeros.
             self.resize(&mut data, end)?;
+        } else if buf.is_empty() {
+            return Ok(0);
         }
         data[start..end].copy_from_slice(buf);
+        self.mtime_ns
+            .store(self.shared.mtime_now(), Ordering::Relaxed);
         Ok(buf.len())
     }
 
     fn truncate(&self, size: u64) -> FsResult<()> {
         let size = usize::try_from(size).map_err(|_| Errno::EINVAL)?;
         let mut data = self.data.lock();
-        self.resize(&mut data, size)
+        self.resize(&mut data, size)?;
+        self.mtime_ns
+            .store(self.shared.mtime_now(), Ordering::Relaxed);
+        Ok(())
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -206,6 +239,8 @@ pub struct RamDir {
     this: Weak<RamDir>,
     parent: Mutex<Weak<RamDir>>,
     entries: Mutex<BTreeMap<String, Arc<dyn Inode>>>,
+    // Read and changed with `entries` locked.
+    mtime_ns: AtomicU64,
     permissions: Mutex<Permissions>,
     /// Set (with `entries` locked) when the directory is removed, so a task
     /// that already resolved it cannot create entries in it afterwards.
@@ -213,7 +248,12 @@ pub struct RamDir {
 }
 
 impl RamDir {
-    fn new(shared: &Arc<Shared>, parent: Weak<RamDir>, permissions: Permissions) -> Arc<Self> {
+    fn new(
+        shared: &Arc<Shared>,
+        parent: Weak<RamDir>,
+        permissions: Permissions,
+        mtime_ns: u64,
+    ) -> Arc<Self> {
         let ino = shared.allocate_ino();
         Arc::new_cyclic(|this| Self {
             ino,
@@ -221,6 +261,7 @@ impl RamDir {
             this: this.clone(),
             parent: Mutex::new(parent),
             entries: Mutex::new(BTreeMap::new()),
+            mtime_ns: AtomicU64::new(mtime_ns),
             permissions: Mutex::new(permissions),
             dead: AtomicBool::new(false),
         })
@@ -245,18 +286,20 @@ impl RamDir {
 
 impl Inode for RamDir {
     fn stat(&self) -> Stat {
-        let subdirectories = self
-            .entries
-            .lock()
+        let entries = self.entries.lock();
+        let subdirectories = entries
             .values()
             .filter(|entry| entry.kind() == InodeKind::Directory)
             .count() as u32;
+        let mtime_ns = self.mtime_ns.load(Ordering::Relaxed);
+        drop(entries);
         Stat {
             ino: self.ino,
             fs_id: self.shared.fs_id,
             kind: InodeKind::Directory,
             size: 0,
             nlink: 2 + subdirectories,
+            mtime_ns,
             permissions: self.permissions(),
         }
     }
@@ -294,18 +337,23 @@ impl Inode for RamDir {
         if entries.contains_key(name) {
             return Err(Errno::EEXIST);
         }
+        let mtime_ns = self.shared.mtime_now();
         let inode: Arc<dyn Inode> = match kind {
             InodeKind::File => Arc::new(RamFile {
                 ino: self.shared.allocate_ino(),
                 shared: self.shared.clone(),
                 data: Mutex::new(Vec::new()),
+                mtime_ns: AtomicU64::new(mtime_ns),
                 permissions: Mutex::new(permissions),
             }),
-            InodeKind::Directory => RamDir::new(&self.shared, self.this.clone(), permissions),
+            InodeKind::Directory => {
+                RamDir::new(&self.shared, self.this.clone(), permissions, mtime_ns)
+            }
             // Device nodes live in devfs.
             InodeKind::CharDevice | InodeKind::Socket => return Err(Errno::EINVAL),
         };
         entries.insert(name.to_string(), inode.clone());
+        self.mtime_ns.store(mtime_ns, Ordering::Relaxed);
         Ok(inode)
     }
 
@@ -317,6 +365,8 @@ impl Inode for RamDir {
             Some(_) => {
                 // Open files keep their own reference until closed.
                 entries.remove(name);
+                self.mtime_ns
+                    .store(self.shared.mtime_now(), Ordering::Relaxed);
                 Ok(())
             }
         }
@@ -338,6 +388,8 @@ impl Inode for RamDir {
         directory.dead.store(true, Ordering::Release);
         drop(children);
         entries.remove(name);
+        self.mtime_ns
+            .store(self.shared.mtime_now(), Ordering::Relaxed);
         Ok(())
     }
 
@@ -413,6 +465,9 @@ impl Inode for RamDir {
         if let Some(moved) = source.as_any().downcast_ref::<RamDir>() {
             *moved.parent.lock() = target_dir.this.clone();
         }
+        let mtime_ns = self.shared.mtime_now();
+        self.mtime_ns.store(mtime_ns, Ordering::Relaxed);
+        target_dir.mtime_ns.store(mtime_ns, Ordering::Relaxed);
         Ok(())
     }
 

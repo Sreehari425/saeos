@@ -224,6 +224,7 @@ impl Inode for FbHandle {
             kind: InodeKind::CharDevice,
             size: self.mode.size() as u64,
             nlink: 1,
+            mtime_ns: 0,
             permissions: crate::fs::credentials::Permissions::root(0o600),
         }
     }

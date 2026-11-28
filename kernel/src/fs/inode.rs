@@ -32,6 +32,8 @@ pub struct Stat {
     pub kind: InodeKind,
     pub size: u64,
     pub nlink: u32,
+    /// Nanoseconds since the Unix epoch. Zero means unavailable.
+    pub mtime_ns: u64,
     pub permissions: Permissions,
 }
 

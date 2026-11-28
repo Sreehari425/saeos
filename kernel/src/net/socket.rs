@@ -61,6 +61,7 @@ impl Inode for Socket {
             kind: InodeKind::Socket,
             size: 0,
             nlink: 1,
+            mtime_ns: 0,
             permissions: crate::fs::credentials::Permissions::root(0o666),
         }
     }

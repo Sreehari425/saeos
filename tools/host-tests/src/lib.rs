@@ -21,6 +21,9 @@ pub mod boot_info;
 pub mod buddy;
 #[cfg(test)]
 mod buddy_tests;
+#[cfg(test)]
+#[path = "../../../kernel/src/time/calendar.rs"]
+mod calendar;
 #[path = "../../../kernel/src/cmdline.rs"]
 pub mod cmdline;
 #[cfg(test)]
