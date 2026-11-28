@@ -19,10 +19,15 @@ target = "/test/bin/usertest"
 mode = 0o755
 test = true
 
-# Userspace: init, the shell, and the tools.
+# Userspace: init, console login, the shell, and the tools.
 [[file]]
 source = "target/x86_64-saeos/release/init"
 target = "/sbin/init"
+mode = 0o755
+
+[[file]]
+source = "target/x86_64-saeos/release/login"
+target = "/bin/login"
 mode = 0o755
 
 [[file]]

@@ -206,9 +206,11 @@ it runs on.
 
 ## Userspace
 
-A normal boot starts `/sbin/init` as root. Init opens a console shell as
-`sae` in `/home/sae` (type `help` there and use `id` to see the current
-account). Boot with `CMDLINE="init=/bin/sh"` for a root recovery shell or
+A normal boot starts `/sbin/init` as root. Init starts `/bin/login --autologin`,
+which opens a console shell as `sae` in `/home/sae`. After the shell exits,
+init starts a fresh login that rereads the account and group files. Type
+`help` in the shell or use `id` to see the current account. Boot with
+`CMDLINE="init=/bin/sh"` for a root recovery shell or
 `CMDLINE=saeos.kshell` for the in-kernel debug shell. Programs live in
 `userspace/` and build with `make userspace`.
 

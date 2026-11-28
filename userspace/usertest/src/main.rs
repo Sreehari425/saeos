@@ -55,6 +55,7 @@ fn main(args: Args) -> i32 {
         Some(b"sound") => sound(),
         Some(b"fb") => fb(args.get(2)),
         Some(b"account-devices") => return account_devices(args.get(2) == Some(b"allowed")),
+        Some(b"login-refresh") => return login_refresh(),
         Some(b"net") => networking(args.get(2)),
         Some(b"rng") => {
             entropy_device(true, true);
@@ -147,6 +148,31 @@ fn account_devices(allowed: bool) -> i32 {
         fail(136, b"execute permission");
     }
     say(b"usertest: account devices PASS\n");
+    0
+}
+
+fn login_refresh() -> i32 {
+    use libsaeos::{fs, process};
+
+    // This fixture runs as PID 1 so it can change /etc/group between sessions.
+    let run_login = || {
+        let pid = spawn(|| {
+            let error = process::exec_inherit("/bin/login", &["login", "--autologin"]);
+            libsaeos::eprintln!("usertest: could not exec login ({error})");
+            137
+        });
+        if exited_with(wait_for(pid, 138)) != Some(0) {
+            fail(138, b"console login did not exit cleanly");
+        }
+    };
+    run_login();
+    let groups = fs::read_to_string("/etc/group").expect("read fixture groups");
+    let groups = groups.replace("video:!:44:sae", "video:!:44:");
+    if fs::write("/etc/group", groups.as_bytes()).is_err() {
+        fail(139, b"update fixture groups");
+    }
+    run_login();
+    say(b"usertest: login refresh PASS\n");
     0
 }
 

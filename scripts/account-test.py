@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify the default console, a renamed account, and root recovery in QEMU."""
+"""Verify console login, account changes, and root recovery in QEMU."""
 
 import os
 from pathlib import Path
@@ -67,6 +67,13 @@ def line(output, expected):
         raise AssertionError(f"missing line {expected!r} in {output!r}")
 
 
+def expect_failed_logins(runner, image, diagnostic):
+    with Guest(runner, image) as guest:
+        guest.expect(diagnostic)
+        guest.expect(diagnostic)
+        assert b"saeos:" not in guest.log, "an invalid account opened a shell"
+
+
 def overlay(directory, base, name, files, home=""):
     manifest = []
     for index, (target, contents) in enumerate(files.items()):
@@ -97,11 +104,12 @@ def main(base, runner):
             "/etc/saeos/devices": "/dev/fb0 display 0660\n/dev/dsp audio 0660\n",
         }, "/home/visitor")
         invalid = overlay(directory, base, "invalid", {"/etc/saeos/console-user": "root\n"})
+        malformed = overlay(directory, base, "malformed", {"/etc/passwd": "invalid account record\n"})
 
         prompt = b"saeos:/home/sae$ "
+        identity = b"uid=1000(sae) gid=1000(sae) groups=1000(sae),29(sound),44(video)"
         with Guest(runner, base) as guest:
             guest.expect(prompt)
-            identity = b"uid=1000(sae) gid=1000(sae) groups=1000(sae),29(sound),44(video)"
             line(guest.command("id", prompt), identity)
             output = guest.command('echo "$HOME $USER $LOGNAME $SHELL $PATH $TERM"', prompt)
             line(output, b"/home/sae sae sae /bin/sh /bin:/sbin linux")
@@ -111,8 +119,18 @@ def main(base, runner):
             line(output, b"Hello from the SaeOS initramfs!")
             output = guest.command("/test/bin/usertest account-devices allowed", prompt)
             line(output, b"usertest: account devices PASS")
-            guest.command("exit", prompt)
+            output = guest.command("/bin/login --autologin", prompt)
+            line(output, b"login: autologin requires UID 0")
+            line(guest.command("echo $?", prompt), b"1")
+            guest.command("exit 127", prompt)
             line(guest.command("id", prompt), identity)
+
+        with Guest(runner, base, "init=/test/bin/usertest -- login-refresh") as guest:
+            guest.expect(prompt)
+            line(guest.command("id", prompt), identity)
+            guest.command("exit 0", prompt)
+            line(guest.command("id", prompt), identity.removesuffix(b",44(video)"))
+            guest.command("exit 0", b"usertest: login refresh PASS")
 
         prompt = b"saeos:/home/visitor$ "
         with Guest(runner, alternative) as guest:
@@ -121,12 +139,8 @@ def main(base, runner):
             output = guest.command("/test/bin/usertest account-devices denied", prompt)
             line(output, b"usertest: account devices PASS")
 
-        with Guest(runner, invalid) as guest:
-            guest.expect(b"init: console configuration failed: Operation not permitted")
-            deadline = time.monotonic() + 1
-            while time.monotonic() < deadline and guest.read(max(0, deadline - time.monotonic())):
-                pass
-            assert b"saeos:" not in guest.pending, "an invalid account opened a shell"
+        expect_failed_logins(runner, invalid, b'login: automatic console login is disabled for UID 0 ("root")')
+        expect_failed_logins(runner, malformed, b"login: cannot load accounts and groups (Invalid argument)")
 
         prompt = b"saeos:/$ "
         with Guest(runner, invalid, "init=/bin/sh") as guest:
