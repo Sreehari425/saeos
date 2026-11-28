@@ -7,9 +7,10 @@
 extern crate alloc;
 
 use libsaeos::accounts::Accounts;
+use libsaeos::io::File;
 use libsaeos::prelude::*;
 use libsaeos::process::{self, Fork};
-use libsaeos::{Args, entry, fs, time};
+use libsaeos::{Args, entry, fs, session, time, tty};
 
 entry!(main);
 
@@ -54,10 +55,28 @@ fn configure_devices() -> Result<()> {
     Ok(())
 }
 
+fn login_option() -> Result<&'static str> {
+    match fs::read_to_string("/etc/saeos/console-mode") {
+        Ok(mode) => match mode.trim() {
+            "autologin" => Ok("--autologin"),
+            "password" => Ok("--password"),
+            _ => Err(Errno::EINVAL),
+        },
+        Err(Errno::ENOENT) => Ok("--autologin"),
+        Err(error) => Err(error),
+    }
+}
+
 fn start_login() -> Result<u64> {
+    let console = File::open_read_write("/dev/console")?;
+    tty::renew_console(console.fd())?;
+    session::install_stdio(console.fd())?;
+    drop(console);
+
+    let option = login_option()?;
     match process::fork()? {
         Fork::Child => {
-            let error = process::exec_inherit(LOGIN, &["login", "--autologin"]);
+            let error = process::exec_inherit(LOGIN, &["login", option]);
             eprintln!("init: cannot start {LOGIN} ({error})");
             process::exit(1);
         }
@@ -97,7 +116,7 @@ fn main(_args: Args) -> i32 {
         next_launch = time::now().saturating_add(time::NANOS_PER_SECOND);
         match start_login() {
             Ok(pid) => wait_for_login(pid),
-            Err(error) => eprintln!("init: cannot fork console login ({error})"),
+            Err(error) => eprintln!("init: cannot prepare or fork console login ({error})"),
         }
     }
 }

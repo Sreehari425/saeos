@@ -45,7 +45,7 @@ enum Record {
     EndOfFile,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct LineDiscipline {
     /// The line being edited.
     line: Vec<u8>,
@@ -54,6 +54,13 @@ pub struct LineDiscipline {
     /// exactly what was drawn.
     widths: Vec<u8>,
     ready: VecDeque<Record>,
+    echo_enabled: bool,
+}
+
+impl Default for LineDiscipline {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl LineDiscipline {
@@ -62,7 +69,22 @@ impl LineDiscipline {
             line: Vec::new(),
             widths: Vec::new(),
             ready: VecDeque::new(),
+            echo_enabled: true,
         }
+    }
+
+    pub fn echo(&self) -> bool {
+        self.echo_enabled
+    }
+
+    pub fn set_echo(&mut self, enabled: bool) {
+        self.echo_enabled = enabled;
+    }
+
+    pub fn flush_input(&mut self) {
+        self.line.clear();
+        self.widths.clear();
+        self.ready.clear();
     }
 
     /// Whether `read` has something to return.
@@ -82,8 +104,11 @@ impl LineDiscipline {
                 None => break,
             }
         }
-        for _ in 0..self.widths.pop().unwrap_or(1) {
-            echo.extend_from_slice(ERASE_ECHO);
+        let width = self.widths.pop().unwrap_or(1);
+        if self.echo_enabled {
+            for _ in 0..width {
+                echo.extend_from_slice(ERASE_ECHO);
+            }
         }
         true
     }
@@ -105,7 +130,9 @@ impl LineDiscipline {
         match byte {
             b'\r' | b'\n' => {
                 self.line.push(b'\n');
-                echo.push(b'\n');
+                if self.echo_enabled {
+                    echo.push(b'\n');
+                }
                 self.complete();
             }
             BACKSPACE | DELETE => {
@@ -125,7 +152,9 @@ impl LineDiscipline {
             CONTROL_C => {
                 self.line.clear();
                 self.widths.clear();
-                echo.extend_from_slice(b"^C\n");
+                if self.echo_enabled {
+                    echo.extend_from_slice(b"^C\n");
+                }
             }
             // Text, keeping room for the newline that completes the line;
             // past that, characters are dropped. A Tab is echoed as spaces
@@ -134,7 +163,9 @@ impl LineDiscipline {
                 let width = 8 - self.column() % 8;
                 self.line.push(byte);
                 self.widths.push(width as u8);
-                echo.resize(echo.len() + width, b' ');
+                if self.echo_enabled {
+                    echo.resize(echo.len() + width, b' ');
+                }
             }
             0x20.. if self.line.len() < LINE_MAX - 1 => {
                 self.line.push(byte);
@@ -142,7 +173,9 @@ impl LineDiscipline {
                 if byte & 0xc0 != 0x80 {
                     self.widths.push(1);
                 }
-                echo.push(byte);
+                if self.echo_enabled {
+                    echo.push(byte);
+                }
             }
             // Other control characters are ignored.
             _ => {}
@@ -170,43 +203,3 @@ impl LineDiscipline {
         }
     }
 }
-
-#[cfg(not(host_model))]
-mod kernel {
-    use super::LineDiscipline;
-    use crate::drivers::keyboard;
-    use crate::sync::IrqSpinMutex;
-    use alloc::vec::Vec;
-
-    static CONSOLE: IrqSpinMutex<LineDiscipline> = IrqSpinMutex::new(LineDiscipline::new());
-
-    /// `read` on `/dev/console`: one line (or the part of it that fits),
-    /// blocking until a line is complete. A zero-length read returns at
-    /// once.
-    pub fn read_console(buffer: &mut [u8]) -> usize {
-        if buffer.is_empty() {
-            return 0;
-        }
-        loop {
-            let mut echo = Vec::new();
-            let result = {
-                let mut console = CONSOLE.lock();
-                while let Some(byte) = keyboard::pop_byte() {
-                    console.input(byte, &mut echo);
-                }
-                console.read(buffer)
-            };
-            if !echo.is_empty() {
-                crate::print!("{}", alloc::string::String::from_utf8_lossy(&echo));
-            }
-            if let Some(count) = result {
-                return count;
-            }
-            // Lost-wakeup-free: input arriving after the check wakes us.
-            crate::scheduler::wait_event(&keyboard::KEY_WAIT, keyboard::has_key);
-        }
-    }
-}
-
-#[cfg(not(host_model))]
-pub use kernel::read_console;

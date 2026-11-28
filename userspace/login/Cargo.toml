@@ -12,3 +12,5 @@ bench = false
 
 [dependencies]
 libsaeos = { path = "../libsaeos" }
+argon2.workspace = true
+zeroize = { version = "1.9", default-features = false }

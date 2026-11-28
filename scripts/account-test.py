@@ -74,12 +74,13 @@ def expect_failed_logins(runner, image, diagnostic):
         assert b"saeos:" not in guest.log, "an invalid account opened a shell"
 
 
-def overlay(directory, base, name, files, home=""):
+def overlay(directory, base, name, files, home="", modes=None):
     manifest = []
     for index, (target, contents) in enumerate(files.items()):
         source = f"{name}-{index}"
         (directory / source).write_text(contents)
-        manifest.append(f"[[file]]\nsource = '{source}'\ntarget = '{target}'\n")
+        mode = (modes or {}).get(target, 0o644)
+        manifest.append(f"[[file]]\nsource = '{source}'\ntarget = '{target}'\nmode = {mode:#o}\n")
     if home:
         manifest.append(f"[[directory]]\ntarget = '{home}'\nmode = 0o700\nuid = 1321\ngid = 1321\n")
     manifest_path = directory / f"{name}.toml"
@@ -94,6 +95,27 @@ def overlay(directory, base, name, files, home=""):
     return result
 
 
+def password_login(runner, image, prompt, identity):
+    with Guest(runner, image) as guest:
+        guest.expect(b"login: ")
+        for username, secret in (("sae", "wrong-fixture-password"), ("root", "1234")):
+            guest.command(username, b"Password: ")
+            output = guest.command(secret, b"Login incorrect")
+            assert secret.encode() not in output, "password was echoed"
+            assert prompt not in output, "rejected login opened a shell"
+            guest.expect(b"login: ")
+
+        guest.command("sae", b"Password: ")
+        output = guest.command("1234", prompt)
+        assert b"1234" not in output, "password was echoed"
+        output = guest.command("id", prompt)
+        line(output, b"id")  # Terminal echo is enabled again.
+        line(output, identity)
+        assert b"Permission denied" in guest.command("cat /etc/shadow", prompt)
+        output = guest.command("exit 0", b"login: ")
+        assert prompt not in output, "password mode returned to an autologin shell"
+
+
 def main(base, runner):
     with tempfile.TemporaryDirectory(prefix="saeos-accounts-") as temporary:
         directory = Path(temporary)
@@ -105,6 +127,11 @@ def main(base, runner):
         }, "/home/visitor")
         invalid = overlay(directory, base, "invalid", {"/etc/saeos/console-user": "root\n"})
         malformed = overlay(directory, base, "malformed", {"/etc/passwd": "invalid account record\n"})
+        shadow = Path("userspace/tests/shadow.fixture").read_text()
+        password_image = overlay(directory, base, "password", {
+            "/etc/saeos/console-mode": "password\n",
+            "/etc/shadow": shadow,
+        }, modes={"/etc/shadow": 0o600})
 
         prompt = b"saeos:/home/sae$ "
         identity = b"uid=1000(sae) gid=1000(sae) groups=1000(sae),29(sound),44(video)"
@@ -124,6 +151,11 @@ def main(base, runner):
             line(guest.command("echo $?", prompt), b"1")
             guest.command("exit 127", prompt)
             line(guest.command("id", prompt), identity)
+
+        password_login(runner, password_image, prompt, identity)
+
+        with Guest(runner, base, "init=/test/bin/usertest -- console-renew") as guest:
+            guest.expect(b"usertest: console renewal PASS")
 
         with Guest(runner, base, "init=/test/bin/usertest -- login-refresh") as guest:
             guest.expect(prompt)

@@ -94,6 +94,10 @@ pub fn pop_key() -> Option<char> {
     KEY_QUEUE.lock().pop().map(char::from)
 }
 
+pub fn flush_input() {
+    *KEY_QUEUE.lock() = KeyQueue::new();
+}
+
 pub fn pop_byte() -> Option<u8> {
     KEY_QUEUE.lock().pop()
 }

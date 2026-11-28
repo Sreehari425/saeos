@@ -159,6 +159,10 @@ pub fn ioctl_int(request: u64) -> Result<Option<IoctlInt>, Errno> {
 }
 
 pub const TCGETS: u64 = 0x5401;
+pub const TCSETS: u64 = 0x5402;
+pub const TCSETSF: u64 = 0x5404;
+pub const SAEOS_CONSOLE_RENEW: u64 = 0x5341_4501;
+pub const ECHO: u32 = 0o10;
 pub const TIOCGWINSZ: u64 = 0x5413;
 
 /// `sizeof(struct termios)` as the kernel copies it (x86_64).
@@ -166,9 +170,8 @@ pub const TERMIOS_SIZE: usize = 36;
 
 /// The console's settings for `TCGETS`: canonical mode with echo, the
 /// editing characters `drivers/tty.rs` implements, CR mapped to NL on
-/// input and NL to CR-NL on output. Changing them (`TCSETS`) is not
-/// supported yet.
-pub fn console_termios() -> [u8; TERMIOS_SIZE] {
+/// input and NL to CR-NL on output. Echo is configurable.
+pub fn console_termios(echo: bool) -> [u8; TERMIOS_SIZE] {
     const ICRNL: u32 = 0o400;
     const OPOST: u32 = 0o1;
     const ONLCR: u32 = 0o4;
@@ -176,14 +179,14 @@ pub fn console_termios() -> [u8; TERMIOS_SIZE] {
     const CS8: u32 = 0o60;
     const CREAD: u32 = 0o200;
     const ICANON: u32 = 0o2;
-    const ECHO: u32 = 0o10;
     const ECHOE: u32 = 0o20;
     const ECHOK: u32 = 0o40;
     let mut termios = [0u8; TERMIOS_SIZE];
     termios[0..4].copy_from_slice(&ICRNL.to_le_bytes()); // c_iflag
     termios[4..8].copy_from_slice(&(OPOST | ONLCR).to_le_bytes()); // c_oflag
     termios[8..12].copy_from_slice(&(B38400 | CS8 | CREAD).to_le_bytes()); // c_cflag
-    termios[12..16].copy_from_slice(&(ICANON | ECHO | ECHOE | ECHOK).to_le_bytes()); // c_lflag
+    let local_flags = ICANON | ECHOE | ECHOK | if echo { ECHO } else { 0 };
+    termios[12..16].copy_from_slice(&local_flags.to_le_bytes()); // c_lflag
     // c_line = 0; c_cc[]: VINTR, VQUIT, VERASE, VKILL, VEOF, VTIME, VMIN,
     // ..., VWERASE (index 14).
     let control = &mut termios[17..];

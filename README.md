@@ -222,6 +222,28 @@ contain a device path, group name, and octal mode. The shipped policy gives
 the `video` group access to `/dev/fb0` and the `sound` group access to
 `/dev/dsp`. Changes to the running ramfs are lost on reboot.
 
+### Console password login
+
+Set `/etc/saeos/console-mode` in the boot image to `password` to prompt for
+a username and password. For each non-root account, add a `username:hash`
+line to `/etc/shadow`. Install it through the initramfs manifest as
+UID and GID `0` with mode `0o600`. A `!` in place of the hash locks the
+account for password login. Boot with `CMDLINE="init=/bin/sh"` for root
+recovery.
+
+Generate a compatible Argon2id hash on the host with the `argon2` CLI and
+`openssl`. The password is read without echo and passed on standard input.
+
+```bash
+(
+    IFS= read -rs -p 'Console password: ' saeos_console_password || exit 1
+    printf '\n' >&2
+    salt="$(openssl rand -hex 16)" || exit 1
+    printf '%s' "$saeos_console_password" |
+        argon2 "$salt" -id -v 13 -k 19456 -t 2 -p 1 -l 32 -e
+)
+```
+
 ## Initramfs and command line
 
 Files in `initramfs/` appear at `/` after boot. `initramfs.toml` lists what

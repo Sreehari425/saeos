@@ -13,6 +13,7 @@ const CR0_EM: u64 = 1 << 2;
 const CR0_TS: u64 = 1 << 3;
 const CR4_OSFXSR: u64 = 1 << 9;
 const CR4_OSXMMEXCPT: u64 = 1 << 10;
+const CR4_OSXSAVE: u64 = 1 << 18;
 
 /// Enable SSE (BIOS firmware leaves it off; UEFI firmware usually turns it
 /// on) and reset the registers to the clean state new tasks start from.
@@ -24,7 +25,9 @@ pub fn init() {
         core::arch::asm!("mov cr0, {}", in(reg) cr0, options(nostack, preserves_flags));
         let mut cr4: u64;
         core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
-        cr4 |= CR4_OSFXSR | CR4_OSXMMEXCPT;
+        // Userspace libraries detect AVX through OSXSAVE. Advertise only
+        // the register state that the scheduler can save and restore.
+        cr4 = (cr4 & !CR4_OSXSAVE) | CR4_OSFXSR | CR4_OSXMMEXCPT;
         core::arch::asm!("mov cr4, {}", in(reg) cr4, options(nostack, preserves_flags));
         restore(&FpuState::INITIAL);
     }

@@ -32,11 +32,13 @@ pub mod lines;
 pub mod net;
 pub mod process;
 pub mod raw;
+pub mod session;
 pub mod sound;
 mod start;
 pub mod startinfo;
 pub mod time;
 mod tls;
+pub mod tty;
 
 // The raw layer stays at the root for programs written against it.
 pub use raw::*;

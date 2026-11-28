@@ -58,6 +58,9 @@ pub mod klog_ring;
 mod libsaeos_tests;
 #[cfg(test)]
 mod msi_tests;
+#[cfg(test)]
+#[path = "../../../userspace/login/src/password.rs"]
+mod password;
 #[path = "../../../kernel/src/drivers/pci/mod.rs"]
 pub mod pci;
 #[cfg(test)]

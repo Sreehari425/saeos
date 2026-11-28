@@ -1,7 +1,7 @@
 //! Unit tests for the VFS, ramfs, devfs, the cpio parser, and RamDisk.
 
 use crate::fs::block::{BlockDevice, RamDisk};
-use crate::fs::devfs::{CONSOLE_CAPTURE, CONSOLE_INPUT, DevFs};
+use crate::fs::devfs::{ConsoleFile, DevFs};
 use crate::fs::initramfs::{self, CpioError, EntryKind};
 use crate::fs::procfs::{Generator, ProcFs};
 use crate::fs::ramfs::RamFs;
@@ -346,9 +346,10 @@ fn device_files() {
     );
 
     let console = vfs.open(&files, "/dev/console", OpenFlags::WRITE).unwrap();
-    CONSOLE_CAPTURE.lock().unwrap().clear();
     vfs.write(&files, console, b"hi console").unwrap();
-    assert_eq!(CONSOLE_CAPTURE.lock().unwrap().as_slice(), b"hi console");
+    let file = files.get(console).unwrap();
+    let terminal = file.inode.as_any().downcast_ref::<ConsoleFile>().unwrap();
+    assert_eq!(terminal.take_output(), b"hi console");
     assert_eq!(
         vfs.open(&files, "/dev/new", OpenFlags::WRITE | CREATE),
         Err(Errno::EROFS)
@@ -780,23 +781,58 @@ fn console_reads_lines_through_the_discipline() {
         .unwrap();
     assert!(vfs.lookup("/dev/console").unwrap().is_terminal());
     assert!(!vfs.lookup("/dev/null").unwrap().is_terminal());
-    CONSOLE_CAPTURE.lock().unwrap().clear();
-    CONSOLE_INPUT
-        .lock()
-        .unwrap()
-        .extend_from_slice(b"ls -l\x7f\x7fa\rnext\n");
+    let file = files.get(console).unwrap();
+    let terminal = file.inode.as_any().downcast_ref::<ConsoleFile>().unwrap();
+    terminal.feed_input(b"ls -l\x7f\x7fa\rnext\n");
     let mut buffer = [0u8; 64];
     let count = vfs.read(&files, console, &mut buffer).unwrap();
     assert_eq!(&buffer[..count], b"ls a\n");
     let count = vfs.read(&files, console, &mut buffer).unwrap();
     assert_eq!(&buffer[..count], b"next\n");
-    assert!(
-        CONSOLE_CAPTURE
-            .lock()
+    assert!(terminal.take_output().starts_with(b"ls -l\x08 \x08"));
+}
+
+#[test]
+fn console_renewal_discards_input_and_retires_old_handles() {
+    let (vfs, files) = setup();
+    let open = || {
+        vfs.open(&files, "/dev/console", OpenFlags::READ_WRITE)
             .unwrap()
-            .starts_with(b"ls -l\x08 \x08"),
-        "echoed"
-    );
+    };
+    let old_fd = open();
+    let old_file = files.get(old_fd).unwrap();
+    let old = old_file
+        .inode
+        .as_any()
+        .downcast_ref::<ConsoleFile>()
+        .unwrap();
+    old.set_echo(false, false).unwrap();
+    old.feed_input(b"old cooked\nold raw\n");
+    // Leave a partially consumed canonical line and another raw line.
+    let mut byte = [0];
+    assert_eq!(vfs.read(&files, old_fd, &mut byte), Ok(1));
+    assert_eq!(byte, *b"o");
+
+    let new_fd = open();
+    let new_file = files.get(new_fd).unwrap();
+    let new = new_file
+        .inode
+        .as_any()
+        .downcast_ref::<ConsoleFile>()
+        .unwrap();
+    new.renew().unwrap();
+
+    assert_eq!(old.echo(), Err(Errno::EIO));
+    assert_eq!(old.set_echo(false, true), Err(Errno::EIO));
+    assert_eq!(vfs.read(&files, old_fd, &mut byte), Err(Errno::EIO));
+    assert_eq!(vfs.write(&files, old_fd, b"stale output"), Err(Errno::EIO));
+    assert_eq!(vfs.read(&files, new_fd, &mut byte), Ok(0));
+    assert_eq!(new.echo(), Ok(true));
+    new.feed_input(b"new\n");
+    let mut input = [0; 4];
+    assert_eq!(vfs.read(&files, new_fd, &mut input), Ok(4));
+    assert_eq!(&input, b"new\n");
+    assert_eq!(new.take_output(), b"new\n");
 }
 
 #[test]

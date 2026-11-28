@@ -353,30 +353,53 @@ fn ioctl<M: UserMemory>(
     argument: u64,
 ) -> Result<u64, Errno> {
     let file = context.files.get(fd(fd_value)?)?;
-    if !file.inode.is_terminal() {
-        // Requests that fill in a struct (the fbdev queries).
-        if let Some(bytes) = file.inode.ioctl_out(request)? {
-            context.memory.write(argument, &bytes)?;
-            return Ok(0);
-        }
-        let copies = abi::ioctl_int(request)?;
-        let mut value = [0u8; 4];
-        if copies.is_some_and(|copies| copies.copy_in) {
-            context.memory.read(argument, &mut value)?;
-        }
-        let mut value = i32::from_le_bytes(value);
-        file.inode.ioctl(request, &mut value)?;
-        if copies.is_some_and(|copies| copies.copy_out) {
-            context.memory.write(argument, &value.to_le_bytes())?;
+    if let Some(console) = file
+        .inode
+        .as_any()
+        .downcast_ref::<crate::fs::devfs::ConsoleFile>()
+    {
+        console.check_current()?;
+        match request {
+            abi::TCGETS => context
+                .memory
+                .write(argument, &abi::console_termios(console.echo()?))?,
+            abi::TCSETS | abi::TCSETSF => {
+                let mut settings = [0; abi::TERMIOS_SIZE];
+                context.memory.read(argument, &mut settings)?;
+                let local_flags = u32::from_le_bytes(settings[12..16].try_into().unwrap());
+                let echo = local_flags & abi::ECHO != 0;
+                if settings != abi::console_termios(echo) {
+                    return Err(Errno::EINVAL);
+                }
+                console.set_echo(echo, request == abi::TCSETSF)?;
+            }
+            abi::TIOCGWINSZ => context
+                .memory
+                .write(argument, &abi::console_window_size())?,
+            abi::SAEOS_CONSOLE_RENEW => {
+                if context.process.getpid() != 1 || context.process.credentials().uid != 0 {
+                    return Err(Errno::EPERM);
+                }
+                console.renew()?;
+            }
+            _ => return Err(Errno::ENOTTY),
         }
         return Ok(0);
     }
-    match request {
-        abi::TCGETS => context.memory.write(argument, &abi::console_termios())?,
-        abi::TIOCGWINSZ => context
-            .memory
-            .write(argument, &abi::console_window_size())?,
-        _ => return Err(Errno::ENOTTY),
+    // Requests that fill in a struct (the fbdev queries).
+    if let Some(bytes) = file.inode.ioctl_out(request)? {
+        context.memory.write(argument, &bytes)?;
+        return Ok(0);
+    }
+    let copies = abi::ioctl_int(request)?;
+    let mut value = [0u8; 4];
+    if copies.is_some_and(|copies| copies.copy_in) {
+        context.memory.read(argument, &mut value)?;
+    }
+    let mut value = i32::from_le_bytes(value);
+    file.inode.ioctl(request, &mut value)?;
+    if copies.is_some_and(|copies| copies.copy_out) {
+        context.memory.write(argument, &value.to_le_bytes())?;
     }
     Ok(0)
 }

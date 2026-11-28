@@ -56,6 +56,7 @@ fn main(args: Args) -> i32 {
         Some(b"fb") => fb(args.get(2)),
         Some(b"account-devices") => return account_devices(args.get(2) == Some(b"allowed")),
         Some(b"login-refresh") => return login_refresh(),
+        Some(b"console-renew") => return console_renew(),
         Some(b"net") => networking(args.get(2)),
         Some(b"rng") => {
             entropy_device(true, true);
@@ -176,6 +177,31 @@ fn login_refresh() -> i32 {
     0
 }
 
+fn console_renew() -> i32 {
+    use libsaeos::{Errno, io::File, session, time, tty};
+
+    let console = File::open_read_write("/dev/console").expect("open fresh console");
+    let reader = spawn(|| {
+        // The parent renews while this child is blocked on the inherited fd.
+        let revoked = -i64::from(Errno::EIO.0);
+        if read(0, &mut [0; 1]) != revoked
+            || write(1, b"stale output\n") != revoked
+            || tty::Termios::get(0).err() != Some(Errno::EIO)
+        {
+            return 140;
+        }
+        0
+    });
+    time::sleep(100 * time::NANOS_PER_MILLISECOND);
+    tty::renew_console(console.fd()).expect("renew console as PID 1");
+    session::install_stdio(console.fd()).expect("install renewed console");
+    if exited_with(wait_for(reader, 141)) != Some(0) {
+        fail(142, b"retired console descriptors remained usable");
+    }
+    say(b"usertest: console renewal PASS\n");
+    0
+}
+
 fn mxcsr() -> u32 {
     let mut value = 0u32;
     unsafe { core::arch::asm!("stmxcsr [{}]", in(reg) &raw mut value, options(nostack)) };
@@ -197,6 +223,11 @@ fn step(x: f64) -> f64 {
 /// switches away and restores them when it comes back. Kernel tasks run
 /// with a clean FPU state, so a missing save or restore changes the result.
 fn floating_point() {
+    // Runtime-dispatched userspace libraries must stick to registers the
+    // scheduler saves, even when the CPU itself advertises AVX.
+    if core::arch::x86_64::__cpuid(1).ecx & (1 << 27) != 0 {
+        fail(24, b"OSXSAVE advertised with FXSAVE-only context switching");
+    }
     // Round toward zero: MXCSR is per-process state too.
     let rounding = 0x1f80 | (3 << 13);
     set_mxcsr(rounding);

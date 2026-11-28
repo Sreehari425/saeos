@@ -339,6 +339,11 @@ impl Vfs {
         if file.inode.kind() == InodeKind::Directory {
             return Err(Errno::EISDIR);
         }
+        if file.inode.is_terminal() {
+            // A blocking terminal read must not hold an offset lock shared
+            // with stdout and stderr when all three refer to the same file.
+            return file.inode.read_at(0, buf);
+        }
         let mut offset = file.offset.lock();
         let count = file.inode.read_at(*offset, buf)?;
         *offset += count as u64;
@@ -350,7 +355,7 @@ impl Vfs {
         if !file.flags.contains(OpenFlags::WRITE) {
             return Err(Errno::EBADF);
         }
-        if file.inode.kind() == InodeKind::Socket {
+        if file.inode.kind() == InodeKind::Socket || file.inode.is_terminal() {
             return file.inode.write_at(0, buf);
         }
         let mut offset = file.offset.lock();

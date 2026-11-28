@@ -156,6 +156,11 @@ impl File {
         Self::open_with(path, raw::O_RDONLY)
     }
 
+    /// Open for reading and writing.
+    pub fn open_read_write(path: &str) -> Result<Self> {
+        Self::open_with(path, raw::O_RDWR)
+    }
+
     /// Create (or truncate) for writing.
     pub fn create(path: &str) -> Result<Self> {
         Self::open_with(path, raw::O_WRONLY | raw::O_CREAT | raw::O_TRUNC)

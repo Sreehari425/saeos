@@ -47,17 +47,28 @@ pub struct Metadata {
 pub fn metadata(path: &str) -> Result<Metadata> {
     let mut stat = [0u8; 144];
     check(raw::stat(&c_path(path)?, &mut stat))?;
+    Ok(decode_metadata(&stat))
+}
+
+/// Get metadata from the opened descriptor.
+pub fn metadata_fd(fd: u32) -> Result<Metadata> {
+    let mut stat = [0u8; 144];
+    check(unsafe { raw::syscall3(raw::nr::FSTAT, fd.into(), stat.as_mut_ptr() as u64, 0) })?;
+    Ok(decode_metadata(&stat))
+}
+
+fn decode_metadata(stat: &[u8; 144]) -> Metadata {
     let field64 = |offset: usize| u64::from_le_bytes(stat[offset..offset + 8].try_into().unwrap());
     let field32 = |offset: usize| u32::from_le_bytes(stat[offset..offset + 4].try_into().unwrap());
     let mode = field32(24);
-    Ok(Metadata {
+    Metadata {
         file_type: FileType::from_mode(mode),
         size: field64(48),
         inode: field64(8),
         mode: mode & 0o777,
         uid: field32(28),
         gid: field32(32),
-    })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

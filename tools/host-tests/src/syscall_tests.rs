@@ -844,10 +844,14 @@ fn ioctl_answers_terminal_queries_only_for_the_console() {
         world.call(IOCTL, &[file, abi::TIOCGWINSZ, BASE + 100]),
         errno(Errno::ENOTTY)
     );
+    let invalid = world.put(300, &[0; abi::TERMIOS_SIZE]);
     assert_eq!(
-        world.call(IOCTL, &[console, 0x5402, BASE + 100]),
-        errno(Errno::ENOTTY),
-        "TCSETS"
+        world.call(IOCTL, &[console, abi::TCSETS, invalid]),
+        errno(Errno::EINVAL)
+    );
+    assert_eq!(
+        world.call(IOCTL, &[console, abi::SAEOS_CONSOLE_RENEW, 0]),
+        errno(Errno::EPERM)
     );
     assert_eq!(
         world.call(IOCTL, &[77, abi::TCGETS, BASE + 100]),
@@ -857,6 +861,38 @@ fn ioctl_answers_terminal_queries_only_for_the_console() {
         world.call(IOCTL, &[console, abi::TCGETS, 0]),
         errno(Errno::EFAULT)
     );
+}
+
+#[test]
+fn termios_echo_control_flushes_typeahead_without_echoing_it() {
+    use crate::fs::devfs::ConsoleFile;
+
+    let world = World::new();
+    let console = world.call(OPEN, &[world.string(0, "/dev/console"), abi::O_RDWR]) as u64;
+    let file = world.files.get(console as u32).unwrap();
+    let device = file.inode.as_any().downcast_ref::<ConsoleFile>().unwrap();
+    device.feed_input(b"sae\ntypeahead\n");
+    assert_eq!(world.call(READ, &[console, BASE + 100, 256]), 4);
+    assert_eq!(device.take_output(), b"sae\n");
+
+    let off = world.put(400, &abi::console_termios(false));
+    assert_eq!(world.call(IOCTL, &[console, abi::TCSETSF, off]), 0);
+    assert_eq!(world.call(READ, &[console, BASE + 100, 256]), 0);
+    assert_eq!(world.call(IOCTL, &[console, abi::TCGETS, BASE + 500]), 0);
+    assert_eq!(
+        world.user(500, abi::TERMIOS_SIZE),
+        abi::console_termios(false)
+    );
+    device.feed_input(b"testx\x7f\n");
+    assert_eq!(world.call(READ, &[console, BASE + 100, 256]), 5);
+    assert_eq!(world.user(100, 5), b"test\n");
+    assert!(device.take_output().is_empty());
+
+    let on = world.put(400, &abi::console_termios(true));
+    device.feed_input(b"kept\n");
+    assert_eq!(world.call(IOCTL, &[console, abi::TCSETS, on]), 0);
+    assert_eq!(world.call(READ, &[console, BASE + 100, 256]), 5);
+    assert_eq!(device.take_output(), b"kept\n");
 }
 
 #[test]

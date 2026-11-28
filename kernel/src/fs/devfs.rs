@@ -9,10 +9,17 @@ use super::errno::{Errno, FsResult};
 use super::file::OpenFlags;
 use super::inode::{DirEntry, FileSystem, Inode, InodeKind, Stat, new_fs_id};
 use super::lock::Mutex;
+#[cfg(not(host_model))]
+use crate::drivers::{keyboard, tty::LineDiscipline};
+#[cfg(host_model)]
+use crate::tty::LineDiscipline;
+#[cfg(host_model)]
+use alloc::collections::VecDeque;
 use alloc::string::ToString;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Device {
@@ -47,6 +54,7 @@ struct DeviceNode {
     fs_id: u64,
     device: Device,
     permissions: Mutex<Permissions>,
+    console: Option<Arc<Mutex<ConsoleState>>>,
 }
 
 impl Inode for DeviceNode {
@@ -84,17 +92,13 @@ impl Inode for DeviceNode {
                 Ok(buf.len())
             }
             Device::Urandom => crate::random::fill(buf),
-            Device::Console => Ok(console_read(buf)),
-            Device::Dsp | Device::Fb => Err(Errno::EINVAL),
+            Device::Console | Device::Dsp | Device::Fb => Err(Errno::EINVAL),
         }
     }
 
     fn write_at(&self, _offset: u64, buf: &[u8]) -> FsResult<usize> {
         if self.device == Device::Urandom {
             return Err(Errno::EROFS);
-        }
-        if self.device == Device::Console {
-            console_write(buf);
         }
         Ok(buf.len())
     }
@@ -108,6 +112,13 @@ impl Inode for DeviceNode {
     }
 
     fn open(&self, _flags: OpenFlags) -> FsResult<Option<Arc<dyn Inode>>> {
+        if let Some(console) = &self.console {
+            return Ok(Some(Arc::new(ConsoleFile {
+                state: console.clone(),
+                generation: AtomicU64::new(console.lock().generation),
+                stat: self.stat(),
+            })));
+        }
         match self.device {
             #[cfg(not(host_model))]
             Device::Dsp => crate::sound::open(self.ino, self.fs_id).map(Some),
@@ -124,44 +135,166 @@ impl Inode for DeviceNode {
     }
 }
 
-#[cfg(not(host_model))]
-fn console_read(buffer: &mut [u8]) -> usize {
-    crate::drivers::tty::read_console(buffer)
+/// The physical console shares one line discipline. Each file description
+/// belongs to the generation that was active when it opened.
+struct ConsoleState {
+    discipline: LineDiscipline,
+    generation: u64,
+    #[cfg(host_model)]
+    input: VecDeque<u8>,
+    #[cfg(host_model)]
+    output: Vec<u8>,
 }
 
-/// Host model: console input comes from this queue, through the same line
-/// discipline the kernel uses; an empty queue reads as end of file rather
-/// than blocking.
-#[cfg(host_model)]
-pub static CONSOLE_INPUT: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
-
-#[cfg(host_model)]
-static CONSOLE_DISCIPLINE: std::sync::Mutex<crate::tty::LineDiscipline> =
-    std::sync::Mutex::new(crate::tty::LineDiscipline::new());
-
-#[cfg(host_model)]
-fn console_read(buffer: &mut [u8]) -> usize {
-    let mut discipline = CONSOLE_DISCIPLINE.lock().unwrap();
-    let mut echo = Vec::new();
-    for byte in CONSOLE_INPUT.lock().unwrap().drain(..) {
-        discipline.input(byte, &mut echo);
+impl ConsoleState {
+    fn new() -> Self {
+        Self {
+            discipline: LineDiscipline::new(),
+            generation: 0,
+            #[cfg(host_model)]
+            input: VecDeque::new(),
+            #[cfg(host_model)]
+            output: Vec::new(),
+        }
     }
-    console_write(&echo);
-    discipline.read(buffer).unwrap_or(0)
+
+    fn flush_input(&mut self) {
+        self.discipline.flush_input();
+        #[cfg(not(host_model))]
+        keyboard::flush_input();
+        #[cfg(host_model)]
+        self.input.clear();
+    }
+
+    fn next_byte(&mut self) -> Option<u8> {
+        #[cfg(not(host_model))]
+        return keyboard::pop_byte();
+        #[cfg(host_model)]
+        self.input.pop_front()
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        #[cfg(not(host_model))]
+        crate::print!("{}", alloc::string::String::from_utf8_lossy(bytes));
+        #[cfg(host_model)]
+        self.output.extend_from_slice(bytes);
+    }
 }
 
-#[cfg(not(host_model))]
-fn console_write(bytes: &[u8]) {
-    crate::print!("{}", alloc::string::String::from_utf8_lossy(bytes));
+pub struct ConsoleFile {
+    state: Arc<Mutex<ConsoleState>>,
+    // Read and changed while holding the console lock, including on renewal.
+    generation: AtomicU64,
+    stat: Stat,
 }
 
-/// Host model: console output is captured for tests.
-#[cfg(host_model)]
-pub static CONSOLE_CAPTURE: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
+impl ConsoleFile {
+    fn check(&self, state: &ConsoleState) -> FsResult<()> {
+        if self.generation.load(Ordering::Relaxed) != state.generation {
+            return Err(Errno::EIO);
+        }
+        Ok(())
+    }
 
-#[cfg(host_model)]
-fn console_write(bytes: &[u8]) {
-    CONSOLE_CAPTURE.lock().unwrap().extend_from_slice(bytes);
+    pub fn check_current(&self) -> FsResult<()> {
+        self.check(&self.state.lock())
+    }
+
+    pub fn echo(&self) -> FsResult<bool> {
+        let state = self.state.lock();
+        self.check(&state)?;
+        Ok(state.discipline.echo())
+    }
+
+    pub fn set_echo(&self, enabled: bool, flush: bool) -> FsResult<()> {
+        let mut state = self.state.lock();
+        self.check(&state)?;
+        if flush {
+            state.flush_input();
+        }
+        state.discipline.set_echo(enabled);
+        Ok(())
+    }
+
+    /// Bind this file to a fresh console generation and retire all older
+    /// handles. The syscall checks that only root PID 1 can request this.
+    pub fn renew(&self) -> FsResult<()> {
+        {
+            let mut state = self.state.lock();
+            self.check(&state)?;
+            state.generation = state.generation.checked_add(1).ok_or(Errno::EIO)?;
+            state.flush_input();
+            state.discipline.set_echo(true);
+            self.generation.store(state.generation, Ordering::Relaxed);
+        }
+        #[cfg(not(host_model))]
+        crate::scheduler::wake_all(&keyboard::KEY_WAIT);
+        Ok(())
+    }
+
+    #[cfg(host_model)]
+    pub fn feed_input(&self, bytes: &[u8]) {
+        self.state.lock().input.extend(bytes);
+    }
+
+    #[cfg(host_model)]
+    pub fn take_output(&self) -> Vec<u8> {
+        core::mem::take(&mut self.state.lock().output)
+    }
+}
+
+impl Inode for ConsoleFile {
+    fn stat(&self) -> Stat {
+        self.stat
+    }
+
+    fn is_terminal(&self) -> bool {
+        true
+    }
+
+    fn read_at(&self, _offset: u64, buffer: &mut [u8]) -> FsResult<usize> {
+        loop {
+            {
+                let mut state = self.state.lock();
+                self.check(&state)?;
+                if buffer.is_empty() {
+                    return Ok(0);
+                }
+                let mut echo = Vec::new();
+                // Leave later records in the raw queue. Login may flush
+                // typeahead and disable echo after reading the username.
+                while !state.discipline.has_input() {
+                    let Some(byte) = state.next_byte() else {
+                        break;
+                    };
+                    state.discipline.input(byte, &mut echo);
+                }
+                if !echo.is_empty() {
+                    state.write(&echo);
+                }
+                if let Some(count) = state.discipline.read(buffer) {
+                    return Ok(count);
+                }
+            }
+            #[cfg(host_model)]
+            return Ok(0);
+            #[cfg(not(host_model))]
+            crate::scheduler::wait_event(&keyboard::KEY_WAIT, || {
+                self.check_current().is_err() || keyboard::has_key()
+            });
+        }
+    }
+
+    fn write_at(&self, _offset: u64, bytes: &[u8]) -> FsResult<usize> {
+        let mut state = self.state.lock();
+        self.check(&state)?;
+        state.write(bytes);
+        Ok(bytes.len())
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
 }
 
 struct DeviceDirectory {
@@ -256,6 +389,8 @@ impl DevFs {
                         fs_id,
                         device,
                         permissions,
+                        console: (device == Device::Console)
+                            .then(|| Arc::new(Mutex::new(ConsoleState::new()))),
                     }),
                 )
             })

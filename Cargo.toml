@@ -28,3 +28,6 @@ default-members = [
 
 [workspace.package]
 edition = "2024"
+
+[workspace.dependencies]
+argon2 = { version = "0.5.3", default-features = false, features = ["alloc", "password-hash", "zeroize"] }
