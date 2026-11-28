@@ -1,0 +1,105 @@
+# Building SaeOS
+
+## Nix (recommended)
+
+The flake provides the pinned Rust toolchain and the required build tools.
+
+Build and run the BIOS image:
+
+```sh
+nix build .#bios
+nix run .#bios
+```
+
+Build and run the UEFI image:
+
+```sh
+nix build .#uefi
+nix run .#uefi
+```
+
+To enter the development shell:
+
+```sh
+nix develop
+```
+
+## Using the local toolchain
+
+You need Rust nightly as specified in [`rust-toolchain.toml`](../rust-toolchain.toml),
+NASM, GNU binutils, QEMU, and GNU Make. The Rust targets used by the kernel are
+`x86_64-unknown-none` and `x86_64-unknown-uefi`.
+
+```sh
+make bios       # Build the BIOS kernel
+make uefi       # Build the UEFI kernel
+make run        # Build and boot the BIOS kernel in QEMU
+make run-uefi   # Build and boot the UEFI kernel in QEMU
+```
+
+For a faster debug-oriented build that uses the [QEMU runner scripts](../scripts/):
+
+```sh
+make run-debug
+make run-uefi-debug
+```
+
+Pass extra QEMU arguments with `QEMU_ARGS`:
+
+```sh
+make run-uefi QEMU_ARGS="-m 1G -smp 2"
+```
+
+Add a sound card you can hear with `SOUND`, naming a QEMU audio backend
+(`pipewire`, `pa`, `alsa`, `sdl`, ...):
+
+```sh
+make run-debug SOUND=pipewire                 # AC'97
+make run-debug SOUND=pipewire SOUND_CARD=hda  # Intel HD Audio
+```
+
+QEMU uses KVM when the host has `/dev/kvm`; `KVM=false` turns it off
+(every run and test target takes it), and `KVM=true` insists on it.
+
+To play Bad Apple!!, convert the video once (needs `ffmpeg`;
+`BAD_APPLE_SRC` is a directory holding `video.mp4`, by default
+`../bad-apple-terminal/data`). The result goes into the git-ignored
+`initramfs/badapple/`; then run `badapple` in the shell:
+
+```sh
+make badapple-data BAD_APPLE_SRC=path/to/data
+make run-debug SOUND=pipewire
+```
+
+## A bootable ISO
+
+`make iso` writes `target/saeos.iso`, which boots under BIOS (through
+GRUB) and UEFI, as a CD or written to a USB stick; `nix build .#iso` builds
+the same from the flake. The command line is built in
+(`make iso CMDLINE="loglevel=debug"`).
+
+```sh
+make iso
+sudo dd if=target/saeos.iso of=/dev/sdX bs=4M conv=fsync   # check sdX first: it is overwritten
+```
+
+On real hardware, turn Secure Boot off (the kernel is not signed). Under
+UEFI from a CD, the initramfs must stay under about 30 MiB (El Torito's
+limit); from a USB stick any size boots. `make iso-test` boots an ISO in
+QEMU all four ways.
+
+## Configuration
+
+SaeOS uses a small, declarative kernel configuration system.
+The generated `.config` file controls
+which kernel features are enabled for a particular build.
+
+```sh
+make menuconfig    # Configure interactively
+make defconfig     # Use the normal default configuration
+make tinyconfig    # Use a minimal configuration
+make olddefconfig  # Refresh an existing configuration
+make savedefconfig # Save the current minimal configuration
+```
+
+The checked-in configuration templates live in [`configs/`](../configs/).

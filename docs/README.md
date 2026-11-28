@@ -1,0 +1,7 @@
+# SaeOS documentation
+
+- [Build and configuration](build.md) covers Nix, local toolchains, QEMU, ISO images, and kernel configuration.
+- [Using SaeOS](usage.md) covers the console, accounts, initramfs, kernel arguments, and networking.
+- [Development](development.md) covers checks, debugging, source layout, and contributing.
+- [Project status and roadmap](status.md) lists implemented features and planned work.
+- [Formal verification](verification/README.md) covers the proof targets and their toolchains.

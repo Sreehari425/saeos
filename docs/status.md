@@ -1,0 +1,64 @@
+# Project status
+
+## Current status
+
+The project can boot as a 64-bit kernel through both legacy BIOS and UEFI and
+run inside QEMU. The current codebase includes:
+
+- Rust `no_std` kernel code
+- BIOS boot support and UEFI boot support
+- GDT, TSS, IDT, and interrupt handling
+- Legacy 8259 PIC and APIC/IOAPIC support
+- Higher-half kernel (top 2 GiB) on both boot paths; the lower half is left
+  empty for user address spaces
+- Buddy physical frame allocator with per-frame reference counts, and paging
+- A kernel heap (small-object classes plus a page-backed heap)
+- Guarded kernel stacks with stack-overflow detection
+- A preemptive kernel task scheduler (EEVDF)
+- A VFS with ramfs (`/`), devfs (`/dev`), procfs (`/proc`), and
+  per-process file descriptors
+- A cpio initramfs loaded by the bootloader, and a Linux-style kernel
+  command line (`/proc/cmdline`)
+- Userspace in ring 3: boots to `/sbin/init` and an interactive `/bin/sh`
+  with `ls`, `cat`, `echo`, `mkdir`, `rm`, `mv`, `stat`; Linux-numbered
+  syscalls (`fork` with copy-on-write, `execve`, `wait4`, `mmap`, ...),
+  console line editing, and libsaeos, a C library in Rust
+- PCI enumeration (buses behind bridges, BARs, capabilities) with a
+  driver-matching layer; `lspci` and `/proc/pci`
+- DMA buffers and MSI interrupts for drivers
+- QEMU E1000 Ethernet, DHCPv4, UDP sockets, DNS lookup, and userspace `ping`
+- Sound: Intel HD Audio and AC'97 drivers behind `/dev/dsp` (the OSS
+  interface), with sample-rate conversion, and `play` for WAV files
+- `/dev/fb0` for programs, and `badapple`, which plays Bad Apple!! in
+  black and white, in step with its sound
+- Clocks and sleeping for programs (`clock_gettime`, `nanosleep`, `sleep`)
+- VGA text and UEFI GOP framebuffer consoles
+- Serial output, keyboard input, and basic shell commands
+- PIT, RTC, TSC, and local APIC timer support
+- Compile-time configuration through `ratconf`
+
+## Roadmap
+
+The roadmap is intentionally ambitious. The order may change as the kernel
+grows.
+
+- [x] Boot
+- [x] GDT / IDT
+- [x] Interrupt controllers
+- [x] Physical memory management
+- [x] Paging
+- [x] Heap
+- [x] Basic drivers
+- [x] Timer
+- [x] Tasks
+- [x] Scheduler
+- [x] Context switching
+- [ ] User mode
+- [ ] Syscalls
+- [ ] Processes
+- [ ] Filesystem
+- [x] IPv4 networking on QEMU E1000
+- [ ] TCP and additional network devices
+- [ ] Better hardware support
+- [ ] Rewrite the build system for fun
+- [ ] ...whatever madness comes next
