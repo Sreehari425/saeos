@@ -25,7 +25,7 @@ use libsaeos::fs::FileType;
 use libsaeos::io::File;
 use libsaeos::prelude::*;
 use libsaeos::process::{self, Fork};
-use libsaeos::{Args, entry, env, fs, io, raw};
+use libsaeos::{Args, entry, env, fs, io, raw, tty};
 use parse::{Command, RedirectKind};
 
 entry!(main);
@@ -33,6 +33,7 @@ entry!(main);
 struct Shell {
     variables: BTreeMap<String, String>,
     status: i32,
+    foreground: Option<i32>,
     /// Exit status requested by `exit` or `logout`.
     exit: Option<i32>,
 }
@@ -51,6 +52,7 @@ fn main(_args: Args) -> i32 {
             .map(|(name, value)| (name.to_string(), value.to_string()))
             .collect(),
         status: 0,
+        foreground: None,
         exit: None,
     };
     match arguments.get(1).copied() {
@@ -88,6 +90,7 @@ fn stdin_is_terminal() -> bool {
 
 fn signal_name(signal: i32) -> &'static str {
     match signal {
+        2 => "SIGINT",
         4 => "SIGILL",
         5 => "SIGTRAP",
         7 => "SIGBUS",
@@ -100,6 +103,16 @@ fn signal_name(signal: i32) -> &'static str {
 impl Shell {
     fn interactive(&mut self) {
         let prompt = stdin_is_terminal();
+        if let Ok(group) = tty::foreground_group(0)
+            && process::getpgid(0) == Ok(group)
+        {
+            if let Err(error) = process::ignore_sigint(true) {
+                eprintln!("sh: preparing the console ({error})");
+                self.status = 1;
+                return;
+            }
+            self.foreground = Some(group);
+        }
         loop {
             if prompt {
                 let cwd = process::current_dir().unwrap_or_else(|_| "?".to_string());
@@ -116,6 +129,7 @@ impl Shell {
                     return;
                 }
                 Ok(_) => self.run_line(&line),
+                Err(Errno::EINTR) => self.status = 130,
                 Err(error) => {
                     eprintln!("sh: reading input: {error}");
                     return;
@@ -298,6 +312,14 @@ impl Shell {
             .collect();
         match process::fork() {
             Ok(Fork::Child) => {
+                if self.foreground.is_some()
+                    && let Err(error) = process::setpgid(0, 0)
+                        .and_then(|()| process::ignore_sigint(false))
+                        .and_then(|()| tty::set_foreground_group(0, process::id() as i32))
+                {
+                    eprintln!("sh: {name}: preparing the foreground ({error})");
+                    process::exit(1);
+                }
                 if redirect_child(command).is_err() {
                     process::exit(1);
                 }
@@ -307,22 +329,33 @@ impl Shell {
                 eprintln!("sh: {name}: {error}");
                 process::exit(126)
             }
-            Ok(Fork::Parent(child)) => match process::wait(Some(child)) {
-                Ok((_, status)) => match (status.code(), status.signal()) {
-                    (Some(code), _) => code,
-                    (None, Some(signal)) => {
-                        eprintln!("sh: {name}: killed by {}", signal_name(signal));
-                        128 + signal
-                    }
-                    (None, None) => 1,
-                },
-                Err(error) => {
-                    eprintln!("sh: wait: {error}");
-                    1
-                }
-            },
+            Ok(Fork::Parent(child)) => self.wait_for_program(name, child),
             Err(error) => {
                 eprintln!("sh: fork: {error}");
+                1
+            }
+        }
+    }
+
+    fn wait_for_program(&self, name: &str, child: u64) -> i32 {
+        let status = process::wait(Some(child));
+        if let Some(group) = self.foreground
+            && let Err(error) = tty::set_foreground_group(0, group)
+        {
+            eprintln!("sh: restoring the foreground ({error})");
+            return 1;
+        }
+        match status {
+            Ok((_, status)) => match (status.code(), status.signal()) {
+                (Some(code), _) => code,
+                (None, Some(signal)) => {
+                    eprintln!("sh: {name}: killed by {}", signal_name(signal));
+                    128 + signal
+                }
+                (None, None) => 1,
+            },
+            Err(error) => {
+                eprintln!("sh: wait: {error}");
                 1
             }
         }

@@ -2,7 +2,7 @@
 
 use crate::accounts::Account;
 use crate::errno::{Result, check};
-use crate::{env, process, raw};
+use crate::{env, process, raw, tty};
 use alloc::{format, string::String};
 
 /// Use one open terminal for standard input, output, and error.
@@ -16,6 +16,8 @@ pub fn install_stdio(terminal: u32) -> Result<()> {
 /// Install the terminal and account credentials, then replace this process
 /// with the configured shell. The caller must have authenticated the account.
 pub fn exec_shell(account: &Account, groups: &[u32], terminal: u32, term: &str) -> Result<()> {
+    process::setsid()?;
+    tty::attach_controlling(terminal)?;
     install_stdio(terminal)?;
     check(raw::close_range(3, u32::MAX))?;
     process::set_groups(groups)?;

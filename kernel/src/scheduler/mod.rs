@@ -29,10 +29,13 @@ pub use lifecycle::{
     WaitError, collect_child_status, exit_current, register_child_waiter, release_reaped_spaces,
     spawn_forked, spawn_in_new_process, spawn_kernel_task, wait_child, wait_for_child,
 };
+pub use lifecycle::{current_job, exit_if_sigint_pending, interrupt_group, sigint_pending};
 #[cfg(feature = "scheduler-selftest")]
 pub use selftest::{selftest_passed, start_selftest};
 pub use wait::exit;
-pub use wait::{sleep_ms, sleep_until, wait_event, wake_all, wake_one, yield_now};
+pub use wait::{
+    sleep_ms, sleep_until, sleep_until_interruptible, wait_event, wake_all, wake_one, yield_now,
+};
 
 /// The scheduler is single-CPU for now. Access is still protected by an
 /// interrupt-disabling lock so a timer IRQ cannot recursively acquire it.
@@ -46,6 +49,7 @@ pub const KEYBOARD_WAIT_ID: u64 = 2;
 pub const BOOT_TEST_WAIT_ID: u64 = 3;
 pub const CHILD_WAIT_ID: u64 = 4;
 pub const SOUND_WAIT_ID: u64 = 5;
+pub const CONSOLE_INTERRUPT_WAIT_ID: u64 = 6;
 
 /// The reaper sleeps here; `exit_current` wakes it.
 pub static REAPER_WAIT: IrqSpinMutex<WaitQueue> = IrqSpinMutex::new(WaitQueue::new(REAPER_WAIT_ID));

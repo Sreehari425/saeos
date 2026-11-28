@@ -22,6 +22,8 @@ pub mod time;
 use crate::fs::credentials::{CredentialChange, Credentials, MAX_GROUPS};
 use crate::fs::vfs::Vfs;
 use crate::fs::{Errno, FileTable};
+use crate::process::Job;
+use crate::task::ProcessId;
 use alloc::string::String;
 // The model includes `uaccess.rs` at the crate root rather than under `mm`.
 #[cfg(not(host_model))]
@@ -45,6 +47,12 @@ const MAX_TRANSFER: usize = 64 * 1024;
 pub trait ProcessOps {
     fn getpid(&self) -> u64;
     fn getppid(&self) -> u64;
+    fn job(&self, pid: i32) -> Result<Job, Errno>;
+    fn create_session(&self) -> Result<u64, Errno>;
+    fn set_group(&self, pid: i32, pgid: i32) -> Result<(), Errno>;
+    fn has_group(&self, job: Job) -> bool;
+    fn ignores_sigint(&self) -> bool;
+    fn ignore_sigint(&self, ignore: bool);
     fn credentials(&self) -> Credentials;
     fn change_credentials(&self, change: CredentialChange) -> Result<(), Errno>;
     /// Wait for a child (`None`: any child) to exit; returns its pid and
@@ -136,6 +144,7 @@ pub fn dispatch<M: UserMemory>(context: &Context<M>, number: u64, args: [u64; 6]
         MPROTECT => memory::mprotect(context.process, a0, a1, a2),
         MUNMAP => memory::munmap(context.process, a0, a1),
         BRK => Ok(memory::brk(context.process, a0)),
+        RT_SIGACTION => sigaction(context, a0 as i32, a1, a2, a3),
         IOCTL => ioctl(context, a0, a1, a2),
         ARCH_PRCTL => memory::arch_prctl(context, a0, a1),
         #[cfg(all(feature = "net", not(host_model)))]
@@ -158,6 +167,10 @@ pub fn dispatch<M: UserMemory>(context: &Context<M>, number: u64, args: [u64; 6]
         SHUTDOWN => net::shutdown(context, a0, a1),
         GETPID => Ok(context.process.getpid()),
         GETPPID => Ok(context.process.getppid()),
+        GETSID => context.process.job(a0 as i32).map(|job| job.session.0),
+        GETPGID => context.process.job(a0 as i32).map(|job| job.group.0),
+        SETSID => context.process.create_session(),
+        SETPGID => context.process.set_group(a0 as i32, a1 as i32).map(|()| 0),
         GETUID | GETEUID => Ok(u64::from(context.process.credentials().uid)),
         GETGID | GETEGID => Ok(u64::from(context.process.credentials().gid)),
         SETUID => change_id(context, a0 as u32, CredentialChange::Uid),
@@ -341,6 +354,42 @@ fn execve<M: UserMemory>(
     Ok(0)
 }
 
+fn sigaction<M: UserMemory>(
+    context: &Context<M>,
+    signal: i32,
+    action: u64,
+    previous: u64,
+    mask_size: u64,
+) -> Result<u64, Errno> {
+    if mask_size != 8 || !(1..=64).contains(&signal) {
+        return Err(Errno::EINVAL);
+    }
+    if signal != 2 {
+        return Err(Errno::EOPNOTSUPP);
+    }
+    // Linux x86-64 kernel sigaction: handler, flags, restorer, one mask word.
+    let mut bytes = [0; 32];
+    let ignore = if action == 0 {
+        None
+    } else {
+        context.memory.read(action, &mut bytes)?;
+        let handler = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+        if handler > 1 || bytes[8..].iter().any(|&byte| byte != 0) {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        Some(handler == 1)
+    };
+    if previous != 0 {
+        bytes.fill(0);
+        bytes[0] = u8::from(context.process.ignores_sigint());
+        context.memory.write(previous, &bytes)?;
+    }
+    if let Some(ignore) = ignore {
+        context.process.ignore_sigint(ignore);
+    }
+    Ok(0)
+}
+
 /// `ioctl(fd, request, arg)`. On the console: the terminal queries a libc
 /// needs (`isatty` uses TIOCGWINSZ). On other files: requests that fill in
 /// a struct (`/dev/fb0`'s), then requests whose argument is one `int`
@@ -376,6 +425,29 @@ fn ioctl<M: UserMemory>(
             abi::TIOCGWINSZ => context
                 .memory
                 .write(argument, &abi::console_window_size())?,
+            abi::TIOCSCTTY if argument == 0 => {
+                console.attach(ProcessId(context.process.getpid()), context.process.job(0)?)?
+            }
+            abi::TIOCSCTTY => return Err(Errno::EPERM),
+            abi::TIOCGPGRP => {
+                let group = console.foreground(context.process.job(0)?)?;
+                context
+                    .memory
+                    .write(argument, &(group.0 as i32).to_le_bytes())?;
+            }
+            abi::TIOCSPGRP => {
+                let mut bytes = [0; 4];
+                context.memory.read(argument, &mut bytes)?;
+                let group = i32::from_le_bytes(bytes);
+                if group <= 0 {
+                    return Err(Errno::EINVAL);
+                }
+                console.set_foreground(
+                    context.process.job(0)?,
+                    ProcessId(group as u64),
+                    |job| context.process.has_group(job),
+                )?;
+            }
             abi::SAEOS_CONSOLE_RENEW => {
                 if context.process.getpid() != 1 || context.process.credentials().uid != 0 {
                     return Err(Errno::EPERM);
@@ -583,6 +655,8 @@ mod kernel {
     use crate::fs::Errno;
     use crate::mm::uaccess::KernelUserMemory;
     use crate::mm::user_memory;
+    use crate::process::Job;
+    use crate::scheduler::PROCESSES;
     use crate::task::ProcessId;
 
     struct CurrentProcess;
@@ -601,6 +675,63 @@ mod kernel {
                 .process(process)
                 .and_then(|record| record.parent)
                 .map_or(0, |parent| parent.0)
+        }
+
+        fn job(&self, pid: i32) -> Result<Job, Errno> {
+            let pid = process_id(pid)?;
+            PROCESSES
+                .lock()
+                .process(pid)
+                .map(|process| process.job)
+                .ok_or(Errno::ESRCH)
+        }
+
+        fn create_session(&self) -> Result<u64, Errno> {
+            let pid = process_id(0)?;
+            PROCESSES
+                .lock()
+                .create_session(pid)
+                .map(|session| session.0)
+        }
+
+        fn set_group(&self, pid: i32, pgid: i32) -> Result<(), Errno> {
+            if pgid < 0 {
+                return Err(Errno::EINVAL);
+            }
+            let caller = process_id(0)?;
+            let pid = process_id(pid)?;
+            let group = if pgid == 0 {
+                pid
+            } else {
+                ProcessId(pgid as u64)
+            };
+            PROCESSES.lock().set_group(caller, pid, group)?;
+            // A parent can move a child that is already blocked in a read.
+            crate::scheduler::wake_all(&crate::drivers::keyboard::KEY_WAIT);
+            Ok(())
+        }
+
+        fn has_group(&self, job: Job) -> bool {
+            PROCESSES.lock().has_group(job)
+        }
+
+        fn ignores_sigint(&self) -> bool {
+            let pid = current_process().expect("sigaction without a process");
+            PROCESSES
+                .lock()
+                .process(pid)
+                .expect("current process exists")
+                .ignore_sigint
+        }
+
+        fn ignore_sigint(&self, ignore: bool) {
+            let pid = current_process().expect("sigaction without a process");
+            let mut table = PROCESSES.lock();
+            let process = table.process_mut(pid).expect("current process exists");
+            process.ignore_sigint = ignore;
+            if ignore {
+                process.pending_sigint = false;
+            }
         }
 
         fn credentials(&self) -> Credentials {
@@ -622,7 +753,10 @@ mod kernel {
         fn wait(&self, pid: Option<u64>, no_hang: bool) -> Result<Option<(u64, i32)>, Errno> {
             crate::scheduler::wait_for_child(pid.map(ProcessId), no_hang)
                 .map(|ready| ready.map(|(child, status)| (child.0, status.0)))
-                .map_err(|_| Errno::ECHILD)
+                .map_err(|error| match error {
+                    crate::scheduler::WaitError::NoChild => Errno::ECHILD,
+                    crate::scheduler::WaitError::Interrupted => Errno::EINTR,
+                })
         }
 
         fn fork(&self) -> Result<u64, Errno> {
@@ -669,6 +803,12 @@ mod kernel {
             let frame = current_user_frame_mut().ok_or(Errno::ENOSYS)?;
             let image = crate::exec::prepare_as(path, argv, envp, &self.credentials())?;
             // Past this point the old program is gone.
+            let pid = current_process().expect("exec without a process");
+            PROCESSES
+                .lock()
+                .process_mut(pid)
+                .expect("current process exists")
+                .has_execed = true;
             let (entry, stack_pointer) = crate::exec::install_current(image);
             *frame = UserFrame {
                 rip: entry,
@@ -786,11 +926,13 @@ mod kernel {
             const NANOS_PER_TICK: u64 = 1_000_000_000 / crate::time::TICK_HZ as u64;
             loop {
                 let now = crate::time::now_ns();
-                if now >= deadline {
+                if now >= deadline || crate::scheduler::sigint_pending() {
                     return;
                 }
                 let ticks = (deadline - now).div_ceil(NANOS_PER_TICK);
-                crate::scheduler::sleep_until(crate::time::ticks().saturating_add(ticks));
+                crate::scheduler::sleep_until_interruptible(
+                    crate::time::ticks().saturating_add(ticks),
+                );
             }
         }
     }
@@ -856,6 +998,14 @@ mod kernel {
                 .and_then(|task| scheduler.task(task))
                 .and_then(|task| task.process_id)
         })
+    }
+
+    fn process_id(pid: i32) -> Result<ProcessId, Errno> {
+        match pid {
+            ..0 => Err(Errno::ESRCH),
+            0 => current_process().ok_or(Errno::ESRCH),
+            _ => Ok(ProcessId(pid as u64)),
+        }
     }
 
     /// Run a syscall for the current task against its own address space and

@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import select
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -13,9 +14,11 @@ import time
 
 
 class Guest:
-    def __init__(self, runner, image, cmdline=""):
+    def __init__(self, runner, image, cmdline="", monitor=None):
+        self.monitor = monitor
         self.process = subprocess.Popen(
-            [*runner, "-m", "2G", "-display", "none", "-monitor", "none",
+            [*runner, "-m", "2G", "-display", "none", "-monitor",
+             f"unix:{monitor},server,nowait" if monitor else "none",
              "-audiodev", "none,id=snd", "-device", "AC97,audiodev=snd"],
             env={**os.environ, "INITRAMFS": str(image), "CMDLINE": cmdline},
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -54,12 +57,20 @@ class Guest:
         output, self.pending = self.pending.split(marker, 1)
         return output
 
-    def command(self, text, prompt):
-        for byte in text.encode() + b"\r":
+    def send(self, data):
+        for byte in data:
             self.process.stdin.write(bytes([byte]))
             self.process.stdin.flush()
             time.sleep(0.01)
+
+    def command(self, text, prompt):
+        self.send(text.encode() + b"\r")
         return self.expect(prompt).replace(b"\r", b"")
+
+    def keyboard_interrupt(self):
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as monitor:
+            monitor.connect(str(self.monitor))
+            monitor.sendall(b"sendkey ctrl-c\n")
 
 
 def line(output, expected):
@@ -120,6 +131,29 @@ def password_login(runner, image, prompt, identity):
         assert prompt not in output, "password mode returned to an autologin shell"
 
 
+def console_interrupts(guest, prompt):
+    guest.command("export CONSOLE_TEST=same-shell", prompt)
+    for action in ("sleep", "spin", "read", "wait"):
+        guest.command(f"/test/bin/usertest foreground {action}", b"foreground ready\n")
+        # Let the test reach its syscall or spin loop after printing readiness.
+        time.sleep(0.15)
+        if action == "read":
+            guest.keyboard_interrupt()
+        else:
+            guest.send(b"\x03")
+        assert b"killed by SIGINT" in guest.expect(prompt, timeout=5)
+        line(guest.command("echo $?", prompt), b"130")
+
+    guest.send(b"echo discarded")
+    guest.expect(b"echo discarded")
+    guest.send(b"\x03")
+    assert b"^C" in guest.expect(prompt, timeout=5)
+    line(guest.command("echo $?", prompt), b"130")
+    line(guest.command('echo "$CONSOLE_TEST"', prompt), b"same-shell")
+    assert b"No such file or directory" in guest.command("cat < /missing", prompt)
+    line(guest.command("echo still-foreground", prompt), b"still-foreground")
+
+
 def main(base, runner):
     with tempfile.TemporaryDirectory(prefix="saeos-accounts-") as temporary:
         directory = Path(temporary)
@@ -140,7 +174,7 @@ def main(base, runner):
 
         prompt = b"saeos:/home/sae$ "
         identity = b"uid=1000(sae) gid=1000(sae) groups=1000(sae),29(sound),44(video)"
-        with Guest(runner, base) as guest:
+        with Guest(runner, base, monitor=directory / "console.sock") as guest:
             guest.expect(prompt)
             line(guest.command("id", prompt), identity)
             output = guest.command('echo "$HOME $USER $LOGNAME $SHELL $PATH $TERM"', prompt)
@@ -154,6 +188,7 @@ def main(base, runner):
             output = guest.command("/bin/login --autologin", prompt)
             line(output, b"login: autologin requires UID 0")
             line(guest.command("echo $?", prompt), b"1")
+            console_interrupts(guest, prompt)
             output = guest.command("logout", b"login: ")
             assert prompt not in output, "logout started another autologin shell"
             sign_in(guest, prompt)

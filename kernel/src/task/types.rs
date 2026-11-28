@@ -35,6 +35,7 @@ impl ExitStatus {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BlockReason {
     SleepUntil(Tick),
+    InterruptibleSleepUntil(Tick),
     WaitQueue(u64),
     WaitingForIo(u64),
     WaitingForChild(ProcessId),

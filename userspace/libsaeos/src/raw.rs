@@ -16,6 +16,7 @@ pub mod nr {
     pub const MPROTECT: u64 = 10;
     pub const MUNMAP: u64 = 11;
     pub const BRK: u64 = 12;
+    pub const RT_SIGACTION: u64 = 13;
     pub const IOCTL: u64 = 16;
     pub const DUP: u64 = 32;
     pub const DUP2: u64 = 33;
@@ -46,9 +47,13 @@ pub mod nr {
     pub const SETGID: u64 = 106;
     pub const GETEUID: u64 = 107;
     pub const GETEGID: u64 = 108;
+    pub const SETPGID: u64 = 109;
     pub const GETPPID: u64 = 110;
+    pub const SETSID: u64 = 112;
     pub const GETGROUPS: u64 = 115;
     pub const SETGROUPS: u64 = 116;
+    pub const GETPGID: u64 = 121;
+    pub const GETSID: u64 = 124;
     pub const GETDENTS64: u64 = 217;
     pub const CLOCK_GETTIME: u64 = 228;
     pub const CLOCK_NANOSLEEP: u64 = 230;

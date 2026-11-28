@@ -10,6 +10,9 @@ account. Boot with `CMDLINE="init=/bin/sh"` for a root recovery shell or
 `CMDLINE=saeos.kshell` for the in-kernel debug shell. Programs live in
 [`userspace/`](../userspace/) and build with `make userspace`.
 
+In a logged-in shell, Ctrl-C interrupts the foreground command and returns
+to the prompt with status `130`. At the prompt it clears the current line.
+
 The boot image defines accounts in `/etc/passwd` and group membership in
 `/etc/group`. Set the console account in `/etc/saeos/console-user` and
 provision its home directory with a matching owner in

@@ -14,14 +14,31 @@ pub fn yield_now() {
 }
 
 pub fn sleep_until(deadline: u64) {
+    sleep_until_inner(deadline, false);
+}
+
+pub fn sleep_until_interruptible(deadline: u64) {
+    sleep_until_inner(deadline, true);
+}
+
+fn sleep_until_inner(deadline: u64, interruptible: bool) {
     let interrupts_were_enabled = cpu::interrupts_enabled();
     cpu::cli();
+    if interruptible && sigint_pending() {
+        if interrupts_were_enabled {
+            cpu::sti();
+        }
+        return;
+    }
     let now = crate::time::now_ns();
     let dispatch = with_scheduler(|scheduler| {
         let current = scheduler.current().expect("sleep without task");
-        scheduler
-            .sleep_current_until(deadline, now)
-            .expect("invalid sleep transition");
+        let parked = if interruptible {
+            scheduler.sleep_current_interruptibly(deadline, now)
+        } else {
+            scheduler.sleep_current_until(deadline, now)
+        };
+        parked.expect("invalid sleep transition");
         let next = scheduler.current().expect("sleep has no idle task");
         dispatch_for(scheduler, current, next)
     });

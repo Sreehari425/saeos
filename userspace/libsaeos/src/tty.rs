@@ -5,6 +5,9 @@ use crate::raw;
 
 const TCGETS: u64 = 0x5401;
 const TCSETSF: u64 = 0x5404;
+const TIOCSCTTY: u64 = 0x540e;
+const TIOCGPGRP: u64 = 0x540f;
+const TIOCSPGRP: u64 = 0x5410;
 const SAEOS_CONSOLE_RENEW: u64 = 0x5341_4501;
 const ECHO: u32 = 0o10;
 
@@ -38,4 +41,18 @@ impl Termios {
 /// Reset the console and retire old handles. Only root PID 1 may do this.
 pub fn renew_console(fd: u32) -> Result<()> {
     check(raw::ioctl(fd, SAEOS_CONSOLE_RENEW, 0)).map(|_| ())
+}
+
+pub fn attach_controlling(fd: u32) -> Result<()> {
+    check(raw::ioctl(fd, TIOCSCTTY, 0)).map(|_| ())
+}
+
+pub fn foreground_group(fd: u32) -> Result<i32> {
+    let mut group = 0i32;
+    check(raw::ioctl(fd, TIOCGPGRP, (&mut group as *mut i32) as u64))?;
+    Ok(group)
+}
+
+pub fn set_foreground_group(fd: u32, group: i32) -> Result<()> {
+    check(raw::ioctl(fd, TIOCSPGRP, (&group as *const i32) as u64)).map(|_| ())
 }

@@ -6,12 +6,14 @@ use crate::fs::devfs::DevFs;
 use crate::fs::ramfs::RamFs;
 use crate::fs::vfs::Vfs;
 use crate::fs::{Errno, FileTable};
+use crate::process::{INIT_PID, Job, ProcessTable};
 use crate::syscall::abi::{self, STAT_SIZE};
 use crate::syscall::memory::{
     ARCH_GET_FS, ARCH_SET_FS, MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, MAP_SHARED,
 };
 use crate::syscall::numbers::*;
 use crate::syscall::{Context, Outcome, ProcessOps, dispatch};
+use crate::task::{ProcessId, TaskId};
 use crate::vma::{MemoryMap, Protection};
 use std::cell::{Cell, RefCell};
 
@@ -25,6 +27,7 @@ pub(crate) struct FakeProcess {
     fs_base: Cell<u64>,
     cwd: RefCell<String>,
     credentials: RefCell<Credentials>,
+    jobs: RefCell<ProcessTable>,
     /// Whether child 9 has exited yet (for WNOHANG).
     child_exited: Cell<bool>,
     /// What execve was asked to run.
@@ -44,6 +47,60 @@ impl ProcessOps for FakeProcess {
 
     fn getppid(&self) -> u64 {
         1
+    }
+
+    fn job(&self, pid: i32) -> Result<Job, Errno> {
+        let pid = if pid == 0 { self.getpid() } else { pid as u64 };
+        self.jobs
+            .borrow()
+            .process(ProcessId(pid))
+            .map(|process| process.job)
+            .ok_or(Errno::ESRCH)
+    }
+
+    fn create_session(&self) -> Result<u64, Errno> {
+        self.jobs
+            .borrow_mut()
+            .create_session(ProcessId(self.getpid()))
+            .map(|pid| pid.0)
+    }
+
+    fn set_group(&self, pid: i32, group: i32) -> Result<(), Errno> {
+        if group < 0 {
+            return Err(Errno::EINVAL);
+        }
+        let caller = ProcessId(self.getpid());
+        let pid = if pid == 0 {
+            caller
+        } else {
+            ProcessId(pid as u64)
+        };
+        let group = if group == 0 {
+            pid
+        } else {
+            ProcessId(group as u64)
+        };
+        self.jobs.borrow_mut().set_group(caller, pid, group)
+    }
+
+    fn has_group(&self, job: Job) -> bool {
+        self.jobs.borrow().has_group(job)
+    }
+
+    fn ignores_sigint(&self) -> bool {
+        self.jobs
+            .borrow()
+            .process(ProcessId(self.getpid()))
+            .unwrap()
+            .ignore_sigint
+    }
+
+    fn ignore_sigint(&self, ignore: bool) {
+        self.jobs
+            .borrow_mut()
+            .process_mut(ProcessId(self.getpid()))
+            .unwrap()
+            .ignore_sigint = ignore;
     }
 
     fn credentials(&self) -> Credentials {
@@ -165,6 +222,12 @@ impl World {
         vfs.mount("/", RamFs::new()).unwrap();
         vfs.mkdir("/dev").unwrap();
         vfs.mount("/dev", DevFs::new()).unwrap();
+        let mut jobs = ProcessTable::new();
+        jobs.create_init(TaskId(1)).unwrap();
+        for id in 2..5 {
+            jobs.create(None, TaskId(id));
+        }
+        jobs.create_child(INIT_PID, None, TaskId(5)).unwrap();
         Self {
             vfs,
             files: FileTable::new(),
@@ -175,6 +238,7 @@ impl World {
                 fs_base: Cell::new(0),
                 cwd: RefCell::new("/".to_string()),
                 credentials: RefCell::new(Credentials::ROOT),
+                jobs: RefCell::new(jobs),
                 child_exited: Cell::new(true),
                 exec: RefCell::new(None),
                 clock: Cell::new(0),
@@ -217,6 +281,74 @@ impl World {
             .copy_from_slice(data);
         BASE + offset
     }
+}
+
+#[test]
+fn only_the_controlling_session_can_set_the_console_foreground() {
+    let world = World::new();
+    let fd = world
+        .vfs
+        .open(
+            &world.files,
+            "/dev/console",
+            crate::fs::OpenFlags::READ_WRITE,
+        )
+        .unwrap();
+    let old_fd = world
+        .vfs
+        .open(
+            &world.files,
+            "/dev/console",
+            crate::fs::OpenFlags::READ_WRITE,
+        )
+        .unwrap();
+    let fd_arg = u64::from(fd);
+    let group = world.put(700, &2i32.to_le_bytes());
+    assert_eq!(
+        world.call(IOCTL, &[fd_arg, abi::TIOCSCTTY, 0]),
+        errno(Errno::EPERM)
+    );
+    assert_eq!(world.call(SETSID, &[]), 5);
+    assert_eq!(world.call(GETSID, &[0]), 5);
+    assert_eq!(world.call(GETPGID, &[0]), 5);
+    assert_eq!(world.call(IOCTL, &[fd_arg, abi::TIOCSCTTY, 0]), 0);
+    assert_eq!(
+        world.call(IOCTL, &[fd_arg, abi::TIOCSPGRP, group]),
+        errno(Errno::EPERM)
+    );
+    assert_eq!(world.call(IOCTL, &[fd_arg, abi::TIOCGPGRP, group]), 0);
+    assert_eq!(world.user(700, 4), 5i32.to_le_bytes());
+    let inode = world.files.get(fd).unwrap().inode.clone();
+    let console = inode
+        .as_any()
+        .downcast_ref::<crate::fs::devfs::ConsoleFile>()
+        .unwrap();
+    console.renew().unwrap();
+    assert_eq!(
+        world.call(IOCTL, &[fd_arg, abi::TIOCGPGRP, group]),
+        errno(Errno::ENOTTY)
+    );
+    assert_eq!(
+        world.call(IOCTL, &[u64::from(old_fd), abi::TIOCSCTTY, 0]),
+        errno(Errno::EIO)
+    );
+}
+
+#[test]
+fn sigint_disposition_uses_the_kernel_sigaction_layout() {
+    let world = World::new();
+    let mut ignore = [0; 32];
+    ignore[0] = 1;
+    let pointer = world.put(400, &ignore);
+    let previous = world.put(500, &[0xaa; 32]);
+    assert_eq!(world.call(RT_SIGACTION, &[2, pointer, previous, 8]), 0);
+    assert_eq!(world.user(500, 32), [0; 32]);
+    assert_eq!(world.call(RT_SIGACTION, &[2, 0, previous, 8]), 0);
+    assert_eq!(world.user(500, 32), ignore);
+    assert_eq!(
+        world.call(RT_SIGACTION, &[2, pointer, 0, 16]),
+        errno(Errno::EINVAL)
+    );
 }
 
 pub(crate) fn errno(error: Errno) -> i64 {

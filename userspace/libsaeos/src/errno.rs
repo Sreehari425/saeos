@@ -8,6 +8,8 @@ pub type Result<T> = core::result::Result<T, Errno>;
 impl Errno {
     pub const EPERM: Self = Self(1);
     pub const ENOENT: Self = Self(2);
+    pub const ESRCH: Self = Self(3);
+    pub const EINTR: Self = Self(4);
     pub const EIO: Self = Self(5);
     pub const E2BIG: Self = Self(7);
     pub const ENOEXEC: Self = Self(8);
@@ -51,6 +53,8 @@ impl Errno {
         match self.0 {
             1 => "EPERM",
             2 => "ENOENT",
+            3 => "ESRCH",
+            4 => "EINTR",
             5 => "EIO",
             7 => "E2BIG",
             8 => "ENOEXEC",
@@ -98,6 +102,8 @@ impl Errno {
         match self.0 {
             1 => "Operation not permitted",
             2 => "No such file or directory",
+            3 => "No such process",
+            4 => "Interrupted system call",
             5 => "Input/output error",
             7 => "Argument list too long",
             8 => "Exec format error",

@@ -395,13 +395,46 @@ impl Scheduler {
         deadline: Tick,
         now: Nanos,
     ) -> Result<Option<TaskId>, SchedulerError> {
+        self.sleep_until(deadline, now, BlockReason::SleepUntil(deadline))
+    }
+
+    pub fn sleep_current_interruptibly(
+        &mut self,
+        deadline: Tick,
+        now: Nanos,
+    ) -> Result<Option<TaskId>, SchedulerError> {
+        self.sleep_until(
+            deadline,
+            now,
+            BlockReason::InterruptibleSleepUntil(deadline),
+        )
+    }
+
+    fn sleep_until(
+        &mut self,
+        deadline: Tick,
+        now: Nanos,
+        reason: BlockReason,
+    ) -> Result<Option<TaskId>, SchedulerError> {
         let current = self.stop_current(TaskState::Blocked, now)?;
         let task = self.task_mut(current).ok_or(SchedulerError::UnknownTask)?;
-        task.block_reason = Some(BlockReason::SleepUntil(deadline));
+        task.block_reason = Some(reason);
         let key = (deadline, current);
         let position = self.sleepers.partition_point(|entry| *entry > key);
         self.sleepers.insert(position, key);
         self.switch_to_next(Some(current), now)
+    }
+
+    pub fn interrupt_sleep(&mut self, id: TaskId) {
+        if let Some(BlockReason::InterruptibleSleepUntil(deadline)) =
+            self.task(id).and_then(|task| task.block_reason)
+        {
+            let key = (deadline, id);
+            let position = self.sleepers.partition_point(|entry| *entry > key);
+            debug_assert_eq!(self.sleepers.get(position), Some(&key));
+            self.sleepers.remove(position);
+            self.make_ready(id);
+        }
     }
 
     /// Wake every sleeper whose deadline has passed. Allocation free; called
@@ -417,7 +450,7 @@ impl Scheduler {
             // again with a different deadline).
             let still_sleeping = self.task(id).is_some_and(|task| {
                 task.state == TaskState::Blocked
-                    && task.block_reason == Some(BlockReason::SleepUntil(deadline))
+                    && matches!(task.block_reason, Some(BlockReason::SleepUntil(tick) | BlockReason::InterruptibleSleepUntil(tick)) if tick == deadline)
             });
             if still_sleeping {
                 self.make_ready(id);

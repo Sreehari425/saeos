@@ -27,11 +27,18 @@ pub extern "sysv64" fn saeos_timer_interrupt_rust(stack_pointer: u64) -> TimerDi
     let _irq = crate::arch::x86_64::irq::enter();
     // The saved CS sits after the 15 registers and RIP.
     let code_segment = unsafe { *((stack_pointer + 16 * 8) as *const u64) };
-    if crate::arch::x86_64::syscall::from_user(code_segment) {
+    let from_user = crate::arch::x86_64::syscall::from_user(code_segment);
+    if from_user {
         USER_PREEMPTIONS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     }
     crate::time::on_timer_interrupt();
     interrupt_controller::notify_end_of_interrupt(pic::PIC_1_OFFSET);
+    if from_user && sigint_pending() {
+        // The IRQ has been acknowledged and the current user frame is on
+        // this task's stack. Leave IRQ context before running normal exit.
+        drop(_irq);
+        exit_current(ExitStatus::killed(2));
+    }
     let now = crate::time::now_ns();
     let ticks = crate::time::ticks();
     let selected = with_scheduler(|scheduler| {

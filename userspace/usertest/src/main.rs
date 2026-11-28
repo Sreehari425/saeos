@@ -57,6 +57,7 @@ fn main(args: Args) -> i32 {
         Some(b"account-devices") => return account_devices(args.get(2) == Some(b"allowed")),
         Some(b"login-refresh") => return login_refresh(),
         Some(b"console-renew") => return console_renew(),
+        Some(b"foreground") => foreground(args.get(2)),
         Some(b"net") => networking(args.get(2)),
         Some(b"rng") => {
             entropy_device(true, true);
@@ -107,6 +108,48 @@ fn main(args: Args) -> i32 {
     library();
     say(b"usertest: PASS\n");
     0
+}
+
+fn foreground(action: Option<&[u8]>) -> ! {
+    use libsaeos::{process, time, tty};
+
+    let group = process::getpgid(0).expect("foreground group");
+    if group != process::id() as i32
+        || tty::foreground_group(0) != Ok(group)
+        || process::getsid(0) == Ok(group)
+    {
+        fail(
+            143,
+            b"command must lead the foreground group in its shell's session",
+        );
+    }
+    if action == Some(b"wait") {
+        let child = spawn(|| {
+            if process::getpgid(0) != Ok(group) || tty::foreground_group(0) != Ok(group) {
+                fail(143, b"fork did not preserve foreground membership");
+            }
+            say(b"foreground ready\n");
+            time::sleep(30 * time::NANOS_PER_SECOND);
+            0
+        });
+        wait_for(child, 144);
+        fail(144, b"foreground wait completed without SIGINT");
+    }
+    say(b"foreground ready\n");
+    match action {
+        Some(b"sleep") => {
+            let error = process::exec_inherit("/bin/sleep", &["sleep", "30"]);
+            libsaeos::eprintln!("usertest: exec sleep ({error})");
+        }
+        Some(b"spin") => loop {
+            core::hint::spin_loop();
+        },
+        Some(b"read") => {
+            read(0, &mut [0; 16]);
+        }
+        _ => {}
+    }
+    fail(144, b"foreground command completed without SIGINT");
 }
 
 fn account_devices(allowed: bool) -> i32 {

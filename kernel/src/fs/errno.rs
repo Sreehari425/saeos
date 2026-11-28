@@ -6,6 +6,8 @@
 pub enum Errno {
     EPERM = 1,
     ENOENT = 2,
+    ESRCH = 3,
+    EINTR = 4,
     EIO = 5,
     E2BIG = 7,
     ENOEXEC = 8,
@@ -59,6 +61,8 @@ impl Errno {
         match self {
             Errno::EPERM => "EPERM",
             Errno::ENOENT => "ENOENT",
+            Errno::ESRCH => "ESRCH",
+            Errno::EINTR => "EINTR",
             Errno::EIO => "EIO",
             Errno::E2BIG => "E2BIG",
             Errno::ENOEXEC => "ENOEXEC",

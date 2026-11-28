@@ -161,6 +161,9 @@ pub fn ioctl_int(request: u64) -> Result<Option<IoctlInt>, Errno> {
 pub const TCGETS: u64 = 0x5401;
 pub const TCSETS: u64 = 0x5402;
 pub const TCSETSF: u64 = 0x5404;
+pub const TIOCSCTTY: u64 = 0x540e;
+pub const TIOCGPGRP: u64 = 0x540f;
+pub const TIOCSPGRP: u64 = 0x5410;
 pub const SAEOS_CONSOLE_RENEW: u64 = 0x5341_4501;
 pub const ECHO: u32 = 0o10;
 pub const TIOCGWINSZ: u64 = 0x5413;

@@ -9,11 +9,17 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use crate::fs::FileTable;
+use crate::fs::{Errno, FileTable};
 use crate::task::{AddressSpaceId, ExitStatus, ProcessId, TaskId};
 
 /// The process init runs in.
 pub const INIT_PID: ProcessId = ProcessId(1);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Job {
+    pub session: ProcessId,
+    pub group: ProcessId,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProcessError {
@@ -41,6 +47,10 @@ pub struct ProcessControlBlock {
     /// Current directory, an absolute path normalized by the VFS.
     pub cwd: String,
     pub credentials: crate::fs::credentials::Credentials,
+    pub job: Job,
+    pub has_execed: bool,
+    pub ignore_sigint: bool,
+    pub pending_sigint: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,6 +83,13 @@ impl ProcessControlBlock {
             files: Arc::new(FileTable::new()),
             cwd: String::from("/"),
             credentials: crate::fs::credentials::Credentials::ROOT,
+            job: Job {
+                session: id,
+                group: id,
+            },
+            has_execed: false,
+            ignore_sigint: false,
+            pending_sigint: false,
         }
     }
 }
@@ -88,6 +105,42 @@ pub struct ProcessTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sessions_and_groups_are_inherited_and_enforce_membership() {
+        let mut table = ProcessTable::new();
+        let init = table.create_init(TaskId(1)).unwrap();
+        let shell = table.create_child(init, None, TaskId(2)).unwrap();
+        assert_eq!(table.create_session(init), Err(Errno::EPERM));
+        assert_eq!(table.create_session(shell), Ok(shell));
+        let shell_job = Job {
+            session: shell,
+            group: shell,
+        };
+        let command = table.create_child(shell, None, TaskId(3)).unwrap();
+        assert_eq!(table.process(command).unwrap().job, shell_job);
+        assert_eq!(table.set_group(init, shell, shell), Err(Errno::EPERM));
+        assert_eq!(table.set_group(command, command, init), Err(Errno::EPERM));
+        assert_eq!(table.set_group(shell, command, command), Ok(()));
+        let command_job = Job {
+            session: shell,
+            group: command,
+        };
+        let descendant = table.create_child(command, None, TaskId(4)).unwrap();
+        assert_eq!(table.process(descendant).unwrap().job, command_job);
+        table.process_mut(command).unwrap().has_execed = true;
+        assert_eq!(table.set_group(shell, command, shell), Err(Errno::EACCES));
+        assert_eq!(table.create_session(command), Err(Errno::EPERM));
+        assert_eq!(table.interrupt_group(command_job), [TaskId(3), TaskId(4)]);
+        assert!(!table.process(shell).unwrap().pending_sigint);
+        assert!(table.process(descendant).unwrap().pending_sigint);
+        let later = table.create_child(command, None, TaskId(5)).unwrap();
+        assert!(!table.process(later).unwrap().pending_sigint);
+        table.process_mut(shell).unwrap().ignore_sigint = true;
+        let ignored = table.create_child(shell, None, TaskId(6)).unwrap();
+        assert!(table.process(ignored).unwrap().ignore_sigint);
+        assert!(table.interrupt_group(shell_job).is_empty());
+    }
 
     #[test]
     fn children_inherit_independent_credentials() {
@@ -310,15 +363,16 @@ impl ProcessTable {
         address_space: Option<AddressSpaceId>,
         thread: TaskId,
     ) -> Result<ProcessId, ProcessError> {
-        let credentials = self
-            .process(parent)
-            .ok_or(ProcessError::UnknownProcess)?
-            .credentials
-            .clone();
+        let parent_record = self.process(parent).ok_or(ProcessError::UnknownProcess)?;
+        let credentials = parent_record.credentials.clone();
+        let job = parent_record.job;
+        let ignore_sigint = parent_record.ignore_sigint;
         let child = self.create(address_space, thread);
         let record = self.process_mut(child).expect("new process exists");
         record.parent = Some(parent);
         record.credentials = credentials;
+        record.job = job;
+        record.ignore_sigint = ignore_sigint;
         self.process_mut(parent)
             .ok_or(ProcessError::UnknownProcess)?
             .children
@@ -332,6 +386,71 @@ impl ProcessTable {
 
     pub fn process_mut(&mut self, id: ProcessId) -> Option<&mut ProcessControlBlock> {
         self.processes.iter_mut().find(|process| process.id == id)
+    }
+
+    pub fn create_session(&mut self, pid: ProcessId) -> Result<ProcessId, Errno> {
+        if self
+            .processes
+            .iter()
+            .any(|process| process.job.group == pid)
+        {
+            return Err(Errno::EPERM);
+        }
+        self.process_mut(pid).ok_or(Errno::ESRCH)?.job = Job {
+            session: pid,
+            group: pid,
+        };
+        Ok(pid)
+    }
+
+    pub fn has_group(&self, job: Job) -> bool {
+        self.processes
+            .iter()
+            .any(|process| process.job == job && process.exit_status.is_none())
+    }
+
+    pub fn set_group(
+        &mut self,
+        caller: ProcessId,
+        target: ProcessId,
+        group: ProcessId,
+    ) -> Result<(), Errno> {
+        let session = self.process(caller).ok_or(Errno::ESRCH)?.job.session;
+        let process = self
+            .process(target)
+            .filter(|process| process.exit_status.is_none())
+            .ok_or(Errno::ESRCH)?;
+        if target != caller && process.parent != Some(caller) {
+            return Err(Errno::ESRCH);
+        }
+        if process.job.session != session || process.job.session == target {
+            return Err(Errno::EPERM);
+        }
+        if target != caller && process.has_execed {
+            return Err(Errno::EACCES);
+        }
+        let job = Job { session, group };
+        if group != target && !self.has_group(job) {
+            return Err(Errno::EPERM);
+        }
+        self.process_mut(target).ok_or(Errno::ESRCH)?.job = job;
+        Ok(())
+    }
+
+    /// Queue the default action and return the threads whose waits may need waking.
+    pub fn interrupt_group(&mut self, job: Job) -> Vec<TaskId> {
+        let mut tasks = Vec::new();
+        for process in &mut self.processes {
+            if process.job == job
+                && process.exit_status.is_none()
+                && !process.ignore_sigint
+                && process.id != INIT_PID
+            {
+                process.pending_sigint = true;
+                tasks.extend_from_slice(&process.threads);
+            }
+        }
+        tasks
     }
 
     pub fn add_child(&mut self, parent: ProcessId, child: ProcessId) -> Result<(), ProcessError> {

@@ -116,6 +116,37 @@ pub fn parent_id() -> u64 {
     raw::getppid() as u64
 }
 
+/// Create a new session and become its group and session leader.
+pub fn setsid() -> Result<i32> {
+    check(unsafe { raw::syscall3(raw::nr::SETSID, 0, 0, 0) }).map(|sid| sid as i32)
+}
+
+/// Return the session ID. PID zero means the calling process.
+pub fn getsid(pid: i32) -> Result<i32> {
+    check(unsafe { raw::syscall3(raw::nr::GETSID, pid as u64, 0, 0) }).map(|sid| sid as i32)
+}
+
+/// Return the process group ID. PID zero means the calling process.
+pub fn getpgid(pid: i32) -> Result<i32> {
+    check(unsafe { raw::syscall3(raw::nr::GETPGID, pid as u64, 0, 0) }).map(|pgid| pgid as i32)
+}
+
+pub fn setpgid(pid: i32, pgid: i32) -> Result<()> {
+    check(unsafe { raw::syscall3(raw::nr::SETPGID, pid as u64, pgid as u64, 0) }).map(|_| ())
+}
+
+/// Select the default SIGINT action or ignore it. The disposition is inherited.
+pub fn ignore_sigint(ignore: bool) -> Result<()> {
+    let action = [u64::from(ignore), 0, 0, 0];
+    check(unsafe {
+        raw::syscall6(
+            raw::nr::RT_SIGACTION,
+            [2, action.as_ptr() as u64, 0, 8, 0, 0],
+        )
+    })
+    .map(|_| ())
+}
+
 pub fn uid() -> u32 {
     unsafe { raw::syscall3(raw::nr::GETUID, 0, 0, 0) as u32 }
 }

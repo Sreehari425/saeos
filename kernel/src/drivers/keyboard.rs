@@ -1,7 +1,15 @@
+use crate::process::Job;
 use crate::sync::IrqSpinMutex;
 use crate::task::WaitQueue;
 
 const KEY_BUFFER_CAPACITY: usize = 256;
+const INTERRUPT_CAPACITY: usize = 8;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ConsoleInterrupt {
+    pub generation: u64,
+    pub job: Job,
+}
 
 /// Raw console input bytes, from the keyboard and the serial port, before
 /// line editing (`drivers::tty` reads them in the reader's context).
@@ -10,6 +18,8 @@ pub struct KeyQueue {
     head: usize,
     tail: usize,
     count: usize,
+    foreground: Option<ConsoleInterrupt>,
+    interrupts: [Option<ConsoleInterrupt>; INTERRUPT_CAPACITY],
 }
 
 impl KeyQueue {
@@ -19,6 +29,8 @@ impl KeyQueue {
             head: 0,
             tail: 0,
             count: 0,
+            foreground: None,
+            interrupts: [None; INTERRUPT_CAPACITY],
         }
     }
 
@@ -43,6 +55,12 @@ impl KeyQueue {
             self.count -= 1;
             Some(c)
         }
+    }
+
+    fn flush(&mut self) {
+        self.head = 0;
+        self.tail = 0;
+        self.count = 0;
     }
 }
 
@@ -84,6 +102,8 @@ static KEYBOARD_STATE: IrqSpinMutex<KeyboardState> = IrqSpinMutex::new(KeyboardS
 /// Readers sleep here until the keyboard interrupt queues a key.
 pub static KEY_WAIT: IrqSpinMutex<WaitQueue> =
     IrqSpinMutex::new(WaitQueue::new(crate::scheduler::KEYBOARD_WAIT_ID));
+pub static CONSOLE_INTERRUPT_WAIT: IrqSpinMutex<WaitQueue> =
+    IrqSpinMutex::new(WaitQueue::new(crate::scheduler::CONSOLE_INTERRUPT_WAIT_ID));
 
 pub fn has_key() -> bool {
     !KEY_QUEUE.lock().is_empty()
@@ -95,17 +115,61 @@ pub fn pop_key() -> Option<char> {
 }
 
 pub fn flush_input() {
-    *KEY_QUEUE.lock() = KeyQueue::new();
+    KEY_QUEUE.lock().flush();
 }
 
 pub fn pop_byte() -> Option<u8> {
     KEY_QUEUE.lock().pop()
 }
 
+pub fn set_console_foreground(foreground: Option<ConsoleInterrupt>) {
+    let mut queue = KEY_QUEUE.lock();
+    if foreground.is_none() {
+        queue.interrupts.fill(None);
+    }
+    queue.foreground = foreground;
+}
+
+pub fn has_console_interrupt() -> bool {
+    peek_console_interrupt().is_some()
+}
+
+pub fn peek_console_interrupt() -> Option<ConsoleInterrupt> {
+    KEY_QUEUE.lock().interrupts[0]
+}
+
+pub fn take_console_interrupt(event: ConsoleInterrupt) -> bool {
+    let mut queue = KEY_QUEUE.lock();
+    if queue.interrupts[0] != Some(event) {
+        return false;
+    }
+    queue.interrupts.rotate_left(1);
+    queue.interrupts[INTERRUPT_CAPACITY - 1] = None;
+    true
+}
+
 /// Queue one input byte and wake a reader. Safe from interrupt handlers.
 pub fn push_input(byte: u8) {
-    KEY_QUEUE.lock().push(byte);
-    crate::scheduler::wake_one(&KEY_WAIT);
+    let interrupt = {
+        let mut queue = KEY_QUEUE.lock();
+        if let Some(event) = queue.foreground.filter(|_| byte == 3) {
+            queue.flush();
+            if !queue.interrupts.contains(&Some(event))
+                && let Some(slot) = queue.interrupts.iter_mut().find(|entry| entry.is_none())
+            {
+                *slot = Some(event);
+            }
+            true
+        } else {
+            queue.push(byte);
+            false
+        }
+    };
+    if interrupt {
+        crate::scheduler::wake_one(&CONSOLE_INTERRUPT_WAIT);
+    } else {
+        crate::scheduler::wake_one(&KEY_WAIT);
+    }
 }
 
 /// Initialize the 8042 PS/2 keyboard controller.

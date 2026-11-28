@@ -454,6 +454,24 @@ fn sleepers_wake_in_deadline_order_and_stale_entries_are_skipped() {
 }
 
 #[test]
+fn interrupting_a_sleep_removes_its_deadline() {
+    let mut scheduler = Scheduler::new();
+    let interrupted = scheduler.spawn(stack(), "interruptible");
+    let uninterrupted = scheduler.spawn(stack(), "uninterruptible");
+    scheduler.spawn(stack(), "runner");
+    assert_eq!(scheduler.schedule(0).unwrap(), Some(interrupted));
+    scheduler.sleep_current_interruptibly(30, MS).unwrap();
+    assert_eq!(scheduler.current(), Some(uninterrupted));
+    scheduler.sleep_current_until(40, MS).unwrap();
+    scheduler.interrupt_sleep(interrupted);
+    scheduler.interrupt_sleep(interrupted);
+    scheduler.interrupt_sleep(uninterrupted);
+    assert_eq!(scheduler.sleepers(), &[(40, uninterrupted)]);
+    assert_eq!(scheduler.task(interrupted).unwrap().state, TaskState::Ready);
+    assert_eq!(scheduler.wake_expired(40), 1);
+}
+
+#[test]
 fn dispatch_decision_preserves_context_kind() {
     let mut scheduler = Scheduler::new();
     let first = scheduler.spawn(stack(), "first");

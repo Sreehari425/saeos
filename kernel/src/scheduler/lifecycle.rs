@@ -4,6 +4,9 @@ pub fn exit_current(status: ExitStatus) -> ! {
     // Keep the exiting stack from receiving a timer frame after its TCB has
     // become terminal and the scheduler has selected its replacement.
     cpu::cli();
+    if let Some(process) = current_process() {
+        crate::fs::devfs::detach_console(process);
+    }
     let now = crate::time::now_ns();
     let (dispatch, process) = with_scheduler(|scheduler| {
         let current = scheduler.current().expect("exit without current task");
@@ -121,6 +124,41 @@ fn current_process() -> Option<ProcessId> {
     })
 }
 
+pub fn current_job() -> Option<crate::process::Job> {
+    let pid = current_process()?;
+    PROCESSES.lock().process(pid).map(|process| process.job)
+}
+
+pub fn sigint_pending() -> bool {
+    current_process().is_some_and(|pid| {
+        PROCESSES
+            .lock()
+            .process(pid)
+            .is_some_and(|process| process.pending_sigint)
+    })
+}
+
+pub fn exit_if_sigint_pending() {
+    if sigint_pending() {
+        exit_current(ExitStatus::killed(2));
+    }
+}
+
+pub fn interrupt_group(job: crate::process::Job) {
+    let tasks = PROCESSES.lock().interrupt_group(job);
+    if tasks.is_empty() {
+        return;
+    }
+    with_scheduler(|scheduler| {
+        for &task in &tasks {
+            scheduler.interrupt_sleep(task);
+        }
+    });
+    // Wait predicates check the pending signal before blocking again.
+    wake_all(&CHILD_WAIT);
+    crate::time::request_reschedule();
+}
+
 /// Block until `child` (a child of the current process) has exited and its
 /// last thread is retired, then collect its status. The child's address
 /// space is freed before this returns.
@@ -197,6 +235,7 @@ pub fn spawn_kernel_task(entry: TaskEntry, name: &'static str) -> TaskId {
 pub enum WaitError {
     /// No such child (or no children at all): ECHILD.
     NoChild,
+    Interrupted,
 }
 
 /// `wait4`: wait for `target` (or any child, `None`) of the current
@@ -226,7 +265,12 @@ pub fn wait_for_child(
         Some(child) => child,
         None if no_hang => return Ok(None),
         None => {
-            wait_event(&CHILD_WAIT, || !matches!(ready(), Ok(None)));
+            wait_event(&CHILD_WAIT, || {
+                sigint_pending() || !matches!(ready(), Ok(None))
+            });
+            if sigint_pending() {
+                return Err(WaitError::Interrupted);
+            }
             ready()?.ok_or(WaitError::NoChild)?
         }
     };
