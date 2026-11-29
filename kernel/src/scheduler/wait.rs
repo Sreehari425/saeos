@@ -1,4 +1,24 @@
 use super::*;
+use core::ops::ControlFlow;
+
+static IO_WAIT: IrqSpinMutex<WaitQueue> = IrqSpinMutex::new(WaitQueue::new(IO_WAIT_ID));
+
+pub fn wake_io() {
+    wake_all(&IO_WAIT);
+}
+
+pub(super) fn expire_io_waiters(now: u64) {
+    let mut queue = IO_WAIT.lock();
+    if !queue.is_empty()
+        && with_scheduler(|scheduler| scheduler.expire_waiters(&mut queue, now)) != 0
+    {
+        record_waitqueue(&queue, false);
+    }
+}
+
+pub fn wait_io<T>(check: impl FnMut() -> ControlFlow<T, Option<u64>>) -> T {
+    wait_event_with(&IO_WAIT, check)
+}
 
 pub fn yield_now() {
     let interrupts_were_enabled = cpu::interrupts_enabled();
@@ -24,7 +44,7 @@ pub fn sleep_until_interruptible(deadline: u64) {
 fn sleep_until_inner(deadline: u64, interruptible: bool) {
     let interrupts_were_enabled = cpu::interrupts_enabled();
     cpu::cli();
-    if interruptible && termination_pending().is_some() {
+    if interruptible && signal_pending() {
         if interrupts_were_enabled {
             cpu::sti();
         }
@@ -63,21 +83,39 @@ pub fn sleep_ms(milliseconds: u64) {
 /// Lock order: `queue`, then the scheduler. `condition` runs with neither
 /// held and must not block.
 pub fn wait_event(queue: &'static IrqSpinMutex<WaitQueue>, mut condition: impl FnMut() -> bool) {
+    wait_event_with(queue, || {
+        if condition() {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(None)
+        }
+    });
+}
+
+fn wait_event_with<T>(
+    queue: &'static IrqSpinMutex<WaitQueue>,
+    mut check: impl FnMut() -> ControlFlow<T, Option<u64>>,
+) -> T {
     loop {
         let interrupts_were_enabled = cpu::interrupts_enabled();
         cpu::cli();
-        if condition() {
-            if interrupts_were_enabled {
-                cpu::sti();
+        let deadline = match check() {
+            ControlFlow::Break(value) => {
+                if interrupts_were_enabled {
+                    cpu::sti();
+                }
+                return value;
             }
-            return;
-        }
+            ControlFlow::Continue(deadline) => deadline,
+        };
         let now = crate::time::now_ns();
         let dispatch = {
             let mut queue = queue.lock();
             let dispatch = with_scheduler(|scheduler| {
                 let current = scheduler.current().expect("wait without task");
-                let reason = BlockReason::WaitQueue(queue.id);
+                let reason = deadline.map_or(BlockReason::WaitQueue(queue.id), |deadline| {
+                    BlockReason::TimedWaitQueue(queue.id, deadline)
+                });
                 scheduler
                     .block_current(reason, &mut queue, now)
                     .expect("invalid block transition");

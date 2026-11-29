@@ -43,6 +43,7 @@ pub(crate) mod physical_tty;
 pub mod procfs;
 pub(crate) mod pty;
 pub mod ramfs;
+pub mod readiness;
 pub(crate) mod terminal;
 pub mod vfs;
 

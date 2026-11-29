@@ -98,6 +98,7 @@ mod runtime {
         let mut buffer = [0; MAX_FRAME];
         loop {
             let time = now();
+            let generation = readiness_generation();
             {
                 let mut state = STACK.lock();
                 let stack = state
@@ -126,8 +127,18 @@ mod runtime {
                 }
                 stack.sent();
             }
+            if generation != readiness_generation() {
+                crate::scheduler::wake_io();
+            }
             crate::scheduler::sleep_ms(POLL_MS);
         }
+    }
+
+    fn readiness_generation() -> u64 {
+        STACK
+            .lock()
+            .as_ref()
+            .map_or(0, |stack| stack.tcp.readiness_generation())
     }
 
     pub fn open(kind: Kind) -> FsResult<Arc<Socket>> {
@@ -161,7 +172,14 @@ mod runtime {
         let mut state = STACK.lock();
         let stack = state.as_mut().ok_or(Errno::ENODEV)?;
         let config = stack.config();
-        operation(&mut stack.tcp, config, now())
+        let generation = stack.tcp.readiness_generation();
+        let result = operation(&mut stack.tcp, config, now());
+        let changed = generation != stack.tcp.readiness_generation();
+        drop(state);
+        if changed {
+            crate::scheduler::wake_io();
+        }
+        result
     }
 
     pub fn tcp_write(socket: &Stream, bytes: &[u8]) -> FsResult<usize> {

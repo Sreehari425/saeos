@@ -12,6 +12,7 @@ use core::net::{Ipv4Addr, SocketAddrV4};
 const AF_INET: u64 = 2;
 const SOCK_STREAM: u64 = 1;
 const SOCK_DGRAM: u64 = 2;
+const SOCK_CLOEXEC: u64 = super::abi::O_CLOEXEC;
 const SOCK_NONBLOCK: u64 = 0x800;
 const MSG_DONTWAIT: u64 = 0x40;
 const SOCKADDR_SIZE: usize = 16;
@@ -52,18 +53,22 @@ pub fn socket<M: UserMemory>(
     if family != AF_INET {
         return Err(Errno::EAFNOSUPPORT);
     }
-    match ty {
-        ty if ty == SOCK_STREAM | SOCK_NONBLOCK => {
+    let mut open_flags = OpenFlags::READ_WRITE | OpenFlags::NONBLOCK;
+    if ty & SOCK_CLOEXEC != 0 {
+        open_flags = open_flags | OpenFlags::CLOEXEC;
+    }
+    match ty & !(SOCK_NONBLOCK | SOCK_CLOEXEC) {
+        SOCK_STREAM => {
             if !matches!(protocol, 0 | 6) {
                 return Err(Errno::EPROTONOSUPPORT);
             }
             let stream = with_tcp(|tcp, _, _| tcp.open())?;
             return ctx
                 .files
-                .insert(OpenFile::new(stream, OpenFlags::READ_WRITE))
+                .insert(OpenFile::new(stream, open_flags))
                 .map(u64::from);
         }
-        ty if ty == SOCK_DGRAM | SOCK_NONBLOCK => {}
+        SOCK_DGRAM => {}
         _ => return Err(Errno::EOPNOTSUPP),
     }
     let kind = match protocol {
@@ -73,7 +78,7 @@ pub fn socket<M: UserMemory>(
     };
     let socket = crate::net::open(kind)?;
     ctx.files
-        .insert(OpenFile::new(socket, OpenFlags::READ_WRITE))
+        .insert(OpenFile::new(socket, open_flags))
         .map(u64::from)
 }
 
@@ -204,17 +209,21 @@ pub fn accept<M: UserMemory>(
     size: u64,
     flags: u64,
 ) -> FsResult<u64> {
-    if flags & !SOCK_NONBLOCK != 0 {
+    if flags & !(SOCK_NONBLOCK | SOCK_CLOEXEC) != 0 {
         return Err(Errno::EINVAL);
     }
     let socket = stream(ctx, number)?;
+    let mut open_flags = OpenFlags::READ_WRITE | OpenFlags::NONBLOCK;
+    if flags & SOCK_CLOEXEC != 0 {
+        open_flags = open_flags | OpenFlags::CLOEXEC;
+    }
     with_tcp(|tcp, _, _| {
         tcp.accept(&socket, |child, peer| {
             if addr != 0 {
                 copy_address(ctx, peer, addr, size)?;
             }
             ctx.files
-                .insert(OpenFile::new(child, OpenFlags::READ_WRITE))
+                .insert(OpenFile::new(child, open_flags))
                 .map(u64::from)
         })
     })

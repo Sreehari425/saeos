@@ -254,6 +254,7 @@ define user_tests
 	CMDLINE='saeos.tty=shared init=/test/bin/usertest -- tty' $(TTY_INPUT) QEMU_TEST_SERIAL='$(TTY_SERIAL)' QEMU_TEST_EXPECT="usertest: tty PASS" $(USER_TEST_RUN) $(1) -m 2G
 	CMDLINE='init=/test/bin/usertest -- shell' QEMU_TEST_EXPECT="usertest: shell PASS" $(USER_TEST_RUN) $(1) -m 2G
 	CMDLINE='init=/test/bin/usertest -- pty' QEMU_TEST_EXPECT="usertest: pty PASS" $(USER_TEST_RUN) $(1) -m 2G
+	CMDLINE='init=/test/bin/usertest -- terminal-io' QEMU_TEST_EXPECT="usertest: terminal-io PASS" $(USER_TEST_RUN) $(1) -m 2G
 	CMDLINE='saeos.tty=shared init=/bin/sh saeos.test.exit=5' QEMU_TEST_INPUT_AFTER='saeos:/$$ ' QEMU_TEST_KEYS='$(SHELL_KEYS)' QEMU_TEST_EXPECT="$$(printf '^typed-ok$$\n^/etc$$')" $(USER_TEST_RUN) $(1) -m 2G
 	python3 ./scripts/account-test.py $(INITRAMFS_TEST_IMAGE) $(1)
 endef

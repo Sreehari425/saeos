@@ -13,11 +13,12 @@ pub const O_CREAT: u64 = 0o100;
 pub const O_EXCL: u64 = 0o200;
 pub const O_TRUNC: u64 = 0o1000;
 pub const O_APPEND: u64 = 0o2000;
+pub const O_NONBLOCK: u64 = 0o4000;
+pub const O_CLOEXEC: u64 = 0o2000000;
 pub const O_DIRECTORY: u64 = 0o200000;
 
-/// Translate Linux `open` flags. Flags SaeOS does not act on (`O_CLOEXEC`,
-/// `O_NOCTTY`, `O_LARGEFILE`, ...) are accepted and ignored, as Linux
-/// ignores flags that do not apply.
+/// Translate Linux `open` flags. Flags such as `O_NOCTTY` and `O_LARGEFILE`
+/// are accepted for callers that pass them.
 pub fn open_flags(flags: u64) -> Result<OpenFlags, Errno> {
     let mut result = match flags & O_ACCMODE {
         O_RDONLY => OpenFlags::READ,
@@ -31,6 +32,8 @@ pub fn open_flags(flags: u64) -> Result<OpenFlags, Errno> {
         (O_TRUNC, OpenFlags::TRUNC),
         (O_APPEND, OpenFlags::APPEND),
         (O_DIRECTORY, OpenFlags::DIRECTORY),
+        (O_NONBLOCK, OpenFlags::NONBLOCK),
+        (O_CLOEXEC, OpenFlags::CLOEXEC),
     ] {
         if flags & bit != 0 {
             result = result | flag;
@@ -168,6 +171,8 @@ pub const TIOCSPGRP: u64 = 0x5410;
 pub const SAEOS_CONSOLE_RENEW: u64 = 0x5341_4501;
 pub const ECHO: u32 = 0o10;
 pub const TIOCGWINSZ: u64 = 0x5413;
+pub const TIOCSWINSZ: u64 = 0x5414;
+pub const WINSIZE_SIZE: usize = 8;
 pub const TIOCGPTN: u64 = 0x8004_5430;
 pub const TIOCSPTLCK: u64 = 0x4004_5431;
 
@@ -207,7 +212,7 @@ pub fn terminal_termios(echo: bool) -> [u8; TERMIOS_SIZE] {
 }
 
 /// `struct winsize` for `TIOCGWINSZ`: 25 rows, 80 columns.
-pub fn terminal_window_size() -> [u8; 8] {
+pub fn terminal_window_size() -> [u8; WINSIZE_SIZE] {
     let mut size = [0u8; 8];
     size[0..2].copy_from_slice(&25u16.to_le_bytes());
     size[2..4].copy_from_slice(&80u16.to_le_bytes());

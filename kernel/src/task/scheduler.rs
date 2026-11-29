@@ -474,6 +474,26 @@ impl Scheduler {
         self.switch_to_next(Some(current), now)
     }
 
+    pub fn expire_waiters(&mut self, queue: &mut WaitQueue, now: Nanos) -> usize {
+        let mut index = 0;
+        let mut woken = 0;
+        while let Some(&id) = queue.tasks.get(index) {
+            let expired = matches!(
+                self.task(id).and_then(|task| task.block_reason),
+                Some(BlockReason::TimedWaitQueue(queue_id, deadline))
+                    if queue_id == queue.id && now >= deadline
+            );
+            if expired {
+                queue.tasks.remove(index);
+                self.make_ready(id);
+                woken += 1;
+            } else {
+                index += 1;
+            }
+        }
+        woken
+    }
+
     pub fn wake_one(
         &mut self,
         wait_queue: &mut WaitQueue,

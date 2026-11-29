@@ -250,7 +250,7 @@ impl ConsoleFile {
                     return Ok(0);
                 }
                 #[cfg(not(host_model))]
-                if crate::scheduler::termination_pending().is_some() {
+                if crate::scheduler::signal_pending() {
                     return Err(Errno::EINTR);
                 }
                 if state.terminal.take_interrupted_read(job) {
@@ -284,7 +284,7 @@ impl ConsoleFile {
                 self.check(&state).is_err()
                     || !state.terminal.permits_read(current_job())
                     || state.terminal.interrupted_read.is_some()
-                    || crate::scheduler::termination_pending().is_some()
+                    || crate::scheduler::signal_pending()
                     || (state.interrupts.is_empty() && !state.raw.is_empty())
             });
         }

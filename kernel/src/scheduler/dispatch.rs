@@ -33,13 +33,8 @@ pub extern "sysv64" fn saeos_timer_interrupt_rust(stack_pointer: u64) -> TimerDi
     }
     crate::time::on_timer_interrupt();
     interrupt_controller::notify_end_of_interrupt(pic::PIC_1_OFFSET);
-    if from_user && let Some(signal) = termination_pending() {
-        // The IRQ has been acknowledged and the current user frame is on
-        // this task's stack. Leave IRQ context before running normal exit.
-        drop(_irq);
-        exit_current(ExitStatus::killed(signal));
-    }
     let now = crate::time::now_ns();
+    super::wait::expire_io_waiters(now);
     let ticks = crate::time::ticks();
     let selected = with_scheduler(|scheduler| {
         scheduler.wake_expired(ticks);

@@ -263,3 +263,23 @@ fn connection_cap_releases_records_after_timeout_and_close() {
         Err(Errno::EINPROGRESS)
     );
 }
+
+#[test]
+fn readiness_distinguishes_receive_eof_and_a_closed_write_side() {
+    let mut tcp = Tcp::default();
+    let (socket, ends) = connected(&mut tcp);
+    assert_eq!(tcp.readiness(&socket), POLLOUT);
+    assert_eq!(tcp.write(&socket, &[0; BUFFER]), Ok(BUFFER));
+    assert_eq!(tcp.readiness(&socket), 0);
+    assert!(!capture(&mut tcp, 13).is_empty());
+    input(&mut tcp, ends, &segment(501, 1, ACK | FIN, b"last"), 14);
+    assert_eq!(tcp.readiness(&socket), POLLIN | POLLOUT | POLLRDHUP);
+    tcp.shutdown(&socket).unwrap();
+    assert_eq!(tcp.readiness(&socket), POLLIN | POLLHUP | POLLRDHUP);
+    assert_eq!(
+        tcp.read(&socket, 9, |data| Ok(data.to_vec())).unwrap(),
+        b"last"
+    );
+    assert_eq!(tcp.read(&socket, 9, |data| Ok(data.len())), Ok(0));
+    assert_eq!(tcp.write(&socket, b"x"), Err(Errno::EPIPE));
+}

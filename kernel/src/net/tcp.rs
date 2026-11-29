@@ -4,6 +4,7 @@
 use super::tcp_wire::{ACK, Endpoints, FIN, MSS, RST, SYN, Segment};
 use crate::fs::errno::{Errno, FsResult};
 use crate::fs::inode::{Inode, InodeKind, Stat};
+use crate::fs::readiness::*;
 use alloc::collections::VecDeque;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
@@ -49,6 +50,11 @@ impl Inode for Socket {
     #[cfg(not(host_model))]
     fn write_at(&self, _offset: u64, bytes: &[u8]) -> FsResult<usize> {
         super::tcp_write(self, bytes)
+    }
+
+    #[cfg(not(host_model))]
+    fn poll_events(&self) -> i16 {
+        super::with_tcp(|tcp, _, _| Ok(tcp.readiness(self))).unwrap_or(POLLERR | POLLHUP)
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -158,7 +164,6 @@ impl Connection {
     fn fail(&mut self, error: Errno) {
         self.phase = Phase::Dead(error);
         self.send = VecDeque::new();
-        self.receive = VecDeque::new();
         self.timer = None;
     }
 
@@ -537,16 +542,36 @@ impl Connection {
         }
     }
 
+    fn readiness(&self) -> i16 {
+        let mut events = 0;
+        if !self.receive.is_empty() || self.peer_fin {
+            events |= POLLIN;
+        }
+        if self.peer_fin {
+            events |= POLLRDHUP;
+        }
+        if self.peer_fin && self.write_closed {
+            events |= POLLHUP;
+        }
+        match self.phase {
+            Phase::Open if !self.write_closed && self.send.len() < BUFFER => events | POLLOUT,
+            Phase::Dead(Errno::ENOTCONN) if self.peer_fin => events | POLLHUP,
+            Phase::Dead(_) => events | POLLERR | POLLHUP,
+            Phase::TimeWait => events | POLLHUP,
+            _ => events,
+        }
+    }
+
     fn read<T>(&mut self, limit: usize, copy: impl FnOnce(&[u8]) -> FsResult<T>) -> FsResult<T> {
         if limit == 0 {
             return copy(&[]);
         }
-        if let Phase::Dead(error) = self.phase
-            && (error != Errno::ENOTCONN || !self.peer_fin)
-        {
-            return Err(error);
-        }
         if self.receive.is_empty() {
+            if let Phase::Dead(error) = self.phase
+                && (error != Errno::ENOTCONN || !self.peer_fin)
+            {
+                return Err(error);
+            }
             return if self.peer_fin {
                 copy(&[])
             } else {
@@ -588,9 +613,39 @@ pub struct Tcp {
     handles: Vec<Handle>,
     connections: Vec<Connection>,
     next_id: u64,
+    readiness_generation: u64,
 }
 
 impl Tcp {
+    pub fn readiness(&self, socket: &Socket) -> i16 {
+        if let Some(connection) = self.connections.iter().find(|connection| {
+            connection
+                .owner
+                .as_ref()
+                .is_some_and(|(id, _)| *id == socket.0)
+        }) {
+            return connection.readiness();
+        }
+        if let Some(handle) = self.handles.iter().find(|handle| handle.id == socket.0) {
+            if handle.backlog == 0 {
+                return POLLHUP;
+            }
+            return if self.connections.iter().any(|connection| {
+                connection.listener == Some(socket.0) && connection.phase == Phase::Open
+            }) {
+                POLLIN
+            } else {
+                0
+            };
+        }
+        POLLERR | POLLHUP
+    }
+
+    #[cfg(not(host_model))]
+    pub fn readiness_generation(&self) -> u64 {
+        self.readiness_generation
+    }
+
     fn new_handle(&mut self) -> Arc<Socket> {
         self.next_id += 1;
         Arc::new(Socket(self.next_id))
@@ -767,7 +822,10 @@ impl Tcp {
         if connection.phase != Phase::Open {
             return Err(Errno::ENOTCONN);
         }
-        connection.write_closed = true;
+        if !connection.write_closed {
+            connection.write_closed = true;
+            self.readiness_generation = self.readiness_generation.wrapping_add(1);
+        }
         Ok(())
     }
 
@@ -782,7 +840,12 @@ impl Tcp {
         if let Some(connection) = self.connections.iter_mut().find(|connection| {
             connection.endpoints == endpoints && !matches!(connection.phase, Phase::Dead(_))
         }) {
+            let before = connection.readiness();
+            let was_open = connection.phase == Phase::Open;
             connection.input(segment, now);
+            if before != connection.readiness() || was_open != (connection.phase == Phase::Open) {
+                self.readiness_generation = self.readiness_generation.wrapping_add(1);
+            }
             return;
         }
         if segment.has(RST) {
@@ -844,6 +907,7 @@ impl Tcp {
                 Phase::Open | Phase::SynSent | Phase::SynReceived
             ) {
                 connection.fail(Errno::EADDRNOTAVAIL);
+                self.readiness_generation = self.readiness_generation.wrapping_add(1);
             }
         }
     }
@@ -852,6 +916,7 @@ impl Tcp {
         self.handles
             .retain(|handle| handle.socket.strong_count() != 0);
         for connection in &mut self.connections {
+            let before = connection.readiness();
             if connection
                 .listener
                 .is_some_and(|id| !self.handles.iter().any(|handle| handle.id == id))
@@ -876,6 +941,9 @@ impl Tcp {
                 }
             }
             connection.poll(now, &mut emit);
+            if before != connection.readiness() {
+                self.readiness_generation = self.readiness_generation.wrapping_add(1);
+            }
         }
         self.connections.retain(|connection| {
             !matches!(connection.phase, Phase::Dead(_)) || connection.owner.is_some()

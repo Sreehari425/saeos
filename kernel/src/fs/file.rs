@@ -5,6 +5,7 @@ use super::inode::Inode;
 use super::lock::Mutex;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 /// `open` flags, with Linux's meaning (not its bit values: those are
 /// translated at the syscall boundary).
@@ -25,6 +26,8 @@ impl OpenFlags {
     pub const APPEND: Self = Self(1 << 5);
     /// Fail with `ENOTDIR` unless the path is a directory.
     pub const DIRECTORY: Self = Self(1 << 6);
+    pub const NONBLOCK: Self = Self(1 << 7);
+    pub const CLOEXEC: Self = Self(1 << 8);
 
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
@@ -54,6 +57,7 @@ pub struct OpenFile {
     pub inode: Arc<dyn Inode>,
     node: Option<Arc<dyn Inode>>,
     pub flags: OpenFlags,
+    nonblocking: AtomicBool,
     /// Held for the whole read or write, so concurrent users of one open
     /// file see whole, sequential transfers.
     pub offset: Mutex<u64>,
@@ -77,8 +81,23 @@ impl OpenFile {
             inode,
             node,
             flags,
+            nonblocking: AtomicBool::new(flags.contains(OpenFlags::NONBLOCK)),
             offset: Mutex::new(0),
         })
+    }
+
+    pub fn nonblocking(&self) -> bool {
+        self.nonblocking.load(Ordering::Relaxed)
+    }
+
+    pub fn set_nonblocking(&self, enabled: bool) -> FsResult<()> {
+        if enabled != self.nonblocking() {
+            if !self.inode.supports_nonblocking() {
+                return Err(Errno::EOPNOTSUPP);
+            }
+            self.nonblocking.store(enabled, Ordering::Relaxed);
+        }
+        Ok(())
     }
 
     pub(super) fn stat(&self) -> super::Stat {
@@ -93,8 +112,14 @@ impl OpenFile {
 /// Most descriptors a process may hold open.
 pub const MAX_FDS: usize = 256;
 
+#[derive(Clone)]
+struct Descriptor {
+    file: Arc<OpenFile>,
+    close_on_exec: bool,
+}
+
 pub struct FileTable {
-    slots: Mutex<Vec<Option<Arc<OpenFile>>>>,
+    slots: Mutex<Vec<Option<Descriptor>>>,
 }
 
 impl Default for FileTable {
@@ -112,15 +137,23 @@ impl FileTable {
 
     /// Install `file` at the lowest free descriptor.
     pub fn insert(&self, file: Arc<OpenFile>) -> FsResult<Fd> {
+        let close_on_exec = file.flags.contains(OpenFlags::CLOEXEC);
+        self.insert_descriptor(Descriptor {
+            file,
+            close_on_exec,
+        })
+    }
+
+    fn insert_descriptor(&self, descriptor: Descriptor) -> FsResult<Fd> {
         let mut slots = self.slots.lock();
         if let Some(index) = slots.iter().position(Option::is_none) {
-            slots[index] = Some(file);
+            slots[index] = Some(descriptor);
             return Ok(index as Fd);
         }
         if slots.len() >= MAX_FDS {
             return Err(Errno::EMFILE);
         }
-        slots.push(Some(file));
+        slots.push(Some(descriptor));
         Ok((slots.len() - 1) as Fd)
     }
 
@@ -128,7 +161,8 @@ impl FileTable {
         self.slots
             .lock()
             .get(fd as usize)
-            .and_then(Option::clone)
+            .and_then(Option::as_ref)
+            .map(|entry| entry.file.clone())
             .ok_or(Errno::EBADF)
     }
 
@@ -141,7 +175,7 @@ impl FileTable {
         while slots.last().is_some_and(Option::is_none) {
             slots.pop();
         }
-        Ok(file)
+        Ok(file.file)
     }
 
     pub fn close_range(&self, first: Fd, last: Fd) -> FsResult<()> {
@@ -166,6 +200,41 @@ impl FileTable {
         Ok(())
     }
 
+    pub fn close_on_exec(&self, fd: Fd) -> FsResult<bool> {
+        self.slots
+            .lock()
+            .get(fd as usize)
+            .and_then(Option::as_ref)
+            .map(|entry| entry.close_on_exec)
+            .ok_or(Errno::EBADF)
+    }
+
+    pub fn set_close_on_exec(&self, fd: Fd, enabled: bool) -> FsResult<()> {
+        let mut slots = self.slots.lock();
+        let entry = slots
+            .get_mut(fd as usize)
+            .and_then(Option::as_mut)
+            .ok_or(Errno::EBADF)?;
+        entry.close_on_exec = enabled;
+        Ok(())
+    }
+
+    pub fn close_exec_descriptors(&self) {
+        let removed: Vec<_> = {
+            let mut slots = self.slots.lock();
+            let removed = slots
+                .iter_mut()
+                .filter(|slot| slot.as_ref().is_some_and(|entry| entry.close_on_exec))
+                .filter_map(Option::take)
+                .collect();
+            while slots.last().is_some_and(Option::is_none) {
+                slots.pop();
+            }
+            removed
+        };
+        drop(removed);
+    }
+
     pub fn open_count(&self) -> usize {
         self.slots.lock().iter().flatten().count()
     }
@@ -174,7 +243,10 @@ impl FileTable {
     /// file, sharing its offset.
     pub fn dup(&self, fd: Fd) -> FsResult<Fd> {
         let file = self.get(fd)?;
-        self.insert(file)
+        self.insert_descriptor(Descriptor {
+            file,
+            close_on_exec: false,
+        })
     }
 
     /// `dup2`: make `new` refer to the same open file as `old`, closing
@@ -193,7 +265,10 @@ impl FileTable {
             slots.resize(index + 1, None);
         }
         // The previous file (if any) is dropped after the lock is released.
-        let previous = slots[index].replace(file);
+        let previous = slots[index].replace(Descriptor {
+            file,
+            close_on_exec: false,
+        });
         drop(slots);
         drop(previous);
         Ok(new)

@@ -342,7 +342,7 @@ impl Vfs {
         if file.inode.is_stream() {
             // A blocking stream read must leave writes through duplicate
             // descriptors free to run, including terminal stdin and stdout.
-            return file.inode.read_at(0, buf);
+            return file.inode.read_stream(buf, file.nonblocking());
         }
         let mut offset = file.offset.lock();
         let count = file.inode.read_at(*offset, buf)?;
@@ -356,7 +356,7 @@ impl Vfs {
             return Err(Errno::EBADF);
         }
         if file.inode.kind() == InodeKind::Socket || file.inode.is_stream() {
-            return file.inode.write_at(0, buf);
+            return file.inode.write_stream(buf, file.nonblocking());
         }
         let mut offset = file.offset.lock();
         if file.flags.contains(OpenFlags::APPEND) {

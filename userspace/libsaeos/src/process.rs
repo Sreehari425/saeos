@@ -137,14 +137,13 @@ pub fn setpgid(pid: i32, pgid: i32) -> Result<()> {
 
 /// Select the default SIGINT action or ignore it. The disposition is inherited.
 pub fn ignore_sigint(ignore: bool) -> Result<()> {
-    let action = [u64::from(ignore), 0, 0, 0];
-    check(unsafe {
-        raw::syscall6(
-            raw::nr::RT_SIGACTION,
-            [2, action.as_ptr() as u64, 0, 8, 0, 0],
-        )
-    })
-    .map(|_| ())
+    use crate::signal::{self, Disposition, SIGINT, SignalSet};
+    let disposition = if ignore {
+        Disposition::Ignore
+    } else {
+        Disposition::Default
+    };
+    signal::set_action(SIGINT, disposition, SignalSet::EMPTY)
 }
 
 pub fn uid() -> u32 {

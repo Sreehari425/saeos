@@ -36,6 +36,29 @@ const CONTROL_U: u8 = 0x15;
 const CONTROL_W: u8 = 0x17;
 const ERASE_ECHO: &[u8] = b"\x08 \x08";
 
+#[derive(Clone, Copy)]
+pub(crate) struct CanonicalControls {
+    pub erase: u8,
+    pub kill: u8,
+    pub word_erase: u8,
+    pub eof: u8,
+    pub visual_erase: bool,
+    pub visual_kill: bool,
+}
+
+impl Default for CanonicalControls {
+    fn default() -> Self {
+        Self {
+            erase: DELETE,
+            kill: CONTROL_U,
+            word_erase: CONTROL_W,
+            eof: CONTROL_D,
+            visual_erase: true,
+            visual_kill: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Record {
     /// A completed line and how much of it has been read.
@@ -91,7 +114,7 @@ impl LineDiscipline {
     }
 
     /// Erase the last character (a whole UTF-8 sequence). False if empty.
-    fn erase_character(&mut self, echo: &mut Vec<u8>) -> bool {
+    fn erase_character(&mut self, echo: &mut Vec<u8>, visual: bool) -> bool {
         let Some(mut last) = self.line.pop() else {
             return false;
         };
@@ -103,7 +126,7 @@ impl LineDiscipline {
             }
         }
         let width = self.widths.pop().unwrap_or(1);
-        if self.echo_enabled {
+        if self.echo_enabled && visual {
             for _ in 0..width {
                 echo.extend_from_slice(ERASE_ECHO);
             }
@@ -123,30 +146,9 @@ impl LineDiscipline {
         self.ready.push_back(Record::Line(line, 0));
     }
 
-    /// Process one input byte; what to echo is appended to `echo`.
+    /// Physical-console input uses its fixed editing and mapping rules.
     pub fn input(&mut self, byte: u8, echo: &mut Vec<u8>) {
         match byte {
-            b'\r' | b'\n' => {
-                self.line.push(b'\n');
-                if self.echo_enabled {
-                    echo.push(b'\n');
-                }
-                self.complete();
-            }
-            BACKSPACE | DELETE => {
-                self.erase_character(echo);
-            }
-            CONTROL_U => while self.erase_character(echo) {},
-            CONTROL_W => {
-                while self.line.last() == Some(&b' ') {
-                    self.erase_character(echo);
-                }
-                while self.line.last().is_some_and(|&byte| byte != b' ') {
-                    self.erase_character(echo);
-                }
-            }
-            CONTROL_D if self.line.is_empty() => self.ready.push_back(Record::EndOfFile),
-            CONTROL_D => self.complete(),
             CONTROL_C => {
                 self.line.clear();
                 self.widths.clear();
@@ -154,6 +156,55 @@ impl LineDiscipline {
                     echo.extend_from_slice(b"^C\n");
                 }
             }
+            b'\r' => self.input_canonical(b'\n', echo, CanonicalControls::default()),
+            b'\n' | b'\t' | BACKSPACE | CONTROL_D | CONTROL_U | CONTROL_W | 0x20.. => {
+                self.input_canonical(byte, echo, CanonicalControls::default())
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn input_canonical(
+        &mut self,
+        byte: u8,
+        echo: &mut Vec<u8>,
+        controls: CanonicalControls,
+    ) {
+        let matches = |control| control != 0 && byte == control;
+        match byte {
+            b'\n' => {
+                self.line.push(byte);
+                if self.echo_enabled {
+                    echo.push(byte);
+                }
+                self.complete();
+            }
+            _ if matches(controls.erase) || (controls.erase == DELETE && byte == BACKSPACE) => {
+                if self.erase_character(echo, controls.visual_erase)
+                    && !controls.visual_erase
+                    && self.echo_enabled
+                {
+                    echo.push(byte);
+                }
+            }
+            _ if matches(controls.kill) => {
+                while self.erase_character(echo, controls.visual_kill) {}
+                if self.echo_enabled && !controls.visual_kill {
+                    echo.push(byte);
+                }
+            }
+            _ if matches(controls.word_erase) => {
+                while self.line.last() == Some(&b' ') {
+                    self.erase_character(echo, controls.visual_erase);
+                }
+                while self.line.last().is_some_and(|&byte| byte != b' ') {
+                    self.erase_character(echo, controls.visual_erase);
+                }
+            }
+            _ if matches(controls.eof) && self.line.is_empty() => {
+                self.ready.push_back(Record::EndOfFile);
+            }
+            _ if matches(controls.eof) => self.complete(),
             // Text, keeping room for the newline that completes the line;
             // past that, characters are dropped. A Tab is echoed as spaces
             // to the next tab stop (every 8 columns from the line start).
@@ -165,7 +216,7 @@ impl LineDiscipline {
                     echo.resize(echo.len() + width, b' ');
                 }
             }
-            0x20.. if self.line.len() < LINE_MAX - 1 => {
+            _ if self.line.len() < LINE_MAX - 1 => {
                 self.line.push(byte);
                 // UTF-8 continuation bytes add no column.
                 if byte & 0xc0 != 0x80 {
@@ -175,8 +226,25 @@ impl LineDiscipline {
                     echo.push(byte);
                 }
             }
-            // Other control characters are ignored.
             _ => {}
+        }
+    }
+
+    pub(crate) fn take_unread(&mut self) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for record in self.ready.drain(..) {
+            if let Record::Line(line, consumed) = record {
+                bytes.extend_from_slice(&line[consumed..]);
+            }
+        }
+        bytes.append(&mut self.line);
+        self.widths.clear();
+        bytes
+    }
+
+    pub(crate) fn queue_record(&mut self, bytes: Vec<u8>) {
+        if !bytes.is_empty() {
+            self.ready.push_back(Record::Line(bytes, 0));
         }
     }
 

@@ -56,6 +56,20 @@ Generate a compatible Argon2id hash on the host with the `argon2` CLI and
 )
 ```
 
+### Pseudoterminals and readiness
+
+Open `/dev/ptmx` to allocate a PTY pair, then query its number and unlock
+the slave before opening `/dev/pts/N`. A new PTY starts in canonical mode
+at 80×25. The slave supports raw input, echo control, and timed reads
+through `VMIN` and `VTIME`. Either endpoint can set the window size.
+A changed size sends `SIGWINCH` to the foreground process group.
+
+Programs can use `libsaeos::descriptor::poll` to wait on TCP and PTY
+descriptors together. Both PTY endpoints support nonblocking I/O.
+Use `O_CLOEXEC` when opening an endpoint that a child should release
+when it execs. The shell launcher in `libsaeos::session` can attach a
+user's shell to the slave.
+
 ## Initramfs and command line
 
 Files in [`initramfs/`](../initramfs/) appear at `/` after boot. The

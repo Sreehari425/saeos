@@ -3,6 +3,22 @@ default rel
 
 section .text
 
+extern saeos_prepare_user_return
+
+; The selected task's mappings and FPU state are live. Call on its stack
+; below the saved registers. Kernel frames can skip signal delivery.
+%macro prepare_user_return 0
+    test byte [rsp + 16 * 8], 3
+    jz %%done
+    mov rbx, rsp
+    mov rdi, rsp
+    and rsp, -16
+    call saeos_prepare_user_return
+    mov rsp, rbx
+%%done:
+%endmacro
+
+
 extern saeos_task_entry_trampoline
 
 global saeos_switch_context
@@ -61,6 +77,7 @@ saeos_switch_to_interrupt_context:
     ; Switch directly to the selected task's saved interrupt frame. The
     ; outgoing call continuation remains on its own stack until it resumes.
     mov rsp, rsi
+    prepare_user_return
     pop r15
     pop r14
     pop r13

@@ -13,17 +13,19 @@
 //! directly.
 
 pub mod abi;
+mod descriptor;
 pub mod memory;
 #[cfg(all(feature = "net", not(host_model)))]
 mod net;
 pub mod numbers;
+mod signal;
 pub mod time;
 
 use crate::fs::credentials::{CredentialChange, Credentials, MAX_GROUPS};
 use crate::fs::terminal::Terminal;
 use crate::fs::vfs::Vfs;
 use crate::fs::{Errno, FileTable};
-use crate::process::Job;
+use crate::process::{Job, signals::SignalAction};
 use crate::task::ProcessId;
 use alloc::string::String;
 // The model includes `uaccess.rs` at the crate root rather than under `mm`.
@@ -52,8 +54,10 @@ pub trait ProcessOps {
     fn create_session(&self) -> Result<u64, Errno>;
     fn set_group(&self, pid: i32, pgid: i32) -> Result<(), Errno>;
     fn has_group(&self, job: Job) -> bool;
-    fn ignores_sigint(&self) -> bool;
-    fn ignore_sigint(&self, ignore: bool);
+    fn signal_action(&self, signal: i32) -> SignalAction;
+    fn set_signal_action(&self, signal: i32, action: SignalAction);
+    fn signal_mask(&self) -> u64;
+    fn set_signal_mask(&self, mask: u64);
     fn credentials(&self) -> Credentials;
     fn change_credentials(&self, change: CredentialChange) -> Result<(), Errno>;
     /// Wait for a child (`None`: any child) to exit; returns its pid and
@@ -140,12 +144,15 @@ pub fn dispatch<M: UserMemory>(context: &Context<M>, number: u64, args: [u64; 6]
             context.memory.write(a1, &abi::encode_stat(&stat))?;
             Ok(0)
         }),
+        POLL => descriptor::poll(context, a0, a1, a2 as i32),
+        FCNTL => descriptor::fcntl(context, a0, a1, a2),
         LSEEK => lseek(context, a0, a1, a2),
         MMAP => memory::mmap(context, a0, a1, a2, a3, a4, a5),
         MPROTECT => memory::mprotect(context.process, a0, a1, a2),
         MUNMAP => memory::munmap(context.process, a0, a1),
         BRK => Ok(memory::brk(context.process, a0)),
-        RT_SIGACTION => sigaction(context, a0 as i32, a1, a2, a3),
+        RT_SIGACTION => signal::action(context, a0 as i32, a1, a2, a3),
+        RT_SIGPROCMASK => signal::mask(context, a0 as i32, a1, a2, a3),
         IOCTL => ioctl(context, a0, a1, a2),
         ARCH_PRCTL => memory::arch_prctl(context, a0, a1),
         #[cfg(all(feature = "net", not(host_model)))]
@@ -228,9 +235,9 @@ pub fn dispatch<M: UserMemory>(context: &Context<M>, number: u64, args: [u64; 6]
                 .map(|()| 0)
         }),
         GETDENTS64 => getdents64(context, a0, a1, a2),
-        NANOSLEEP => time::nanosleep(context, a0),
+        NANOSLEEP => time::nanosleep(context, a0, a1),
         CLOCK_GETTIME => time::clock_gettime(context, a0, a1),
-        CLOCK_NANOSLEEP => time::clock_nanosleep(context, a0, a1, a2),
+        CLOCK_NANOSLEEP => time::clock_nanosleep(context, a0, a1, a2, a3),
         _ => Err(Errno::ENOSYS),
     };
     result(value)
@@ -355,42 +362,6 @@ fn execve<M: UserMemory>(
     Ok(0)
 }
 
-fn sigaction<M: UserMemory>(
-    context: &Context<M>,
-    signal: i32,
-    action: u64,
-    previous: u64,
-    mask_size: u64,
-) -> Result<u64, Errno> {
-    if mask_size != 8 || !(1..=64).contains(&signal) {
-        return Err(Errno::EINVAL);
-    }
-    if signal != 2 {
-        return Err(Errno::EOPNOTSUPP);
-    }
-    // Linux x86-64 kernel sigaction: handler, flags, restorer, one mask word.
-    let mut bytes = [0; 32];
-    let ignore = if action == 0 {
-        None
-    } else {
-        context.memory.read(action, &mut bytes)?;
-        let handler = u64::from_le_bytes(bytes[..8].try_into().unwrap());
-        if handler > 1 || bytes[8..].iter().any(|&byte| byte != 0) {
-            return Err(Errno::EOPNOTSUPP);
-        }
-        Some(handler == 1)
-    };
-    if previous != 0 {
-        bytes.fill(0);
-        bytes[0] = u8::from(context.process.ignores_sigint());
-        context.memory.write(previous, &bytes)?;
-    }
-    if let Some(ignore) = ignore {
-        context.process.ignore_sigint(ignore);
-    }
-    Ok(0)
-}
-
 /// `ioctl(fd, request, arg)`. Terminal and PTY requests use their own ABI.
 /// Other files handle a struct output (fbdev) or one `int` (OSS), copied
 /// according to the request encoding.
@@ -414,10 +385,31 @@ fn ioctl<M: UserMemory>(
         return terminal_ioctl(context, console, request, argument);
     }
     if let Some(slave) = inode.downcast_ref::<crate::fs::pty::PtySlave>() {
-        return terminal_ioctl(context, slave, request, argument);
+        match request {
+            abi::TCGETS => context.memory.write(argument, &slave.settings()?)?,
+            abi::TCSETS | abi::TCSETSF => {
+                let mut settings = [0; abi::TERMIOS_SIZE];
+                context.memory.read(argument, &mut settings)?;
+                slave.set_settings(settings, request == abi::TCSETSF)?;
+            }
+            abi::TIOCGWINSZ => context.memory.write(argument, &slave.window()?)?,
+            abi::TIOCSWINSZ => {
+                let mut window = [0; abi::WINSIZE_SIZE];
+                context.memory.read(argument, &mut window)?;
+                slave.set_window(window)?;
+            }
+            _ => return terminal_ioctl(context, slave, request, argument),
+        }
+        return Ok(0);
     }
     if let Some(master) = inode.downcast_ref::<crate::fs::pty::PtyMaster>() {
         match request {
+            abi::TIOCGWINSZ => context.memory.write(argument, &master.window()?)?,
+            abi::TIOCSWINSZ => {
+                let mut window = [0; abi::WINSIZE_SIZE];
+                context.memory.read(argument, &mut window)?;
+                master.set_window(window)?;
+            }
             abi::TIOCGPTN => context
                 .memory
                 .write(argument, &master.number().to_le_bytes())?,
@@ -679,7 +671,8 @@ fn getdents64<M: UserMemory>(
 #[cfg(not(host_model))]
 mod kernel {
     use super::{
-        Context, CredentialChange, Credentials, Outcome, ProcessOps, Protection, dispatch,
+        Context, CredentialChange, Credentials, Outcome, ProcessOps, Protection, SignalAction,
+        dispatch,
     };
     use crate::arch::x86_64::syscall::UserFrame;
     use crate::fs::Errno;
@@ -738,7 +731,7 @@ mod kernel {
             PROCESSES.lock().set_group(caller, pid, group)?;
             // A parent can move a child that is already blocked in a read.
             crate::fs::physical_tty::wake_readers();
-            crate::fs::pty::wake_io();
+            crate::scheduler::wake_io();
             Ok(())
         }
 
@@ -746,23 +739,44 @@ mod kernel {
             PROCESSES.lock().has_group(job)
         }
 
-        fn ignores_sigint(&self) -> bool {
+        fn signal_action(&self, signal: i32) -> SignalAction {
             let pid = current_process().expect("sigaction without a process");
             PROCESSES
                 .lock()
                 .process(pid)
                 .expect("current process exists")
-                .ignore_sigint
+                .signals
+                .action(signal)
         }
 
-        fn ignore_sigint(&self, ignore: bool) {
+        fn set_signal_action(&self, signal: i32, action: SignalAction) {
             let pid = current_process().expect("sigaction without a process");
-            let mut table = PROCESSES.lock();
-            let process = table.process_mut(pid).expect("current process exists");
-            process.ignore_sigint = ignore;
-            if ignore {
-                process.pending_sigint = false;
-            }
+            PROCESSES
+                .lock()
+                .process_mut(pid)
+                .expect("current process exists")
+                .signals
+                .set_action(signal, action);
+        }
+
+        fn signal_mask(&self) -> u64 {
+            let pid = current_process().expect("sigprocmask without a process");
+            PROCESSES
+                .lock()
+                .process(pid)
+                .expect("current process exists")
+                .signals
+                .blocked()
+        }
+
+        fn set_signal_mask(&self, mask: u64) {
+            let pid = current_process().expect("sigprocmask without a process");
+            PROCESSES
+                .lock()
+                .process_mut(pid)
+                .expect("current process exists")
+                .signals
+                .set_blocked(mask);
         }
 
         fn credentials(&self) -> Credentials {
@@ -835,11 +849,15 @@ mod kernel {
             let image = crate::exec::prepare_as(path, argv, envp, &self.credentials())?;
             // Past this point the old program is gone.
             let pid = current_process().expect("exec without a process");
-            PROCESSES
-                .lock()
-                .process_mut(pid)
-                .expect("current process exists")
-                .has_execed = true;
+            let files = {
+                let mut processes = PROCESSES.lock();
+                let process = processes.process_mut(pid).expect("current process exists");
+                process.has_execed = true;
+                process.signals.reset_for_exec();
+                process.signal_frames.clear();
+                process.files.clone()
+            };
+            files.close_exec_descriptors();
             let (entry, stack_pointer) = crate::exec::install_current(image);
             *frame = UserFrame {
                 rip: entry,
@@ -957,7 +975,7 @@ mod kernel {
             const NANOS_PER_TICK: u64 = 1_000_000_000 / crate::time::TICK_HZ as u64;
             loop {
                 let now = crate::time::now_ns();
-                if now >= deadline || crate::scheduler::termination_pending().is_some() {
+                if now >= deadline || crate::scheduler::signal_pending() {
                     return;
                 }
                 let ticks = (deadline - now).div_ceil(NANOS_PER_TICK);

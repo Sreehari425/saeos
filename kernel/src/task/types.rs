@@ -37,6 +37,7 @@ pub enum BlockReason {
     SleepUntil(Tick),
     InterruptibleSleepUntil(Tick),
     WaitQueue(u64),
+    TimedWaitQueue(u64, Nanos),
     WaitingForIo(u64),
     WaitingForChild(ProcessId),
 }

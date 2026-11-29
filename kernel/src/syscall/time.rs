@@ -6,9 +6,8 @@
 //! | `CLOCK_BOOTTIME` (7)   | the same: SaeOS never suspends                |
 //! | `CLOCK_REALTIME` (0)   | the RTC at boot plus monotonic time; `EINVAL` without an RTC |
 //!
-//! A sleep lasts *at least* as long as asked (the kernel rounds up to the
-//! next timer tick) and, with no signals yet, is never cut short, so the
-//! `rem` argument is never written. A deadline already past returns at once.
+//! A deadline already past returns at once. A deliverable signal can
+//! interrupt a sleep, with the remaining duration returned for relative sleeps.
 //! Pure: time comes from [`ProcessOps`], so the host model tests it.
 
 use super::{Context, ProcessOps, UserMemory};
@@ -68,11 +67,28 @@ pub fn clock_gettime<M: UserMemory>(
     Ok(0)
 }
 
-pub fn nanosleep<M: UserMemory>(context: &Context<M>, request: u64) -> Result<u64, Errno> {
+fn sleep<M: UserMemory>(context: &Context<M>, deadline: u64, remainder: u64) -> Result<u64, Errno> {
+    context.process.sleep_until_ns(deadline);
+    let remaining = deadline.saturating_sub(context.process.monotonic_ns());
+    if remaining == 0 {
+        return Ok(0);
+    }
+    if remainder != 0 {
+        context
+            .memory
+            .write(remainder, &encode_timespec(remaining))?;
+    }
+    Err(Errno::EINTR)
+}
+
+pub fn nanosleep<M: UserMemory>(
+    context: &Context<M>,
+    request: u64,
+    remainder: u64,
+) -> Result<u64, Errno> {
     let duration = read_timespec(context, request)?;
     let deadline = context.process.monotonic_ns().saturating_add(duration);
-    context.process.sleep_until_ns(deadline);
-    Ok(0)
+    sleep(context, deadline, remainder)
 }
 
 pub fn clock_nanosleep<M: UserMemory>(
@@ -80,6 +96,7 @@ pub fn clock_nanosleep<M: UserMemory>(
     clock: u64,
     flags: u64,
     request: u64,
+    remainder: u64,
 ) -> Result<u64, Errno> {
     if flags & !TIMER_ABSTIME != 0 {
         return Err(Errno::EINVAL);
@@ -87,13 +104,10 @@ pub fn clock_nanosleep<M: UserMemory>(
     let value = read_timespec(context, request)?;
     let clock_now = now(context.process, clock)?;
     let monotonic_now = context.process.monotonic_ns();
-    let remaining = if flags & TIMER_ABSTIME != 0 {
-        value.saturating_sub(clock_now)
+    let (remaining, remainder) = if flags & TIMER_ABSTIME != 0 {
+        (value.saturating_sub(clock_now), 0)
     } else {
-        value
+        (value, remainder)
     };
-    context
-        .process
-        .sleep_until_ns(monotonic_now.saturating_add(remaining));
-    Ok(0)
+    sleep(context, monotonic_now.saturating_add(remaining), remainder)
 }

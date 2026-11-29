@@ -88,20 +88,40 @@ impl ProcessOps for FakeProcess {
         self.jobs.borrow().has_group(job)
     }
 
-    fn ignores_sigint(&self) -> bool {
+    fn signal_action(&self, signal: i32) -> crate::process::signals::SignalAction {
         self.jobs
             .borrow()
             .process(ProcessId(self.getpid()))
             .unwrap()
-            .ignore_sigint
+            .signals
+            .action(signal)
     }
 
-    fn ignore_sigint(&self, ignore: bool) {
+    fn set_signal_action(&self, signal: i32, action: crate::process::signals::SignalAction) {
         self.jobs
             .borrow_mut()
             .process_mut(ProcessId(self.getpid()))
             .unwrap()
-            .ignore_sigint = ignore;
+            .signals
+            .set_action(signal, action);
+    }
+
+    fn signal_mask(&self) -> u64 {
+        self.jobs
+            .borrow()
+            .process(ProcessId(self.getpid()))
+            .unwrap()
+            .signals
+            .blocked()
+    }
+
+    fn set_signal_mask(&self, mask: u64) {
+        self.jobs
+            .borrow_mut()
+            .process_mut(ProcessId(self.getpid()))
+            .unwrap()
+            .signals
+            .set_blocked(mask);
     }
 
     fn credentials(&self) -> Credentials {
@@ -1099,4 +1119,113 @@ fn permission_checks_apply_at_syscall_entry_points() {
     assert_eq!(world.call(OPEN, &[note, O_RDONLY]), errno(Errno::EACCES));
     assert_eq!(world.call(WRITE, &[fd as u64, BASE + 1200, 1]), 1);
     assert_eq!(world.call(UNLINK, &[note]), 0);
+}
+
+#[test]
+fn poll_and_descriptor_flags_for_a_pty() {
+    use crate::fs::readiness::*;
+    let world = World::new();
+    let master = world.call(
+        OPEN,
+        &[world.string(0, "/dev/ptmx"), abi::O_RDWR | abi::O_CLOEXEC],
+    );
+    assert_eq!(world.call(FCNTL, &[master as u64, 1]), 1);
+    let dup = world.call(DUP, &[master as u64]) as u64;
+    assert_eq!(world.call(FCNTL, &[dup, 1]), 0);
+    assert_eq!(world.call(DUP2, &[master as u64, master as u64]), master);
+    assert_eq!(world.call(FCNTL, &[master as u64, 1]), 1);
+    assert_eq!(world.call(FCNTL, &[dup, 4, abi::O_NONBLOCK]), 0);
+    assert_eq!(
+        world.call(FCNTL, &[master as u64, 3]),
+        (abi::O_RDWR | abi::O_NONBLOCK) as i64
+    );
+    let fork = world.files.fork();
+    assert!(fork.get(master as u32).unwrap().nonblocking());
+    assert_eq!(fork.close_on_exec(master as u32), Ok(true));
+    fork.close_exec_descriptors();
+    assert_eq!(fork.close_on_exec(master as u32), Err(Errno::EBADF));
+    assert_eq!(world.files.close_on_exec(master as u32), Ok(true));
+    drop(fork);
+
+    let arg = world.put(200, &0u32.to_le_bytes());
+    assert_eq!(world.call(IOCTL, &[master as u64, abi::TIOCSPTLCK, arg]), 0);
+    assert_eq!(world.call(IOCTL, &[master as u64, abi::TIOCGPTN, arg]), 0);
+    let number = u32::from_le_bytes(world.user(200, 4).try_into().unwrap());
+    let slave = world.call(
+        OPEN,
+        &[world.string(80, &format!("/dev/pts/{number}")), abi::O_RDWR],
+    );
+    let null = world.call(OPEN, &[world.string(125, "/dev/null"), abi::O_RDWR]);
+    let regular = world.call(OPEN, &[world.string(150, "/regular"), O_RDWR_CREAT, 0o644]);
+    let poll = |entries: &[(i32, i16)]| {
+        let mut bytes = Vec::new();
+        for &(fd, events) in entries {
+            bytes.extend_from_slice(&fd.to_le_bytes());
+            bytes.extend_from_slice(&events.to_le_bytes());
+            bytes.extend_from_slice(&i16::MAX.to_le_bytes());
+        }
+        let pointer = world.put(1000, &bytes);
+        let count = world.call(POLL, &[pointer, entries.len() as u64, 0]);
+        let results: Vec<_> = world
+            .user(1000, bytes.len())
+            .chunks_exact(8)
+            .map(|entry| i16::from_le_bytes(entry[6..].try_into().unwrap()))
+            .collect();
+        (count, results)
+    };
+    assert_eq!(
+        poll(&[
+            (master as i32, POLLIN | POLLOUT),
+            (slave as i32, POLLIN),
+            (-1, POLLIN),
+            (999, 0),
+            (null as i32, 0),
+            (regular as i32, POLLIN)
+        ]),
+        (4, vec![POLLOUT, 0, 0, POLLNVAL, POLLERR, POLLIN]),
+    );
+    assert_eq!(
+        world.call(READ, &[master as u64, arg, 1]),
+        errno(Errno::EAGAIN)
+    );
+    assert_eq!(
+        world.call(WRITE, &[slave as u64, world.put(300, b"x"), 1]),
+        1
+    );
+    assert_eq!(world.call(CLOSE, &[slave as u64]), 0);
+    assert_eq!(
+        poll(&[(master as i32, POLLIN)]),
+        (1, vec![POLLIN | POLLHUP])
+    );
+    assert_eq!(world.call(READ, &[master as u64, arg, 1]), 1);
+    assert_eq!(
+        world.call(READ, &[master as u64, arg, 1]),
+        errno(Errno::EIO)
+    );
+    assert_eq!(poll(&[(master as i32, 0)]), (1, vec![POLLHUP]));
+}
+
+#[test]
+fn signal_action_and_mask_use_linux_word_layout() {
+    use crate::process::signals::{SA_RESTORER, SIGWINCH};
+    let world = World::new();
+    let encode = |words: [u64; 4]| {
+        words
+            .into_iter()
+            .flat_map(u64::to_le_bytes)
+            .collect::<Vec<_>>()
+    };
+    let action = encode([BASE, SA_RESTORER, BASE + 1000, 2]);
+    let new = world.put(100, &action);
+    let old = world.put(200, &[0xff; 32]);
+    assert_eq!(world.call(RT_SIGACTION, &[SIGWINCH as u64, new, old, 8]), 0);
+    assert_eq!(world.user(200, 32), [0; 32]);
+    assert_eq!(world.call(RT_SIGACTION, &[SIGWINCH as u64, 0, old, 8]), 0);
+    assert_eq!(world.user(200, 32), action);
+    let requested = (1u64 << (SIGWINCH - 1)) | (1 << (9 - 1)) | (1 << (19 - 1));
+    let new = world.put(300, &requested.to_le_bytes());
+    assert_eq!(world.call(RT_SIGPROCMASK, &[2, new, old, 8]), 0);
+    assert_eq!(world.user(200, 8), [0; 8]);
+    assert_eq!(world.call(RT_SIGPROCMASK, &[0, 0, old, 8]), 0);
+    assert_eq!(world.user(200, 8), (1u64 << (SIGWINCH - 1)).to_le_bytes());
 }

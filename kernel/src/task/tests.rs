@@ -587,3 +587,26 @@ fn dispatch_keeps_address_space_identity() {
         Some(AddressSpaceId(9))
     );
 }
+
+#[test]
+fn timed_waits_unlink_on_deadline_or_readiness() {
+    let mut scheduler = Scheduler::new();
+    let timed = scheduler.spawn(stack(), "timed io");
+    let untimed = scheduler.spawn(stack(), "untimed io");
+    let mut queue = WaitQueue::new(9);
+    assert_eq!(scheduler.schedule(0).unwrap(), Some(timed));
+    scheduler
+        .block_current(BlockReason::TimedWaitQueue(9, 5 * MS), &mut queue, MS)
+        .unwrap();
+    assert_eq!(scheduler.current(), Some(untimed));
+    scheduler
+        .block_current(BlockReason::WaitQueue(9), &mut queue, 2 * MS)
+        .unwrap();
+    assert_eq!(scheduler.expire_waiters(&mut queue, 4 * MS), 0);
+    assert_eq!(scheduler.expire_waiters(&mut queue, 5 * MS), 1);
+    assert_eq!(scheduler.task(timed).unwrap().wait_link, None);
+    assert_eq!(queue.len(), 1);
+    assert_eq!(scheduler.wake_one(&mut queue).unwrap(), Some(untimed));
+    assert_eq!(scheduler.expire_waiters(&mut queue, 100 * MS), 0);
+    assert!(queue.is_empty());
+}

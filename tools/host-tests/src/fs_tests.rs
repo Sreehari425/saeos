@@ -1232,3 +1232,40 @@ fn pty_queues_apply_backpressure_and_allow_slave_reopen() {
     assert_eq!(vfs.read(&files, master, &mut output), Ok(10));
     assert_eq!(&output[..10], b"open again");
 }
+
+#[test]
+fn pty_raw_roundtrip_and_mode_changes_preserve_or_flush_data() {
+    use crate::fs::pty::PtySlave;
+
+    let (vfs, files) = setup();
+    let master = vfs.open(&files, "/dev/ptmx", RW).unwrap();
+    let path = pty_path(&files, master, true);
+    let slave = vfs.open(&files, &path, RW).unwrap();
+    let file = files.get(slave).unwrap();
+    let slave_device = file.inode.as_any().downcast_ref::<PtySlave>().unwrap();
+    let canonical = slave_device.settings().unwrap();
+    let mut raw = canonical;
+    raw[0..8].fill(0);
+    raw[12..16].fill(0);
+    slave_device.set_settings(raw, true).unwrap();
+    let payload = [0, b'\r', b'\n', 3, 4, 0x7f, 0xff];
+    let mut data = [0; 32];
+    assert_eq!(vfs.write(&files, master, &payload), Ok(payload.len()));
+    assert_eq!(vfs.read(&files, master, &mut data), Err(Errno::EAGAIN));
+    assert_eq!(vfs.read(&files, slave, &mut data), Ok(payload.len()));
+    assert_eq!(data[..payload.len()], payload);
+    assert_eq!(vfs.write(&files, slave, &payload), Ok(payload.len()));
+    assert_eq!(vfs.read(&files, master, &mut data), Ok(payload.len()));
+    assert_eq!(data[..payload.len()], payload);
+    assert_eq!(vfs.write(&files, master, b"keep"), Ok(4));
+    slave_device.set_settings(canonical, false).unwrap();
+    assert_eq!(vfs.read(&files, slave, &mut data), Ok(4));
+    assert_eq!(&data[..4], b"keep");
+    assert_eq!(vfs.write(&files, master, b"pending"), Ok(7));
+    slave_device.set_settings(raw, false).unwrap();
+    assert_eq!(vfs.read(&files, slave, &mut data), Ok(7));
+    assert_eq!(&data[..7], b"pending");
+    assert_eq!(vfs.write(&files, master, b"discard"), Ok(7));
+    slave_device.set_settings(raw, true).unwrap();
+    assert_eq!(vfs.read(&files, slave, &mut data), Err(Errno::EAGAIN));
+}

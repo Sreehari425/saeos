@@ -4,12 +4,13 @@ use crate::{raw, time};
 use core::net::{Ipv4Addr, SocketAddrV4};
 
 const NONBLOCK: u64 = 0x800;
+const CLOEXEC: u64 = crate::descriptor::O_CLOEXEC as u64;
 
 struct Socket(u32);
 
 impl Socket {
     fn new() -> Result<Self> {
-        let result = unsafe { raw::syscall3(raw::nr::SOCKET, AF_INET, 1 | NONBLOCK, 6) };
+        let result = unsafe { raw::syscall3(raw::nr::SOCKET, AF_INET, 1 | NONBLOCK | CLOEXEC, 6) };
         Ok(Self(check(result)? as u32))
     }
 
@@ -91,6 +92,10 @@ impl TcpStream {
 pub struct TcpListener(Socket);
 
 impl TcpListener {
+    pub fn fd(&self) -> u32 {
+        self.0.0
+    }
+
     pub fn bind(address: SocketAddrV4, backlog: u32) -> Result<Self> {
         let socket = Socket::new()?;
         socket.address_call(raw::nr::BIND, address)?;
@@ -108,7 +113,7 @@ impl TcpListener {
                     self.0.0.into(),
                     addr.as_mut_ptr() as u64,
                     &raw mut len as u64,
-                    NONBLOCK,
+                    NONBLOCK | CLOEXEC,
                     0,
                     0,
                 ],

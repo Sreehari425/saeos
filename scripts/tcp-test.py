@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run TCP integration checks against local HTTP and echo peers."""
+"""Run TCP integration checks against local HTTP, echo, and PTY peers."""
 
 import contextlib
 import http.server
@@ -12,6 +12,8 @@ import threading
 
 BODY = b"SAEOS TCP fixture.\n" * 512
 ECHO = bytes(range(256)) * 48
+PTY_SIZE = 128 * 1024
+PTY_REPLY = b"y" * PTY_SIZE + b"done"
 
 
 class HTTP(http.server.BaseHTTPRequestHandler):
@@ -41,6 +43,29 @@ def echo(port):
             raise ValueError(f"echo mismatch ({len(data)} bytes)")
 
 
+
+def pty_exchange(port):
+    with socket.create_connection(("127.0.0.1", port), timeout=12) as stream:
+        errors = []
+
+        def send():
+            try:
+                stream.sendall(b"x" * PTY_SIZE)
+            except OSError as error:
+                errors.append(error)
+
+        sender = threading.Thread(target=send, daemon=True)
+        sender.start()
+        data = bytearray()
+        while len(data) < len(PTY_REPLY):
+            chunk = stream.recv(min(8192, len(PTY_REPLY) - len(data)))
+            if not chunk:
+                raise ValueError("PTY peer closed before finishing")
+            data.extend(chunk)
+        sender.join(timeout=12)
+        if sender.is_alive() or errors or data != PTY_REPLY:
+            raise ValueError(f"PTY relay mismatch ({len(data)} bytes, sender errors {errors})")
+
 def main(argv):
     with http.server.ThreadingHTTPServer(("127.0.0.1", 0), HTTP) as server, \
             contextlib.closing(socket.socket()) as reserved:
@@ -65,15 +90,21 @@ def main(argv):
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as child:
             try:
                 echoed = False
+                relayed = False
                 for line in child.stdout:
                     sys.stdout.buffer.write(line)
                     sys.stdout.buffer.flush()
                     if b"usertest: tcp listening" in line:
                         echo(echo_port)
                         echoed = True
+                    if b"usertest: tcp PTY listening" in line:
+                        pty_exchange(echo_port)
+                        relayed = True
                 status = child.wait()
                 if status == 0 and not echoed:
                     raise ValueError("guest never reached the echo test")
+                if status == 0 and not relayed:
+                    raise ValueError("guest never reached the PTY relay test")
                 return status
             except (OSError, ValueError) as error:
                 print(f"tcp-test: {error}", file=sys.stderr)

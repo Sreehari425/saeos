@@ -1,6 +1,6 @@
 //! Clocks and sleeping, in nanoseconds: [`now`] is monotonic time since
 //! boot, the clock to measure and pace with; [`realtime`] is the wall
-//! clock, when the kernel knows it. Sleeps last at least as long as asked.
+//! clock, when the kernel knows it. A caught signal can interrupt a sleep.
 
 use crate::errno::{Result, check};
 use crate::raw::{nr, syscall3};
@@ -50,7 +50,7 @@ pub fn realtime() -> Result<u64> {
     clock(CLOCK_REALTIME)
 }
 
-/// Sleep for at least `nanoseconds`.
+/// Sleep for `nanoseconds`, unless interrupted by a signal.
 pub fn sleep(nanoseconds: u64) {
     let request = Timespec::from_nanos(nanoseconds);
     unsafe { syscall3(nr::NANOSLEEP, &raw const request as u64, 0, 0) };

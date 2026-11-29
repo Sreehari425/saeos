@@ -148,6 +148,25 @@ pub fn termination_pending() -> Option<i32> {
     })
 }
 
+pub fn signal_pending() -> bool {
+    current_process().is_some_and(|pid| {
+        PROCESSES
+            .lock()
+            .process(pid)
+            .is_some_and(|process| process.signals.next_pending().is_some())
+    })
+}
+
+pub fn sigint_ignored() -> bool {
+    use crate::process::signals::SIGINT;
+    current_process().is_some_and(|pid| {
+        PROCESSES
+            .lock()
+            .process(pid)
+            .is_some_and(|process| process.signals.action(SIGINT).handler == 1)
+    })
+}
+
 pub fn exit_if_termination_pending() {
     if let Some(signal) = termination_pending() {
         exit_current(ExitStatus::killed(signal));
@@ -156,6 +175,11 @@ pub fn exit_if_termination_pending() {
 
 pub fn interrupt_group(job: crate::process::Job) {
     let tasks = PROCESSES.lock().interrupt_group(job);
+    wake_signaled(&tasks);
+}
+
+pub fn resize_group(job: crate::process::Job) {
+    let tasks = PROCESSES.lock().resize_group(job);
     wake_signaled(&tasks);
 }
 
@@ -176,8 +200,96 @@ fn wake_signaled(tasks: &[TaskId]) {
     // Wait predicates check the pending signal before blocking again.
     wake_all(&CHILD_WAIT);
     crate::fs::physical_tty::wake_readers();
-    crate::fs::pty::wake_io();
+    wake_io();
     crate::time::request_reschedule();
+}
+
+/// Run with the selected task's address space and FPU live, on its kernel stack,
+/// before the assembly return to user mode. Kernel resume frames are ignored.
+#[unsafe(no_mangle)]
+pub extern "sysv64" fn saeos_prepare_user_return(
+    frame: &mut crate::arch::x86_64::syscall::UserFrame,
+) {
+    use crate::arch::x86_64::{fpu, syscall::from_user};
+    use crate::mm::uaccess::copy_to_user;
+    use crate::process::SavedSignal;
+
+    if !from_user(frame.cs) {
+        return;
+    }
+    let Some(pid) = current_process() else {
+        return;
+    };
+    let action = PROCESSES
+        .lock()
+        .process_mut(pid)
+        .and_then(|process| process.signals.take_pending());
+    let Some((signal, action, mask)) = action else {
+        return;
+    };
+    if action.handler == 0 {
+        exit_current(ExitStatus::killed(signal));
+    }
+    // Respect the interrupted SysV red zone and the handler's call alignment.
+    const RED_ZONE: u64 = 128;
+    const MAX_SIGNAL_DEPTH: usize = 8;
+    let stack = frame
+        .rsp
+        .checked_sub(RED_ZONE)
+        .and_then(|address| (address & !15).checked_sub(8));
+    let Some(stack) = stack else {
+        exit_current(ExitStatus::killed(11));
+    };
+    if copy_to_user(stack, &action.restorer.to_le_bytes()).is_err() {
+        exit_current(ExitStatus::killed(11));
+    }
+    let mut saved = SavedSignal {
+        frame: *frame,
+        fpu: FpuState::INITIAL,
+        mask,
+    };
+    // The kernel never uses FPU/SSE registers except to save/restore user state.
+    unsafe { fpu::save(&mut saved.fpu) };
+    let stored = {
+        let mut processes = PROCESSES.lock();
+        let frames = &mut processes
+            .process_mut(pid)
+            .expect("current process exists")
+            .signal_frames;
+        if frames.len() == MAX_SIGNAL_DEPTH || frames.try_reserve(1).is_err() {
+            false
+        } else {
+            frames.push(saved);
+            true
+        }
+    };
+    if !stored {
+        exit_current(ExitStatus::killed(11));
+    }
+    frame.rip = action.handler;
+    frame.rsp = stack;
+    frame.rdi = signal as u64;
+    // The interrupted direction flag and single-step state belong to the
+    // saved frame. Enter the handler with the normal SysV direction flag.
+    frame.rflags &= !((1 << 10) | (1 << 8));
+}
+
+pub fn return_from_signal(
+    frame: &mut crate::arch::x86_64::syscall::UserFrame,
+) -> Result<(), crate::fs::Errno> {
+    use crate::fs::Errno;
+    let pid = current_process().ok_or(Errno::ESRCH)?;
+    let saved = {
+        let mut processes = PROCESSES.lock();
+        let process = processes.process_mut(pid).ok_or(Errno::ESRCH)?;
+        let saved = process.signal_frames.pop().ok_or(Errno::EINVAL)?;
+        process.signals.set_blocked(saved.mask);
+        saved
+    };
+    *frame = saved.frame;
+    // This image comes only from FXSAVE in prepare_user_return.
+    unsafe { crate::arch::x86_64::fpu::restore(&saved.fpu) };
+    Ok(())
 }
 
 /// Block until `child` (a child of the current process) has exited and its
@@ -287,9 +399,9 @@ pub fn wait_for_child(
         None if no_hang => return Ok(None),
         None => {
             wait_event(&CHILD_WAIT, || {
-                termination_pending().is_some() || !matches!(ready(), Ok(None))
+                signal_pending() || !matches!(ready(), Ok(None))
             });
-            if termination_pending().is_some() {
+            if signal_pending() {
                 return Err(WaitError::Interrupted);
             }
             ready()?.ok_or(WaitError::NoChild)?

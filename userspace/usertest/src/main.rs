@@ -11,6 +11,8 @@
 extern crate alloc;
 
 mod pty;
+mod tcp_pty;
+mod terminal_io;
 
 use libsaeos::{
     ARCH_GET_FS, ARCH_SET_FS, Args, MAP_FIXED, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, PROT_EXEC,
@@ -54,6 +56,8 @@ fn main(args: Args) -> i32 {
         }
         Some(b"tty") => tty(),
         Some(b"pty") => return pty::run(),
+        Some(b"terminal-io") => return terminal_io::run(),
+        Some(b"check-exec-fds") => return terminal_io::check_exec_fds(&args),
         Some(b"shell") => shell(),
         Some(b"sound") => sound(),
         Some(b"fb") => fb(args.get(2)),
@@ -1401,7 +1405,6 @@ fn tcp_networking(args: Args) -> ! {
     if duplicate < 0 {
         fail(168, b"dup stream");
     }
-    drop(listener);
     let mut buffer = [0; 2048];
     loop {
         let count = stream
@@ -1421,8 +1424,8 @@ fn tcp_networking(args: Args) -> ! {
     if raw::close(duplicate as u32) != 0 {
         fail(172, b"close duplicate stream");
     }
-    // Let the worker send the queued echo and FIN before PID 1 exits QEMU.
-    time::sleep(500 * time::NANOS_PER_MILLISECOND);
+    // The PTY fixture uses the same listener and is available only in usertest.
+    tcp_pty::run(&listener);
     say(b"usertest: tcp PASS\n");
     exit(0)
 }

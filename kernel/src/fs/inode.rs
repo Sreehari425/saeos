@@ -116,6 +116,26 @@ pub trait Inode: Send + Sync + Any {
         self.kind() != InodeKind::CharDevice
     }
 
+    fn supports_nonblocking(&self) -> bool {
+        false
+    }
+
+    fn read_stream(&self, buffer: &mut [u8], _nonblocking: bool) -> FsResult<usize> {
+        self.read_at(0, buffer)
+    }
+
+    fn write_stream(&self, bytes: &[u8], _nonblocking: bool) -> FsResult<usize> {
+        self.write_at(0, bytes)
+    }
+
+    fn poll_events(&self) -> i16 {
+        use super::readiness::*;
+        match self.kind() {
+            InodeKind::File | InodeKind::Directory => POLLIN | POLLOUT,
+            _ => POLLERR,
+        }
+    }
+
     /// Whether this is a terminal (`isatty`, terminal `ioctl`s).
     fn is_terminal(&self) -> bool {
         false

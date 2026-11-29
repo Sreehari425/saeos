@@ -30,13 +30,15 @@ pub use lifecycle::{
     spawn_forked, spawn_in_new_process, spawn_kernel_task, wait_child, wait_for_child,
 };
 pub use lifecycle::{
-    current_job, exit_if_termination_pending, hangup_terminal, interrupt_group, termination_pending,
+    current_job, exit_if_termination_pending, hangup_terminal, interrupt_group, resize_group,
+    return_from_signal, saeos_prepare_user_return, sigint_ignored, signal_pending,
 };
 #[cfg(feature = "scheduler-selftest")]
 pub use selftest::{selftest_passed, start_selftest};
 pub use wait::exit;
 pub use wait::{
-    sleep_ms, sleep_until, sleep_until_interruptible, wait_event, wake_all, wake_one, yield_now,
+    sleep_ms, sleep_until, sleep_until_interruptible, wait_event, wait_io, wake_all, wake_io,
+    wake_one, yield_now,
 };
 
 /// The scheduler is single-CPU for now. Access is still protected by an
@@ -52,7 +54,7 @@ pub const BOOT_TEST_WAIT_ID: u64 = 3;
 pub const CHILD_WAIT_ID: u64 = 4;
 pub const SOUND_WAIT_ID: u64 = 5;
 pub const CONSOLE_INTERRUPT_WAIT_ID: u64 = 6;
-pub const PTY_IO_WAIT_ID: u64 = 7;
+pub const IO_WAIT_ID: u64 = 7;
 pub const DISPLAY_READ_WAIT_ID: u64 = 8;
 pub const SERIAL_READ_WAIT_ID: u64 = 9;
 

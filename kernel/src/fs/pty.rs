@@ -2,29 +2,32 @@
 
 use super::credentials::{Credentials, Permissions};
 use super::file::OpenFlags;
+use super::readiness::*;
+use crate::syscall::abi::{TERMIOS_SIZE, WINSIZE_SIZE, terminal_window_size};
+use core::ops::ControlFlow;
+
+mod modes;
 use super::terminal::{Sessions, Terminal, TerminalLock, TerminalState};
 use super::{DirEntry, Errno, FsResult, Inode, InodeKind, Stat};
 use crate::process::Job;
 #[cfg(not(host_model))]
-use crate::task::{ProcessId, WaitQueue};
+use crate::task::ProcessId;
 use alloc::collections::VecDeque;
 use alloc::string::ToString;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::any::Any;
+use modes::{ReadTimer, Settings};
 
 const MAX_PAIRS: usize = 64;
 const QUEUE_CAPACITY: usize = 16 * 1024;
 
 #[cfg(not(host_model))]
-static IO_WAIT: TerminalLock<WaitQueue> =
-    TerminalLock::new(WaitQueue::new(crate::scheduler::PTY_IO_WAIT_ID));
-#[cfg(not(host_model))]
 static MOUNTED_PTS: TerminalLock<Option<Arc<PtyDirectory>>> = TerminalLock::new(None);
 
-pub(crate) fn wake_io() {
+fn wake_io() {
     #[cfg(not(host_model))]
-    crate::scheduler::wake_all(&IO_WAIT);
+    crate::scheduler::wake_io();
 }
 
 #[cfg(not(host_model))]
@@ -102,6 +105,9 @@ impl PtyDirectory {
             state: TerminalLock::new(PtyState {
                 permissions: Permissions::new(owner.uid, owner.gid, 0o600),
                 terminal: TerminalState::new(self.sessions.clone()),
+                settings: Settings::default_pty(),
+                window: terminal_window_size(),
+                raw_ready: VecDeque::new(),
                 locked: true,
                 master_open: true,
                 slave_opened: false,
@@ -255,54 +261,145 @@ impl PtyPair {
         )
     }
 
-    /// Check readiness and transfer under the same lock. A blocked operation
-    /// holds its open file alive but releases every lock before scheduling.
     fn transfer(
-        &self,
-        mut operation: impl FnMut(&mut PtyState) -> Option<FsResult<usize>>,
+        nonblocking: bool,
+        mut operation: impl FnMut() -> Option<FsResult<usize>>,
     ) -> FsResult<usize> {
-        #[cfg(not(host_model))]
-        {
-            let mut result = None;
-            crate::scheduler::wait_event(&IO_WAIT, || {
-                result = if crate::scheduler::termination_pending().is_some() {
-                    Some(Err(Errno::EINTR))
-                } else {
-                    operation(&mut self.state.lock())
-                };
-                result.is_some()
-            });
+        let result = wait(|| {
+            if signal_pending() {
+                return ControlFlow::Break(Err(Errno::EINTR));
+            }
+            match operation() {
+                Some(result) => ControlFlow::Break(result),
+                None if nonblocking => ControlFlow::Break(Err(Errno::EAGAIN)),
+                None => ControlFlow::Continue(None),
+            }
+        });
+        if result.is_ok() {
             wake_io();
-            result.expect("PTY wait finished without a result")
         }
-        #[cfg(host_model)]
-        operation(&mut self.state.lock()).unwrap_or(Err(Errno::EAGAIN))
+        result
     }
+
+    fn window(&self) -> FsResult<[u8; WINSIZE_SIZE]> {
+        let state = self.state.lock();
+        state.master_open.then_some(state.window).ok_or(Errno::EIO)
+    }
+
+    fn set_window(&self, window: [u8; WINSIZE_SIZE]) -> FsResult<()> {
+        let foreground = {
+            let mut state = self.state.lock();
+            if !state.master_open {
+                return Err(Errno::EIO);
+            }
+            if state.window == window {
+                return Ok(());
+            }
+            state.window = window;
+            state.terminal.foreground
+        };
+        if let Some(job) = foreground {
+            #[cfg(not(host_model))]
+            crate::scheduler::resize_group(job);
+            #[cfg(host_model)]
+            let _ = job;
+        }
+        Ok(())
+    }
+}
+
+fn wait(check: impl FnMut() -> ControlFlow<FsResult<usize>, Option<u64>>) -> FsResult<usize> {
+    #[cfg(not(host_model))]
+    return crate::scheduler::wait_io(check);
+    #[cfg(host_model)]
+    match {
+        let mut check = check;
+        check()
+    } {
+        ControlFlow::Break(result) => result,
+        ControlFlow::Continue(_) => Err(Errno::EAGAIN),
+    }
+}
+
+fn signal_pending() -> bool {
+    #[cfg(not(host_model))]
+    return crate::scheduler::signal_pending();
+    #[cfg(host_model)]
+    false
+}
+
+fn now() -> u64 {
+    #[cfg(not(host_model))]
+    return crate::time::now_ns();
+    #[cfg(host_model)]
+    0
+}
+
+#[derive(Clone, Copy)]
+struct InputByte {
+    value: u8,
+    arrived: u64,
 }
 
 struct PtyState {
     permissions: Permissions,
     terminal: TerminalState,
+    settings: Settings,
+    window: [u8; WINSIZE_SIZE],
     locked: bool,
     master_open: bool,
     slave_opened: bool,
     slave_count: usize,
-    input: VecDeque<u8>,
-    // Wait for another slave read after each record, leaving typeahead
-    // untouched if the application flushes before its next read.
+    input: VecDeque<InputByte>,
+    raw_ready: VecDeque<InputByte>,
+    // Stop at one cooked record, leaving typeahead available to TCSETSF.
     input_paused: bool,
     output: VecDeque<u8>,
-    // One editing action can generate more echo than fits in the output
-    // queue (e.g. erasing a whole line of tabs). Finish it before pumping
-    // any more input or accepting slave output.
+    // Finish a pending echo before processing later input or slave output.
     pending_echo: VecDeque<u8>,
 }
 
 impl PtyState {
     fn flush_input(&mut self) {
         self.input.clear();
+        self.raw_ready.clear();
         self.input_paused = false;
         self.terminal.discipline.flush_input();
+    }
+
+    fn set_settings(&mut self, settings: Settings, flush: bool) {
+        if flush {
+            self.flush_input();
+        } else if self.settings.canonical() != settings.canonical() {
+            if settings.canonical() {
+                self.terminal
+                    .discipline
+                    .queue_record(self.raw_ready.drain(..).map(|byte| byte.value).collect());
+                self.input_paused = self.terminal.discipline.has_input();
+            } else {
+                let arrived = now();
+                self.raw_ready.extend(
+                    self.terminal
+                        .discipline
+                        .take_unread()
+                        .into_iter()
+                        .map(|value| InputByte { value, arrived }),
+                );
+                self.input_paused = false;
+            }
+        }
+        self.settings = settings;
+        self.terminal.discipline.set_echo(settings.echo());
+        self.pump_input();
+    }
+
+    fn echo_output(&mut self, echo: &[u8]) {
+        for &byte in echo {
+            if byte == b'\n' && self.settings.newline_mapping() {
+                self.pending_echo.push_back(b'\r');
+            }
+            self.pending_echo.push_back(byte);
+        }
     }
 
     fn pump_input(&mut self) {
@@ -314,45 +411,72 @@ impl PtyState {
                 };
                 self.output.push_back(byte);
             }
-            if !self.pending_echo.is_empty() || self.input_paused {
+            if !self.pending_echo.is_empty()
+                || self.input_paused
+                || self.raw_ready.len() >= QUEUE_CAPACITY
+            {
                 return;
             }
             let Some(byte) = self.input.pop_front() else {
                 return;
             };
-            self.terminal.discipline.input(byte, &mut echo);
-            self.input_paused = self.terminal.discipline.has_input();
-            for byte in echo.drain(..) {
-                if byte == b'\n' {
-                    self.pending_echo.push_back(b'\r');
+            let Some(value) = self.settings.map_input(byte.value) else {
+                continue;
+            };
+            if self.settings.canonical() {
+                self.terminal
+                    .discipline
+                    .input_canonical(value, &mut echo, self.settings.editing());
+                self.input_paused = self.terminal.discipline.has_input();
+            } else {
+                self.raw_ready.push_back(InputByte { value, ..byte });
+                if self.settings.echo() {
+                    echo.push(value);
                 }
-                self.pending_echo.push_back(byte);
             }
+            self.echo_output(&echo);
+            echo.clear();
         }
     }
 
-    fn master_written(&mut self, bytes: &[u8]) -> Option<FsResult<usize>> {
+    fn master_written(
+        &mut self,
+        bytes: &[u8],
+        interrupted: &mut Option<Job>,
+    ) -> Option<FsResult<usize>> {
         if self.slave_count == 0 {
             return self.slave_opened.then_some(Err(Errno::EIO));
         }
+        let arrived = now();
         let mut count = 0;
         for &byte in bytes.iter().take(QUEUE_CAPACITY) {
-            if let Some(job) = self.terminal.foreground.filter(|_| byte == 3) {
-                self.input.clear();
-                self.input_paused = false;
+            if let Some(value) = self.settings.map_input(byte)
+                && self.settings.interrupts(value)
+            {
+                self.flush_input();
                 self.output.clear();
                 self.pending_echo.clear();
-                self.terminal.interrupt(job);
-                if self.terminal.echo() {
-                    self.output.extend(b"^C\r\n");
+                if let Some(job) = self.terminal.foreground {
+                    self.terminal.interrupt(job);
+                    *interrupted = Some(job);
                 }
-                #[cfg(not(host_model))]
-                crate::scheduler::interrupt_group(job);
+                if self.settings.echo() {
+                    if value < 32 {
+                        self.echo_output(&[b'^', value + 64, b'\n']);
+                    } else if value == 127 {
+                        self.echo_output(b"^?\n");
+                    } else {
+                        self.echo_output(&[value, b'\n']);
+                    }
+                }
             } else {
-                if self.input.len() == QUEUE_CAPACITY {
+                if !self.input_space() {
                     break;
                 }
-                self.input.push_back(byte);
+                self.input.push_back(InputByte {
+                    value: byte,
+                    arrived,
+                });
             }
             count += 1;
         }
@@ -361,6 +485,57 @@ impl PtyState {
         }
         self.pump_input();
         Some(Ok(count))
+    }
+
+    fn input_space(&self) -> bool {
+        self.input.len() + self.raw_ready.len() < QUEUE_CAPACITY
+    }
+
+    fn master_events(&self) -> i16 {
+        let mut events = 0;
+        if !self.output.is_empty() {
+            events |= POLLIN;
+        }
+        if self.slave_count != 0 && self.input_space() {
+            events |= POLLOUT;
+        }
+        if self.slave_opened && self.slave_count == 0 {
+            events |= POLLHUP;
+        }
+        events
+    }
+
+    fn slave_events(&mut self, job: Option<Job>) -> i16 {
+        if !self.master_open {
+            return POLLIN | POLLHUP;
+        }
+        let mut events = 0;
+        if self.terminal.permits_read(job) {
+            if self.settings.canonical() {
+                self.prepare_canonical_read();
+                if self.terminal.discipline.has_input() {
+                    events |= POLLIN;
+                }
+            } else {
+                let (minimum, interval) = self.settings.read_timing();
+                let threshold = if interval == 0 { minimum.max(1) } else { 1 };
+                if self.raw_ready.len() >= threshold {
+                    events |= POLLIN;
+                }
+            }
+        }
+        // Any single byte other than a mapped newline fits in one slot.
+        if self.pending_echo.is_empty() && self.output.len() < QUEUE_CAPACITY {
+            events |= POLLOUT;
+        }
+        events
+    }
+
+    fn prepare_canonical_read(&mut self) {
+        if !self.terminal.discipline.has_input() {
+            self.input_paused = false;
+            self.pump_input();
+        }
     }
 
     fn master_read(&mut self, buffer: &mut [u8]) -> Option<FsResult<usize>> {
@@ -375,27 +550,6 @@ impl PtyState {
         Some(Ok(count))
     }
 
-    fn slave_read(&mut self, buffer: &mut [u8], job: Option<Job>) -> Option<FsResult<usize>> {
-        if !self.master_open {
-            return Some(Ok(0));
-        }
-        if !self.terminal.permits_read(job) {
-            return Some(Err(Errno::EIO));
-        }
-        if self.terminal.take_interrupted_read(job) {
-            return Some(Err(Errno::EINTR));
-        }
-        if !self.terminal.discipline.has_input() {
-            self.input_paused = false;
-            let queued = self.input.len();
-            self.pump_input();
-            if self.input.len() != queued {
-                wake_io();
-            }
-        }
-        self.terminal.discipline.read(buffer).map(Ok)
-    }
-
     fn slave_written(&mut self, bytes: &[u8]) -> Option<FsResult<usize>> {
         if !self.master_open {
             return Some(Err(Errno::EIO));
@@ -405,7 +559,11 @@ impl PtyState {
         }
         let mut count = 0;
         for &byte in bytes {
-            let width = if byte == b'\n' { 2 } else { 1 };
+            let width = if byte == b'\n' && self.settings.newline_mapping() {
+                2
+            } else {
+                1
+            };
             if self.output.len() + width > QUEUE_CAPACITY {
                 break;
             }
@@ -419,6 +577,13 @@ impl PtyState {
     }
 }
 
+fn current_job() -> Option<Job> {
+    #[cfg(not(host_model))]
+    return crate::scheduler::current_job();
+    #[cfg(host_model)]
+    None
+}
+
 pub(crate) struct PtyMaster {
     pair: Arc<PtyPair>,
     stat: Stat,
@@ -427,6 +592,14 @@ pub(crate) struct PtyMaster {
 impl PtyMaster {
     pub(crate) fn number(&self) -> u32 {
         self.pair.number
+    }
+
+    pub(crate) fn window(&self) -> FsResult<[u8; WINSIZE_SIZE]> {
+        self.pair.window()
+    }
+
+    pub(crate) fn set_window(&self, window: [u8; WINSIZE_SIZE]) -> FsResult<()> {
+        self.pair.set_window(window)
     }
 
     pub(crate) fn lock_slave(&self, locked: bool) {
@@ -442,6 +615,7 @@ impl Drop for PtyMaster {
         state.flush_input();
         state.output.clear();
         state.pending_echo.clear();
+        // Publish SIGHUP before a slave reader can observe EOF and exit.
         #[cfg(not(host_model))]
         if let Some(job) = foreground {
             crate::scheduler::hangup_terminal(job);
@@ -462,18 +636,39 @@ impl Inode for PtyMaster {
         true
     }
 
-    fn read_at(&self, _: u64, buffer: &mut [u8]) -> FsResult<usize> {
+    fn supports_nonblocking(&self) -> bool {
+        true
+    }
+
+    fn poll_events(&self) -> i16 {
+        self.pair.state.lock().master_events()
+    }
+
+    fn read_stream(&self, buffer: &mut [u8], nonblocking: bool) -> FsResult<usize> {
         if buffer.is_empty() {
             return Ok(0);
         }
-        self.pair.transfer(|state| state.master_read(buffer))
+        PtyPair::transfer(nonblocking, || self.pair.state.lock().master_read(buffer))
     }
 
-    fn write_at(&self, _: u64, bytes: &[u8]) -> FsResult<usize> {
+    fn write_stream(&self, bytes: &[u8], nonblocking: bool) -> FsResult<usize> {
         if bytes.is_empty() {
             return Ok(0);
         }
-        self.pair.transfer(|state| state.master_written(bytes))
+        PtyPair::transfer(nonblocking, || {
+            let mut interrupted = None;
+            let result = self
+                .pair
+                .state
+                .lock()
+                .master_written(bytes, &mut interrupted);
+            // Queue SIGINT before a reader can observe the cleared queues.
+            #[cfg(not(host_model))]
+            if let Some(job) = interrupted {
+                crate::scheduler::interrupt_group(job);
+            }
+            result
+        })
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -518,6 +713,36 @@ impl Inode for PtySlaveNode {
 
 pub(crate) struct PtySlave(Arc<PtyPair>);
 
+impl PtySlave {
+    pub(crate) fn settings(&self) -> FsResult<[u8; TERMIOS_SIZE]> {
+        let state = self.0.state.lock();
+        state
+            .master_open
+            .then(|| state.settings.encode())
+            .ok_or(Errno::EIO)
+    }
+
+    pub(crate) fn set_settings(&self, bytes: [u8; TERMIOS_SIZE], flush: bool) -> FsResult<()> {
+        let settings = Settings::decode(bytes)?;
+        let mut state = self.0.state.lock();
+        if !state.master_open {
+            return Err(Errno::EIO);
+        }
+        state.set_settings(settings, flush);
+        drop(state);
+        wake_io();
+        Ok(())
+    }
+
+    pub(crate) fn window(&self) -> FsResult<[u8; WINSIZE_SIZE]> {
+        self.0.window()
+    }
+
+    pub(crate) fn set_window(&self, window: [u8; WINSIZE_SIZE]) -> FsResult<()> {
+        self.0.set_window(window)
+    }
+}
+
 impl Terminal for PtySlave {
     fn with_terminal<T>(
         &self,
@@ -541,10 +766,8 @@ impl Terminal for PtySlave {
         if !state.master_open {
             return Err(Errno::EIO);
         }
-        if flush {
-            state.flush_input();
-        }
-        state.terminal.discipline.set_echo(enabled);
+        let settings = state.settings.with_echo(enabled);
+        state.set_settings(settings, flush);
         drop(state);
         wake_io();
         Ok(())
@@ -573,23 +796,121 @@ impl Inode for PtySlave {
         true
     }
 
-    fn read_at(&self, _: u64, buffer: &mut [u8]) -> FsResult<usize> {
+    fn supports_nonblocking(&self) -> bool {
+        true
+    }
+
+    fn poll_events(&self) -> i16 {
+        let job = current_job();
+        let mut state = self.0.state.lock();
+        let previous = state.input.len();
+        let result = state.slave_events(job);
+        if state.input.len() != previous {
+            drop(state);
+            wake_io();
+        }
+        result
+    }
+
+    fn read_stream(&self, buffer: &mut [u8], nonblocking: bool) -> FsResult<usize> {
         if buffer.is_empty() {
             return Ok(0);
         }
-        #[cfg(not(host_model))]
-        let current_job = crate::scheduler::current_job;
-        #[cfg(host_model)]
-        let current_job = || None;
-        self.0
-            .transfer(|state| state.slave_read(buffer, current_job()))
+        let job = current_job();
+        let mut count = 0;
+        let mut timer = None;
+        let mut timing = None;
+        let mut started = now();
+        let finish = |count: usize| ControlFlow::Break(Ok(count));
+        wait(|| {
+            let mut state = self.0.state.lock();
+            if !state.master_open {
+                return finish(count);
+            }
+            if !state.terminal.permits_read(job) {
+                return if count != 0 {
+                    finish(count)
+                } else {
+                    ControlFlow::Break(Err(Errno::EIO))
+                };
+            }
+            let interrupted = state.terminal.take_interrupted_read(job);
+            #[cfg(not(host_model))]
+            let canceled_prompt = interrupted && crate::scheduler::sigint_ignored();
+            #[cfg(host_model)]
+            let canceled_prompt = interrupted;
+            if signal_pending() || canceled_prompt {
+                return if count != 0 {
+                    finish(count)
+                } else {
+                    ControlFlow::Break(Err(Errno::EINTR))
+                };
+            }
+            if state.settings.canonical() {
+                if count != 0 {
+                    return finish(count);
+                }
+                let queued = state.input.len();
+                state.prepare_canonical_read();
+                let read = state.terminal.discipline.read(buffer);
+                if read.is_some() || state.input.len() != queued {
+                    drop(state);
+                    wake_io();
+                }
+                return match read {
+                    Some(read) => finish(read),
+                    None if nonblocking => ControlFlow::Break(Err(Errno::EAGAIN)),
+                    None => ControlFlow::Continue(None),
+                };
+            }
+            let current = state.settings.read_timing();
+            if timing != Some(current) {
+                if count != 0 {
+                    return finish(count);
+                }
+                if timing.is_some() {
+                    started = now();
+                }
+                timer = Some(ReadTimer::new(started, buffer.len(), current));
+                timing = Some(current);
+            }
+            let timer = timer.as_mut().expect("raw read has timer state");
+            let before = count;
+            while count < buffer.len() {
+                if state.raw_ready.is_empty() && !state.input.is_empty() {
+                    state.pump_input();
+                }
+                let Some(byte) = state.raw_ready.front() else {
+                    break;
+                };
+                if !nonblocking && !timer.accepts(byte.arrived) {
+                    break;
+                }
+                buffer[count] = byte.value;
+                timer.received(byte.arrived);
+                state.raw_ready.pop_front();
+                count += 1;
+            }
+            if count != before {
+                state.pump_input();
+                drop(state);
+                wake_io();
+            }
+            if nonblocking && count == 0 {
+                ControlFlow::Break(Err(Errno::EAGAIN))
+            } else if nonblocking || timer.complete(now(), count) {
+                finish(count)
+            } else {
+                ControlFlow::Continue(timer.deadline)
+            }
+        })
     }
 
-    fn write_at(&self, _: u64, bytes: &[u8]) -> FsResult<usize> {
+    fn write_stream(&self, bytes: &[u8], nonblocking: bool) -> FsResult<usize> {
         if bytes.is_empty() {
             return Ok(0);
         }
-        self.0.transfer(|state| state.slave_written(bytes))
+        PtyPair::transfer(nonblocking, || self.0.state.lock().slave_written(bytes))
     }
 
     fn as_any(&self) -> &dyn Any {

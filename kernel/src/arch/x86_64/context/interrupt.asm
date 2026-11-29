@@ -3,6 +3,22 @@ default rel
 
 section .text
 
+extern saeos_prepare_user_return
+
+; The selected task's mappings and FPU state are live. Call on its stack
+; below the saved registers. Kernel frames can skip signal delivery.
+%macro prepare_user_return 0
+    test byte [rsp + 16 * 8], 3
+    jz %%done
+    mov rbx, rsp
+    mov rdi, rsp
+    and rsp, -16
+    call saeos_prepare_user_return
+    mov rsp, rbx
+%%done:
+%endmacro
+
+
 extern saeos_timer_interrupt_rust
 
 ; Timer IRQ entry. The CPU has already pushed the kernel interrupt return
@@ -42,6 +58,7 @@ saeos_timer_interrupt_entry:
     test rdx, rdx
     jnz .restore_voluntary
     mov rsp, rax
+    prepare_user_return
     pop r15
     pop r14
     pop r13
@@ -82,6 +99,7 @@ saeos_timer_interrupt_entry:
 global saeos_start_interrupt_context
 saeos_start_interrupt_context:
     mov rsp, rdi
+    prepare_user_return
     pop r15
     pop r14
     pop r13

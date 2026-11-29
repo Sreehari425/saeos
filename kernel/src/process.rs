@@ -31,6 +31,25 @@ pub enum ProcessError {
     UnknownWaiter,
 }
 
+#[path = "process/signals.rs"]
+pub mod signals;
+use signals::{SIGHUP, SIGINT, SIGWINCH, Signals};
+
+#[cfg(not(host_model))]
+#[derive(Clone)]
+pub(crate) struct SavedSignal {
+    pub frame: crate::arch::x86_64::syscall::UserFrame,
+    pub fpu: crate::task::FpuState,
+    pub mask: u64,
+}
+
+#[cfg(not(host_model))]
+impl core::fmt::Debug for SavedSignal {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SavedSignal").finish_non_exhaustive()
+    }
+}
+
 #[derive(Debug)]
 pub struct ProcessControlBlock {
     pub id: ProcessId,
@@ -49,9 +68,9 @@ pub struct ProcessControlBlock {
     pub credentials: crate::fs::credentials::Credentials,
     pub job: Job,
     pub has_execed: bool,
-    pub ignore_sigint: bool,
-    pub pending_sigint: bool,
-    pub pending_sighup: bool,
+    pub signals: Signals,
+    #[cfg(not(host_model))]
+    pub(crate) signal_frames: Vec<SavedSignal>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,20 +108,16 @@ impl ProcessControlBlock {
                 group: id,
             },
             has_execed: false,
-            ignore_sigint: false,
-            pending_sigint: false,
-            pending_sighup: false,
+            signals: Signals::default(),
+            #[cfg(not(host_model))]
+            signal_frames: Vec::new(),
         }
     }
 
     pub fn termination_pending(&self) -> Option<i32> {
-        if self.pending_sighup {
-            Some(1)
-        } else if self.pending_sigint {
-            Some(2)
-        } else {
-            None
-        }
+        self.signals
+            .next_pending()
+            .filter(|&signal| self.signals.action(signal).handler == 0)
     }
 }
 
@@ -117,6 +132,35 @@ pub struct ProcessTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resize_targets_only_foreground_groups_with_installed_handlers() {
+        let mut table = ProcessTable::new();
+        let leader = table.create(None, TaskId(2));
+        let background = table.create_child(leader, None, TaskId(3)).unwrap();
+        table.set_group(leader, background, background).unwrap();
+        let foreground = table.create_child(leader, None, TaskId(4)).unwrap();
+        let job = table.process(leader).unwrap().job;
+        assert!(table.resize_group(job).is_empty());
+        for pid in [foreground, background] {
+            table.process_mut(pid).unwrap().signals.set_action(
+                SIGWINCH,
+                signals::SignalAction {
+                    handler: 5,
+                    ..Default::default()
+                },
+            );
+        }
+        assert_eq!(table.resize_group(job), [TaskId(4)]);
+        assert_eq!(
+            table.process(foreground).unwrap().signals.next_pending(),
+            Some(SIGWINCH)
+        );
+        assert_eq!(
+            table.process(background).unwrap().signals.next_pending(),
+            None
+        );
+    }
 
     #[test]
     fn sessions_and_groups_are_inherited_and_enforce_membership() {
@@ -144,13 +188,30 @@ mod tests {
         assert_eq!(table.set_group(shell, command, shell), Err(Errno::EACCES));
         assert_eq!(table.create_session(command), Err(Errno::EPERM));
         assert_eq!(table.interrupt_group(command_job), [TaskId(3), TaskId(4)]);
-        assert!(!table.process(shell).unwrap().pending_sigint);
-        assert!(table.process(descendant).unwrap().pending_sigint);
+        assert_eq!(table.process(shell).unwrap().signals.next_pending(), None);
+        assert_eq!(
+            table.process(descendant).unwrap().signals.next_pending(),
+            Some(SIGINT)
+        );
         let later = table.create_child(command, None, TaskId(5)).unwrap();
-        assert!(!table.process(later).unwrap().pending_sigint);
-        table.process_mut(shell).unwrap().ignore_sigint = true;
+        assert_eq!(table.process(later).unwrap().signals.next_pending(), None);
+        table.process_mut(shell).unwrap().signals.set_action(
+            SIGINT,
+            signals::SignalAction {
+                handler: 1,
+                ..Default::default()
+            },
+        );
         let ignored = table.create_child(shell, None, TaskId(6)).unwrap();
-        assert!(table.process(ignored).unwrap().ignore_sigint);
+        assert_eq!(
+            table
+                .process(ignored)
+                .unwrap()
+                .signals
+                .action(SIGINT)
+                .handler,
+            1
+        );
         assert!(table.interrupt_group(shell_job).is_empty());
         assert_eq!(
             table.hangup_terminal(command_job),
@@ -385,13 +446,19 @@ impl ProcessTable {
         let parent_record = self.process(parent).ok_or(ProcessError::UnknownProcess)?;
         let credentials = parent_record.credentials.clone();
         let job = parent_record.job;
-        let ignore_sigint = parent_record.ignore_sigint;
+        let signals = parent_record.signals.fork();
+        #[cfg(not(host_model))]
+        let signal_frames = parent_record.signal_frames.clone();
         let child = self.create(address_space, thread);
         let record = self.process_mut(child).expect("new process exists");
         record.parent = Some(parent);
         record.credentials = credentials;
         record.job = job;
-        record.ignore_sigint = ignore_sigint;
+        record.signals = signals;
+        #[cfg(not(host_model))]
+        {
+            record.signal_frames = signal_frames;
+        }
         self.process_mut(parent)
             .ok_or(ProcessError::UnknownProcess)?
             .children
@@ -456,31 +523,33 @@ impl ProcessTable {
         Ok(())
     }
 
-    /// Queue the default action and return the threads whose waits may need waking.
     pub fn interrupt_group(&mut self, job: Job) -> Vec<TaskId> {
-        let mut tasks = Vec::new();
-        for process in &mut self.processes {
-            if process.job == job
-                && process.exit_status.is_none()
-                && !process.ignore_sigint
-                && process.id != INIT_PID
-            {
-                process.pending_sigint = true;
-                tasks.extend_from_slice(&process.threads);
-            }
-        }
-        tasks
+        self.signal_matching(SIGINT, |process| process.job == job)
+    }
+
+    pub fn resize_group(&mut self, job: Job) -> Vec<TaskId> {
+        self.signal_matching(SIGWINCH, |process| process.job == job)
     }
 
     /// Hang up the attached session's leader and its foreground group.
     pub fn hangup_terminal(&mut self, job: Job) -> Vec<TaskId> {
+        self.signal_matching(SIGHUP, |process| {
+            process.id == job.session || process.job == job
+        })
+    }
+
+    fn signal_matching(
+        &mut self,
+        signal: i32,
+        matches: impl Fn(&ProcessControlBlock) -> bool,
+    ) -> Vec<TaskId> {
         let mut tasks = Vec::new();
         for process in &mut self.processes {
             if process.exit_status.is_none()
-                && process.id != INIT_PID
-                && (process.id == job.session || process.job == job)
+                && (process.id != INIT_PID || process.signals.action(signal).handler > 1)
+                && matches(process)
+                && process.signals.queue(signal)
             {
-                process.pending_sighup = true;
                 tasks.extend_from_slice(&process.threads);
             }
         }
