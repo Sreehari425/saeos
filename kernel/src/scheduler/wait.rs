@@ -24,7 +24,7 @@ pub fn sleep_until_interruptible(deadline: u64) {
 fn sleep_until_inner(deadline: u64, interruptible: bool) {
     let interrupts_were_enabled = cpu::interrupts_enabled();
     cpu::cli();
-    if interruptible && sigint_pending() {
+    if interruptible && termination_pending().is_some() {
         if interrupts_were_enabled {
             cpu::sti();
         }
@@ -62,7 +62,7 @@ pub fn sleep_ms(milliseconds: u64) {
 ///
 /// Lock order: `queue`, then the scheduler. `condition` runs with neither
 /// held and must not block.
-pub fn wait_event(queue: &'static IrqSpinMutex<WaitQueue>, condition: impl Fn() -> bool) {
+pub fn wait_event(queue: &'static IrqSpinMutex<WaitQueue>, mut condition: impl FnMut() -> bool) {
     loop {
         let interrupts_were_enabled = cpu::interrupts_enabled();
         cpu::cli();

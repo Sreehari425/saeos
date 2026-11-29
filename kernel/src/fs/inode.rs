@@ -7,7 +7,7 @@
 //! for an inode that does not support it, so each filesystem implements only
 //! what it supports.
 
-use super::credentials::Permissions;
+use super::credentials::{Credentials, Permissions};
 use super::errno::{Errno, FsResult};
 use super::file::OpenFlags;
 use alloc::string::String;
@@ -121,10 +121,19 @@ pub trait Inode: Send + Sync + Any {
         false
     }
 
+    /// Stream I/O can block and has no file offset to serialize.
+    fn is_stream(&self) -> bool {
+        self.is_terminal()
+    }
+
     /// Called by `open`. A device that keeps per-open state (`/dev/dsp`)
     /// returns a fresh inode for this open file, released when the last
     /// descriptor to it closes; `None` opens this inode itself.
-    fn open(&self, _flags: OpenFlags) -> FsResult<Option<Arc<dyn Inode>>> {
+    fn open(
+        &self,
+        _flags: OpenFlags,
+        _credentials: &Credentials,
+    ) -> FsResult<Option<Arc<dyn Inode>>> {
         Ok(None)
     }
 

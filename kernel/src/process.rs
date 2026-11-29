@@ -51,6 +51,7 @@ pub struct ProcessControlBlock {
     pub has_execed: bool,
     pub ignore_sigint: bool,
     pub pending_sigint: bool,
+    pub pending_sighup: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,6 +91,17 @@ impl ProcessControlBlock {
             has_execed: false,
             ignore_sigint: false,
             pending_sigint: false,
+            pending_sighup: false,
+        }
+    }
+
+    pub fn termination_pending(&self) -> Option<i32> {
+        if self.pending_sighup {
+            Some(1)
+        } else if self.pending_sigint {
+            Some(2)
+        } else {
+            None
         }
     }
 }
@@ -140,6 +152,13 @@ mod tests {
         let ignored = table.create_child(shell, None, TaskId(6)).unwrap();
         assert!(table.process(ignored).unwrap().ignore_sigint);
         assert!(table.interrupt_group(shell_job).is_empty());
+        assert_eq!(
+            table.hangup_terminal(command_job),
+            [TaskId(2), TaskId(3), TaskId(4), TaskId(5)]
+        );
+        assert_eq!(table.process(shell).unwrap().termination_pending(), Some(1));
+        assert_eq!(table.process(ignored).unwrap().termination_pending(), None);
+        assert_eq!(table.process(init).unwrap().termination_pending(), None);
     }
 
     #[test]
@@ -447,6 +466,21 @@ impl ProcessTable {
                 && process.id != INIT_PID
             {
                 process.pending_sigint = true;
+                tasks.extend_from_slice(&process.threads);
+            }
+        }
+        tasks
+    }
+
+    /// Hang up the attached session's leader and its foreground group.
+    pub fn hangup_terminal(&mut self, job: Job) -> Vec<TaskId> {
+        let mut tasks = Vec::new();
+        for process in &mut self.processes {
+            if process.exit_status.is_none()
+                && process.id != INIT_PID
+                && (process.id == job.session || process.job == job)
+            {
+                process.pending_sighup = true;
                 tasks.extend_from_slice(&process.threads);
             }
         }

@@ -1,4 +1,4 @@
-//! Console terminal settings and the login supervisor's renewal operation.
+//! Terminal settings, controlling terminals, and pseudoterminal allocation.
 
 use crate::errno::{Result, check};
 use crate::raw;
@@ -8,6 +8,8 @@ const TCSETSF: u64 = 0x5404;
 const TIOCSCTTY: u64 = 0x540e;
 const TIOCGPGRP: u64 = 0x540f;
 const TIOCSPGRP: u64 = 0x5410;
+const TIOCGPTN: u64 = 0x8004_5430;
+const TIOCSPTLCK: u64 = 0x4004_5431;
 const SAEOS_CONSOLE_RENEW: u64 = 0x5341_4501;
 const ECHO: u32 = 0o10;
 
@@ -55,4 +57,29 @@ pub fn foreground_group(fd: u32) -> Result<i32> {
 
 pub fn set_foreground_group(fd: u32, group: i32) -> Result<()> {
     check(raw::ioctl(fd, TIOCSPGRP, (&group as *const i32) as u64)).map(|_| ())
+}
+
+/// Allocate a master with a locked slave at `/dev/pts/<number>`.
+pub fn open_pty_master() -> Result<u32> {
+    check(raw::open(b"/dev/ptmx\0", raw::O_RDWR)).map(|fd| fd as u32)
+}
+
+pub fn pty_number(master: u32) -> Result<u32> {
+    let mut number = 0u32;
+    check(raw::ioctl(
+        master,
+        TIOCGPTN,
+        (&mut number as *mut u32) as u64,
+    ))?;
+    Ok(number)
+}
+
+pub fn unlock_pty_slave(master: u32) -> Result<()> {
+    let unlocked = 0i32;
+    check(raw::ioctl(
+        master,
+        TIOCSPTLCK,
+        (&unlocked as *const i32) as u64,
+    ))
+    .map(|_| ())
 }

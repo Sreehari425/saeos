@@ -40,7 +40,9 @@ pub mod inode;
 pub mod lock;
 pub mod path;
 pub mod procfs;
+pub(crate) mod pty;
 pub mod ramfs;
+pub(crate) mod terminal;
 pub mod vfs;
 
 #[cfg(not(host_model))]

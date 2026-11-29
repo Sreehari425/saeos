@@ -1,5 +1,4 @@
-//! The console's line discipline: canonical ("cooked") input, as a Linux
-//! terminal does it by default.
+//! Canonical ("cooked") input for the console and PTY slaves.
 //!
 //! ```text
 //! keyboard IRQ ─┐                   reader's context (read on /dev/console)
@@ -21,9 +20,8 @@
 //! | Ctrl-C           | discards the line (`^C`); signals come later        |
 //!
 //! Lines hold at most [`LINE_MAX`] bytes (Linux's `N_TTY_BUF_SIZE`);
-//! characters past that are dropped. Editing runs in the reader's context
-//! so echo never prints from an interrupt handler. The discipline is pure
-//! and tested in the host model.
+//! characters past that are dropped. Editing and echo run in task context.
+//! The discipline is pure and tested in the host model.
 
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;

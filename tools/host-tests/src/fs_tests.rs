@@ -838,6 +838,7 @@ fn console_reads_lines_through_the_discipline() {
 
 #[test]
 fn console_renewal_discards_input_and_retires_old_handles() {
+    use crate::fs::terminal::Terminal;
     let (vfs, files) = setup();
     let open = || {
         vfs.open(&files, "/dev/console", OpenFlags::READ_WRITE)
@@ -1020,4 +1021,214 @@ fn initramfs_permissions_survive_unpack_and_overrides() {
         vfs.stat_as("/home/test/note", &other).unwrap().permissions,
         Permissions::new(0, 2345, 0o644)
     );
+}
+
+fn pty_path(files: &FileTable, master: u32, unlock: bool) -> String {
+    use crate::fs::pty::PtyMaster;
+
+    let file = files.get(master).unwrap();
+    let master = file.inode.as_any().downcast_ref::<PtyMaster>().unwrap();
+    if unlock {
+        master.lock_slave(false);
+    }
+    format!("/dev/pts/{}", master.number())
+}
+
+#[test]
+fn pty_slave_ownership_and_master_lifetime() {
+    use crate::fs::credentials::{Credentials, Permissions};
+
+    let (vfs, files) = setup();
+    let owner = Credentials {
+        uid: 1000,
+        gid: 1001,
+        groups: Vec::new(),
+    };
+    let other = Credentials {
+        uid: 1002,
+        ..owner.clone()
+    };
+    assert_eq!(
+        vfs.stat("/dev/ptmx").unwrap().permissions,
+        Permissions::root(0o666)
+    );
+    assert_eq!(
+        vfs.open(&files, "/dev/ptmx", OpenFlags::READ),
+        Err(Errno::EINVAL)
+    );
+    let master = vfs.open_as(&files, "/dev/ptmx", RW, 0, &owner).unwrap();
+    let path = pty_path(&files, master, false);
+    let stat = vfs.stat(&path).unwrap();
+    assert_eq!(stat.kind, InodeKind::CharDevice);
+    assert_eq!(
+        stat.permissions,
+        Permissions::new(owner.uid, owner.gid, 0o600)
+    );
+    let entries = vfs.lookup("/dev/pts").unwrap().entries().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].ino, stat.ino);
+    assert_eq!(vfs.open_as(&files, &path, RW, 0, &owner), Err(Errno::EIO));
+    assert_eq!(
+        vfs.open_as(&files, &path, RW, 0, &other),
+        Err(Errno::EACCES)
+    );
+
+    pty_path(&files, master, true);
+    let slave = vfs.open_as(&files, &path, RW, 0, &owner).unwrap();
+    assert_eq!(
+        vfs.open_as(&files, &path, RW, 0, &other),
+        Err(Errno::EACCES)
+    );
+    assert_eq!(
+        vfs.lseek(&files, master, 0, Whence::Set),
+        Err(Errno::ESPIPE)
+    );
+    assert_eq!(vfs.lseek(&files, slave, 0, Whence::Set), Err(Errno::ESPIPE));
+    let duplicate = files.dup(master).unwrap();
+    let inherited = files.fork();
+    vfs.close(&files, master).unwrap();
+    vfs.close(&files, duplicate).unwrap();
+    assert!(vfs.stat(&path).is_ok());
+    vfs.close(&inherited, master).unwrap();
+    assert!(vfs.stat(&path).is_ok());
+    let stale = vfs.lookup(&path).unwrap();
+    vfs.close(&inherited, duplicate).unwrap();
+    assert_eq!(vfs.stat(&path), Err(Errno::ENOENT));
+    assert_eq!(stale.open(RW, &owner).err(), Some(Errno::ENOENT));
+    assert_eq!(vfs.fstat(&files, slave).unwrap().nlink, 0);
+    assert_eq!(vfs.read(&files, slave, &mut [0; 1]), Ok(0));
+    assert_eq!(vfs.write(&files, slave, b"x"), Err(Errno::EIO));
+}
+
+#[test]
+fn pty_pair_limit_and_replacement() {
+    let (vfs, files) = setup();
+    let masters: Vec<_> = (0..64)
+        .map(|_| vfs.open(&files, "/dev/ptmx", RW).unwrap())
+        .collect();
+    assert_eq!(vfs.open(&files, "/dev/ptmx", RW), Err(Errno::ENOSPC));
+    let retired = pty_path(&files, masters[0], true);
+    let slave = vfs.open(&files, &retired, RW).unwrap();
+    vfs.close(&files, masters[0]).unwrap();
+    assert_eq!(vfs.open(&files, "/dev/ptmx", RW), Err(Errno::ENOSPC));
+    vfs.close(&files, slave).unwrap();
+    let replacement = vfs.open(&files, "/dev/ptmx", RW).unwrap();
+    assert_ne!(retired, pty_path(&files, replacement, false));
+    assert_eq!(vfs.stat(&retired), Err(Errno::ENOENT));
+}
+
+#[test]
+fn pty_canonical_echo_flush_and_session_isolation() {
+    use crate::fs::pty::PtySlave;
+    use crate::fs::terminal::Terminal;
+    use crate::process::Job;
+    use crate::task::ProcessId;
+
+    let (vfs, files) = setup();
+    let master = vfs.open(&files, "/dev/ptmx", RW).unwrap();
+    let path = pty_path(&files, master, true);
+    let slave = vfs.open(&files, &path, RW).unwrap();
+    let second_master = vfs.open(&files, "/dev/ptmx", RW).unwrap();
+    let second_slave = vfs
+        .open(&files, &pty_path(&files, second_master, true), RW)
+        .unwrap();
+    let file = files.get(slave).unwrap();
+    let terminal = file.inode.as_any().downcast_ref::<PtySlave>().unwrap();
+    let mut buffer = [0; 64];
+
+    let typed = b"az\x7fb\rdiscard me\n";
+    assert_eq!(vfs.write(&files, master, typed), Ok(typed.len()));
+    assert_eq!(vfs.read(&files, slave, &mut buffer), Ok(3));
+    assert_eq!(&buffer[..3], b"ab\n");
+    terminal.set_echo(false, true).unwrap();
+    assert_eq!(vfs.read(&files, slave, &mut buffer), Err(Errno::EAGAIN));
+    let echo = b"az\x08 \x08b\r\n";
+    assert_eq!(vfs.read(&files, master, &mut buffer), Ok(echo.len()));
+    assert_eq!(&buffer[..echo.len()], echo);
+    assert_eq!(
+        vfs.read(&files, second_slave, &mut buffer),
+        Err(Errno::EAGAIN)
+    );
+
+    assert_eq!(vfs.write(&files, master, b"secret\n"), Ok(7));
+    assert_eq!(vfs.read(&files, master, &mut buffer), Err(Errno::EAGAIN));
+    assert_eq!(vfs.read(&files, slave, &mut buffer), Ok(7));
+    assert_eq!(&buffer[..7], b"secret\n");
+    assert_eq!(vfs.write(&files, second_master, b"visible\n"), Ok(8));
+    assert_eq!(vfs.read(&files, second_master, &mut buffer), Ok(9));
+    assert_eq!(&buffer[..9], b"visible\r\n");
+
+    let shell = Job {
+        session: ProcessId(2),
+        group: ProcessId(2),
+    };
+    terminal
+        .with_terminal(|state| state.attach(shell.session, shell))
+        .unwrap();
+    let second_file = files.get(second_slave).unwrap();
+    let second = second_file
+        .inode
+        .as_any()
+        .downcast_ref::<PtySlave>()
+        .unwrap();
+    assert_eq!(
+        second.with_terminal(|state| state.attach(shell.session, shell)),
+        Err(Errno::EPERM)
+    );
+    let console_fd = vfs.open(&files, "/dev/console", RW).unwrap();
+    let console_file = files.get(console_fd).unwrap();
+    let console = console_file
+        .inode
+        .as_any()
+        .downcast_ref::<ConsoleFile>()
+        .unwrap();
+    assert_eq!(
+        console.with_terminal(|state| state.attach(shell.session, shell)),
+        Err(Errno::EPERM)
+    );
+    vfs.close(&files, master).unwrap();
+    second
+        .with_terminal(|state| state.attach(shell.session, shell))
+        .unwrap();
+}
+
+#[test]
+fn pty_queues_apply_backpressure_and_allow_slave_reopen() {
+    let (vfs, files) = setup();
+    let master = vfs.open(&files, "/dev/ptmx", RW).unwrap();
+    let path = pty_path(&files, master, true);
+    let slave = vfs.open(&files, &path, RW).unwrap();
+    let large = vec![b'x'; 64 * 1024];
+    let written = vfs.write(&files, slave, &large).unwrap();
+    assert!(written > 2 && written < large.len());
+    assert_eq!(vfs.write(&files, slave, b"y"), Err(Errno::EAGAIN));
+    assert_eq!(vfs.read(&files, master, &mut [0; 1]), Ok(1));
+    assert_eq!(vfs.write(&files, slave, b"\n"), Err(Errno::EAGAIN));
+    assert_eq!(vfs.read(&files, master, &mut [0; 1]), Ok(1));
+    assert_eq!(vfs.write(&files, slave, b"\n"), Ok(1));
+
+    assert_eq!(vfs.write(&files, master, b"line\n"), Ok(5));
+    let queued = vfs.write(&files, master, &large).unwrap();
+    assert!(queued > 0 && queued < large.len());
+    assert_eq!(vfs.write(&files, master, b"z"), Err(Errno::EAGAIN));
+    assert_eq!(vfs.read(&files, slave, &mut [0; 8]), Err(Errno::EAGAIN));
+    let mut output = vec![0; written];
+    assert_eq!(vfs.read(&files, master, &mut output), Ok(written));
+    assert_eq!(&output[written - 2..], b"\r\n");
+    assert_eq!(vfs.read(&files, slave, &mut [0; 8]), Ok(5));
+    assert_eq!(vfs.read(&files, slave, &mut [0; 8]), Err(Errno::EAGAIN));
+    assert_eq!(vfs.write(&files, master, b"\n"), Ok(1));
+    vfs.close(&files, slave).unwrap();
+    loop {
+        match vfs.read(&files, master, &mut output) {
+            Ok(count) if count > 0 => {}
+            Err(Errno::EIO) => break,
+            result => panic!("unexpected master read after slave closed: {result:?}"),
+        }
+    }
+    assert_eq!(vfs.write(&files, master, b"x"), Err(Errno::EIO));
+    let reopened = vfs.open(&files, &path, RW).unwrap();
+    assert_eq!(vfs.write(&files, reopened, b"open again"), Ok(10));
+    assert_eq!(vfs.read(&files, master, &mut output), Ok(10));
+    assert_eq!(&output[..10], b"open again");
 }

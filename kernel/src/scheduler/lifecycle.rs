@@ -5,7 +5,17 @@ pub fn exit_current(status: ExitStatus) -> ! {
     // become terminal and the scheduler has selected its replacement.
     cpu::cli();
     if let Some(process) = current_process() {
+        // A zombie retains its exit status, but must not retain open files.
+        // Endpoint drops can signal other processes and wake their waits.
+        let files = PROCESSES
+            .lock()
+            .process(process)
+            .map(|record| record.files.clone());
+        if let Some(files) = files {
+            let _ = files.close_range(0, u32::MAX);
+        }
         crate::fs::devfs::detach_console(process);
+        crate::fs::pty::detach_session(process);
     }
     let now = crate::time::now_ns();
     let (dispatch, process) = with_scheduler(|scheduler| {
@@ -129,33 +139,44 @@ pub fn current_job() -> Option<crate::process::Job> {
     PROCESSES.lock().process(pid).map(|process| process.job)
 }
 
-pub fn sigint_pending() -> bool {
-    current_process().is_some_and(|pid| {
+pub fn termination_pending() -> Option<i32> {
+    current_process().and_then(|pid| {
         PROCESSES
             .lock()
             .process(pid)
-            .is_some_and(|process| process.pending_sigint)
+            .and_then(|process| process.termination_pending())
     })
 }
 
-pub fn exit_if_sigint_pending() {
-    if sigint_pending() {
-        exit_current(ExitStatus::killed(2));
+pub fn exit_if_termination_pending() {
+    if let Some(signal) = termination_pending() {
+        exit_current(ExitStatus::killed(signal));
     }
 }
 
 pub fn interrupt_group(job: crate::process::Job) {
     let tasks = PROCESSES.lock().interrupt_group(job);
+    wake_signaled(&tasks);
+}
+
+pub fn hangup_terminal(job: crate::process::Job) {
+    let tasks = PROCESSES.lock().hangup_terminal(job);
+    wake_signaled(&tasks);
+}
+
+fn wake_signaled(tasks: &[TaskId]) {
     if tasks.is_empty() {
         return;
     }
     with_scheduler(|scheduler| {
-        for &task in &tasks {
+        for &task in tasks {
             scheduler.interrupt_sleep(task);
         }
     });
     // Wait predicates check the pending signal before blocking again.
     wake_all(&CHILD_WAIT);
+    wake_all(&crate::drivers::keyboard::KEY_WAIT);
+    crate::fs::pty::wake_io();
     crate::time::request_reschedule();
 }
 
@@ -266,9 +287,9 @@ pub fn wait_for_child(
         None if no_hang => return Ok(None),
         None => {
             wait_event(&CHILD_WAIT, || {
-                sigint_pending() || !matches!(ready(), Ok(None))
+                termination_pending().is_some() || !matches!(ready(), Ok(None))
             });
-            if sigint_pending() {
+            if termination_pending().is_some() {
                 return Err(WaitError::Interrupted);
             }
             ready()?.ok_or(WaitError::NoChild)?

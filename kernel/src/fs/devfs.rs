@@ -1,20 +1,21 @@
 //! Device files: `/dev/null`, `/dev/zero`, `/dev/urandom`, `/dev/console`,
-//! `/dev/dsp`, `/dev/fb0`.
+//! `/dev/dsp`, `/dev/fb0`, and the pseudoterminal devices.
 //! Devices are ordinary inodes, so they use the same `open` / `write` path
 //! as files; `/dev/dsp` and `/dev/fb0` hand each open its own inode
 //! (`sound/mod.rs`, `drivers/fb.rs`).
 
-use super::credentials::Permissions;
+use super::credentials::{Credentials, Permissions};
 use super::errno::{Errno, FsResult};
 use super::file::OpenFlags;
 use super::inode::{DirEntry, FileSystem, Inode, InodeKind, Stat, new_fs_id};
 use super::lock::Mutex;
+use super::pty::{PtyDirectory, PtyMux};
+use super::terminal::{Sessions, Terminal, TerminalLock, TerminalState};
 #[cfg(not(host_model))]
-use crate::drivers::{keyboard, tty::LineDiscipline};
+use crate::drivers::keyboard;
 use crate::process::Job;
+#[cfg(any(not(host_model), test))]
 use crate::task::ProcessId;
-#[cfg(host_model)]
-use crate::tty::LineDiscipline;
 #[cfg(host_model)]
 use alloc::collections::VecDeque;
 use alloc::string::ToString;
@@ -23,14 +24,9 @@ use alloc::vec::Vec;
 use core::any::Any;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-#[cfg(host_model)]
-use super::lock::Mutex as ConsoleMutex;
 #[cfg(not(host_model))]
-use crate::sync::IrqSpinMutex as ConsoleMutex;
-
-#[cfg(not(host_model))]
-static PHYSICAL_CONSOLE: ConsoleMutex<Option<Arc<ConsoleMutex<ConsoleState>>>> =
-    ConsoleMutex::new(None);
+static PHYSICAL_CONSOLE: TerminalLock<Option<Arc<TerminalLock<ConsoleState>>>> =
+    TerminalLock::new(None);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Device {
@@ -65,7 +61,7 @@ struct DeviceNode {
     fs_id: u64,
     device: Device,
     permissions: Mutex<Permissions>,
-    console: Option<Arc<ConsoleMutex<ConsoleState>>>,
+    console: Option<Arc<TerminalLock<ConsoleState>>>,
 }
 
 impl Inode for DeviceNode {
@@ -123,7 +119,11 @@ impl Inode for DeviceNode {
         self.device == Device::Console
     }
 
-    fn open(&self, _flags: OpenFlags) -> FsResult<Option<Arc<dyn Inode>>> {
+    fn open(
+        &self,
+        _flags: OpenFlags,
+        _credentials: &Credentials,
+    ) -> FsResult<Option<Arc<dyn Inode>>> {
         if let Some(console) = &self.console {
             return Ok(Some(Arc::new(ConsoleFile {
                 state: console.clone(),
@@ -150,10 +150,8 @@ impl Inode for DeviceNode {
 /// The physical console shares one line discipline. Each file description
 /// belongs to the generation that was active when it opened.
 struct ConsoleState {
-    discipline: LineDiscipline,
+    terminal: TerminalState,
     generation: u64,
-    foreground: Option<Job>,
-    interrupted_read: Option<Job>,
     #[cfg(host_model)]
     input: VecDeque<u8>,
     #[cfg(host_model)]
@@ -161,12 +159,10 @@ struct ConsoleState {
 }
 
 impl ConsoleState {
-    fn new() -> Self {
+    fn new(sessions: Arc<Sessions>) -> Self {
         Self {
-            discipline: LineDiscipline::new(),
+            terminal: TerminalState::new(sessions),
             generation: 0,
-            foreground: None,
-            interrupted_read: None,
             #[cfg(host_model)]
             input: VecDeque::new(),
             #[cfg(host_model)]
@@ -175,7 +171,7 @@ impl ConsoleState {
     }
 
     fn flush_input(&mut self) {
-        self.discipline.flush_input();
+        self.terminal.discipline.flush_input();
         #[cfg(not(host_model))]
         keyboard::flush_input();
         #[cfg(host_model)]
@@ -189,25 +185,19 @@ impl ConsoleState {
         self.input.pop_front()
     }
 
-    fn set_foreground(&mut self, foreground: Option<Job>) {
-        if self.foreground != foreground {
-            self.interrupted_read = None;
-        }
-        self.foreground = foreground;
-        #[cfg(not(host_model))]
-        keyboard::set_console_foreground(foreground.map(|job| keyboard::ConsoleInterrupt {
-            generation: self.generation,
-            job,
+    #[cfg(not(host_model))]
+    fn sync_foreground(&self) {
+        keyboard::set_console_foreground(self.terminal.foreground.map(|job| {
+            keyboard::ConsoleInterrupt {
+                generation: self.generation,
+                job,
+            }
         }));
-    }
-
-    fn permits_read(&self, job: Option<Job>) -> bool {
-        self.foreground.is_none() || self.foreground == job
     }
 }
 
 pub struct ConsoleFile {
-    state: Arc<ConsoleMutex<ConsoleState>>,
+    state: Arc<TerminalLock<ConsoleState>>,
     // Read and changed while holding the console lock, including on renewal.
     generation: AtomicU64,
     stat: Stat,
@@ -225,82 +215,6 @@ impl ConsoleFile {
         self.check(&self.state.lock())
     }
 
-    pub fn attach(&self, pid: ProcessId, job: Job) -> FsResult<()> {
-        {
-            let mut state = self.state.lock();
-            self.check(&state)?;
-            if job.session != pid || state.foreground.is_some() {
-                return Err(Errno::EPERM);
-            }
-            state.set_foreground(Some(job));
-        }
-        #[cfg(not(host_model))]
-        {
-            use core::sync::atomic::AtomicBool;
-            static WORKER_STARTED: AtomicBool = AtomicBool::new(false);
-            if !WORKER_STARTED.swap(true, Ordering::Relaxed) {
-                crate::scheduler::spawn_kernel_task(console_interrupt_worker, "console-interrupt");
-            }
-            crate::scheduler::wake_all(&keyboard::KEY_WAIT);
-        }
-        Ok(())
-    }
-
-    pub fn foreground(&self, caller: Job) -> FsResult<ProcessId> {
-        let state = self.state.lock();
-        self.check(&state)?;
-        state
-            .foreground
-            .filter(|job| job.session == caller.session)
-            .map(|job| job.group)
-            .ok_or(Errno::ENOTTY)
-    }
-
-    pub fn set_foreground(
-        &self,
-        caller: Job,
-        group: ProcessId,
-        group_exists: impl FnOnce(Job) -> bool,
-    ) -> FsResult<()> {
-        {
-            let mut state = self.state.lock();
-            self.check(&state)?;
-            if !state
-                .foreground
-                .is_some_and(|job| job.session == caller.session)
-            {
-                return Err(Errno::ENOTTY);
-            }
-            let job = Job {
-                session: caller.session,
-                group,
-            };
-            if !group_exists(job) {
-                return Err(Errno::EPERM);
-            }
-            state.set_foreground(Some(job));
-        }
-        #[cfg(not(host_model))]
-        crate::scheduler::wake_all(&keyboard::KEY_WAIT);
-        Ok(())
-    }
-
-    pub fn echo(&self) -> FsResult<bool> {
-        let state = self.state.lock();
-        self.check(&state)?;
-        Ok(state.discipline.echo())
-    }
-
-    pub fn set_echo(&self, enabled: bool, flush: bool) -> FsResult<()> {
-        let mut state = self.state.lock();
-        self.check(&state)?;
-        if flush {
-            state.flush_input();
-        }
-        state.discipline.set_echo(enabled);
-        Ok(())
-    }
-
     /// Bind this file to a fresh console generation and retire all older
     /// handles. The syscall checks that only root PID 1 can request this.
     pub fn renew(&self) -> FsResult<()> {
@@ -308,9 +222,11 @@ impl ConsoleFile {
             let mut state = self.state.lock();
             self.check(&state)?;
             state.generation = state.generation.checked_add(1).ok_or(Errno::EIO)?;
-            state.set_foreground(None);
+            state.terminal.detach();
+            #[cfg(not(host_model))]
+            state.sync_foreground();
             state.flush_input();
-            state.discipline.set_echo(true);
+            state.terminal.discipline.set_echo(true);
             self.generation.store(state.generation, Ordering::Relaxed);
         }
         #[cfg(not(host_model))]
@@ -335,18 +251,17 @@ impl ConsoleFile {
                 let mut state = self.state.lock();
                 self.check(&state)?;
                 let job = current_job();
-                if !state.permits_read(job) {
+                if !state.terminal.permits_read(job) {
                     return Err(Errno::EIO);
                 }
                 if buffer.is_empty() {
                     return Ok(0);
                 }
                 #[cfg(not(host_model))]
-                if crate::scheduler::sigint_pending() {
+                if crate::scheduler::termination_pending().is_some() {
                     return Err(Errno::EINTR);
                 }
-                if state.interrupted_read.is_some() && state.interrupted_read == job {
-                    state.interrupted_read = None;
+                if state.terminal.take_interrupted_read(job) {
                     return Err(Errno::EINTR);
                 }
                 #[cfg(not(host_model))]
@@ -357,13 +272,13 @@ impl ConsoleFile {
                     None
                 } else {
                     // Leave later records queued so login can flush typeahead.
-                    while !state.discipline.has_input() {
+                    while !state.terminal.discipline.has_input() {
                         let Some(byte) = state.next_byte() else { break };
-                        state.discipline.input(byte, &mut echo);
+                        state.terminal.discipline.input(byte, &mut echo);
                     }
                     #[cfg(host_model)]
                     state.output.extend_from_slice(&echo);
-                    state.discipline.read(buffer)
+                    state.terminal.discipline.read(buffer)
                 }
             };
             #[cfg(not(host_model))]
@@ -377,12 +292,47 @@ impl ConsoleFile {
             crate::scheduler::wait_event(&keyboard::KEY_WAIT, || {
                 let state = self.state.lock();
                 self.check(&state).is_err()
-                    || !state.permits_read(current_job())
-                    || state.interrupted_read.is_some()
-                    || crate::scheduler::sigint_pending()
+                    || !state.terminal.permits_read(current_job())
+                    || state.terminal.interrupted_read.is_some()
+                    || crate::scheduler::termination_pending().is_some()
                     || (!keyboard::has_console_interrupt() && keyboard::has_key())
             });
         }
+    }
+}
+
+impl Terminal for ConsoleFile {
+    fn with_terminal<T>(
+        &self,
+        operation: impl FnOnce(&mut TerminalState) -> FsResult<T>,
+    ) -> FsResult<T> {
+        let mut state = self.state.lock();
+        self.check(&state)?;
+        #[cfg(not(host_model))]
+        let previous = state.terminal.foreground;
+        let result = operation(&mut state.terminal);
+        #[cfg(not(host_model))]
+        if state.terminal.foreground != previous {
+            state.sync_foreground();
+            drop(state);
+            use core::sync::atomic::AtomicBool;
+            static WORKER_STARTED: AtomicBool = AtomicBool::new(false);
+            if !WORKER_STARTED.swap(true, Ordering::Relaxed) {
+                crate::scheduler::spawn_kernel_task(console_interrupt_worker, "console-interrupt");
+            }
+            crate::scheduler::wake_all(&keyboard::KEY_WAIT);
+        }
+        result
+    }
+
+    fn set_echo(&self, enabled: bool, flush: bool) -> FsResult<()> {
+        let mut state = self.state.lock();
+        self.check(&state)?;
+        if flush {
+            state.flush_input();
+        }
+        state.terminal.discipline.set_echo(enabled);
+        Ok(())
     }
 }
 
@@ -435,8 +385,13 @@ pub fn detach_console(session: ProcessId) {
     let console = PHYSICAL_CONSOLE.lock().clone();
     if let Some(console) = console {
         let mut state = console.lock();
-        if state.foreground.is_some_and(|job| job.session == session) {
-            state.set_foreground(None);
+        if state
+            .terminal
+            .foreground
+            .is_some_and(|job| job.session == session)
+        {
+            state.terminal.detach();
+            state.sync_foreground();
             state.flush_input();
             drop(state);
             crate::scheduler::wake_all(&keyboard::KEY_WAIT);
@@ -464,9 +419,10 @@ fn console_interrupt_worker() -> ! {
             let state = console.lock();
             state.generation == event.generation
                 && state
+                    .terminal
                     .foreground
                     .is_some_and(|job| job.session == event.job.session)
-                && state.discipline.echo()
+                && state.terminal.discipline.echo()
         };
         if echo {
             print_console(b"^C\n");
@@ -476,15 +432,13 @@ fn console_interrupt_worker() -> ! {
             if !keyboard::take_console_interrupt(event)
                 || state.generation != event.generation
                 || !state
+                    .terminal
                     .foreground
                     .is_some_and(|job| job.session == event.job.session)
             {
                 continue;
             }
-            state.discipline.flush_input();
-            if state.foreground == Some(event.job) {
-                state.interrupted_read = Some(event.job);
-            }
+            state.terminal.interrupt(event.job);
             // Queue the signal before releasing the console so renewal cannot
             // overtake a delivery to the old session.
             crate::scheduler::interrupt_group(event.job);
@@ -495,7 +449,7 @@ fn console_interrupt_worker() -> ! {
 
 struct DeviceDirectory {
     fs_id: u64,
-    nodes: Vec<(&'static str, Arc<DeviceNode>)>,
+    nodes: Vec<(&'static str, Arc<dyn Inode>)>,
 }
 
 impl Inode for DeviceDirectory {
@@ -519,7 +473,7 @@ impl Inode for DeviceDirectory {
         self.nodes
             .iter()
             .find(|(node_name, _)| *node_name == name)
-            .map(|(_, node)| node.clone() as Arc<dyn Inode>)
+            .map(|(_, node)| node.clone())
             .ok_or(Errno::ENOENT)
     }
 
@@ -551,8 +505,8 @@ impl Inode for DeviceDirectory {
             .iter()
             .map(|(name, node)| DirEntry {
                 name: name.to_string(),
-                ino: node.ino,
-                kind: InodeKind::CharDevice,
+                ino: node.stat().ino,
+                kind: node.kind(),
             })
             .collect())
     }
@@ -569,12 +523,13 @@ pub struct DevFs {
 impl DevFs {
     pub fn new() -> Arc<Self> {
         let fs_id = new_fs_id();
-        let console = Arc::new(ConsoleMutex::new(ConsoleState::new()));
+        let sessions = Arc::new(Sessions::new());
+        let console = Arc::new(TerminalLock::new(ConsoleState::new(sessions.clone())));
         #[cfg(not(host_model))]
         {
             *PHYSICAL_CONSOLE.lock() = Some(console.clone());
         }
-        let nodes = DEVICES
+        let mut nodes: Vec<(&'static str, Arc<dyn Inode>)> = DEVICES
             .iter()
             .zip(2u64..)
             .map(|(&(name, device), ino)| {
@@ -592,10 +547,13 @@ impl DevFs {
                         device,
                         permissions,
                         console: (device == Device::Console).then(|| console.clone()),
-                    }),
+                    }) as Arc<dyn Inode>,
                 )
             })
             .collect();
+        let pts = PtyDirectory::new(fs_id, sessions);
+        nodes.push(("ptmx", Arc::new(PtyMux::new(pts.clone()))));
+        nodes.push(("pts", pts));
         Arc::new(Self {
             root: Arc::new(DeviceDirectory { fs_id, nodes }),
         })
@@ -620,7 +578,10 @@ mod tests {
     fn console_reads_require_current_foreground_membership() {
         let devices = DevFs::new();
         let node = devices.root().lookup("console").unwrap();
-        let inode = node.open(OpenFlags::READ_WRITE).unwrap().unwrap();
+        let inode = node
+            .open(OpenFlags::READ_WRITE, &Credentials::ROOT)
+            .unwrap()
+            .unwrap();
         let console = inode.as_any().downcast_ref::<ConsoleFile>().unwrap();
         let shell = Job {
             session: ProcessId(2),
@@ -630,9 +591,11 @@ mod tests {
             session: shell.session,
             group: ProcessId(3),
         };
-        console.attach(shell.group, shell).unwrap();
         console
-            .set_foreground(shell, command.group, |job| job == command)
+            .with_terminal(|state| state.attach(shell.group, shell))
+            .unwrap();
+        console
+            .with_terminal(|state| state.set_foreground(shell, command.group, |job| job == command))
             .unwrap();
         console.feed_input(b"hello\n");
         let mut buffer = [0; 16];

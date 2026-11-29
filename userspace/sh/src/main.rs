@@ -82,7 +82,7 @@ fn main(_args: Args) -> i32 {
     shell.exit.unwrap_or(shell.status)
 }
 
-/// Whether fd 0 is a terminal (the console answers TIOCGWINSZ).
+/// Whether fd 0 is a terminal.
 fn stdin_is_terminal() -> bool {
     let mut size = [0u16; 4];
     raw::ioctl(0, raw::TIOCGWINSZ, size.as_mut_ptr() as u64) == 0
@@ -90,6 +90,7 @@ fn stdin_is_terminal() -> bool {
 
 fn signal_name(signal: i32) -> &'static str {
     match signal {
+        1 => "SIGHUP",
         2 => "SIGINT",
         4 => "SIGILL",
         5 => "SIGTRAP",
@@ -107,7 +108,7 @@ impl Shell {
             && process::getpgid(0) == Ok(group)
         {
             if let Err(error) = process::ignore_sigint(true) {
-                eprintln!("sh: preparing the console ({error})");
+                eprintln!("sh: preparing the terminal ({error})");
                 self.status = 1;
                 return;
             }

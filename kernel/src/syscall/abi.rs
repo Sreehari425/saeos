@@ -168,14 +168,16 @@ pub const TIOCSPGRP: u64 = 0x5410;
 pub const SAEOS_CONSOLE_RENEW: u64 = 0x5341_4501;
 pub const ECHO: u32 = 0o10;
 pub const TIOCGWINSZ: u64 = 0x5413;
+pub const TIOCGPTN: u64 = 0x8004_5430;
+pub const TIOCSPTLCK: u64 = 0x4004_5431;
 
 /// `sizeof(struct termios)` as the kernel copies it (x86_64).
 pub const TERMIOS_SIZE: usize = 36;
 
-/// The console's settings for `TCGETS`: canonical mode with echo, the
+/// Terminal settings for `TCGETS`: canonical mode with echo, the
 /// editing characters `drivers/tty.rs` implements, CR mapped to NL on
 /// input and NL to CR-NL on output. Echo is configurable.
-pub fn console_termios(echo: bool) -> [u8; TERMIOS_SIZE] {
+pub fn terminal_termios(echo: bool) -> [u8; TERMIOS_SIZE] {
     const ICRNL: u32 = 0o400;
     const OPOST: u32 = 0o1;
     const ONLCR: u32 = 0o4;
@@ -205,7 +207,7 @@ pub fn console_termios(echo: bool) -> [u8; TERMIOS_SIZE] {
 }
 
 /// `struct winsize` for `TIOCGWINSZ`: 25 rows, 80 columns.
-pub fn console_window_size() -> [u8; 8] {
+pub fn terminal_window_size() -> [u8; 8] {
     let mut size = [0u8; 8];
     size[0..2].copy_from_slice(&25u16.to_le_bytes());
     size[2..4].copy_from_slice(&80u16.to_le_bytes());

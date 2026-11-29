@@ -10,6 +10,8 @@
 
 extern crate alloc;
 
+mod pty;
+
 use libsaeos::{
     ARCH_GET_FS, ARCH_SET_FS, Args, MAP_FIXED, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, PROT_EXEC,
     PROT_READ, PROT_WRITE, TIOCGWINSZ, WNOHANG, arch_prctl, brk, chdir, close, dup2, entry, execve,
@@ -51,6 +53,7 @@ fn main(args: Args) -> i32 {
             )
         }
         Some(b"tty") => tty(),
+        Some(b"pty") => return pty::run(),
         Some(b"shell") => shell(),
         Some(b"sound") => sound(),
         Some(b"fb") => fb(args.get(2)),
@@ -146,6 +149,14 @@ fn foreground(action: Option<&[u8]>) -> ! {
         },
         Some(b"read") => {
             read(0, &mut [0; 16]);
+        }
+        Some(b"pty-peer") => {
+            let mut input = [0; 10];
+            if read(0, &mut input) != 10 || &input != b"peer-data\n" {
+                fail(145, b"PTY peer input");
+            }
+            say(b"peer read OK\n");
+            exit(0)
         }
         _ => {}
     }

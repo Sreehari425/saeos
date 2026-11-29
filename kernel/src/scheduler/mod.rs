@@ -29,7 +29,9 @@ pub use lifecycle::{
     WaitError, collect_child_status, exit_current, register_child_waiter, release_reaped_spaces,
     spawn_forked, spawn_in_new_process, spawn_kernel_task, wait_child, wait_for_child,
 };
-pub use lifecycle::{current_job, exit_if_sigint_pending, interrupt_group, sigint_pending};
+pub use lifecycle::{
+    current_job, exit_if_termination_pending, hangup_terminal, interrupt_group, termination_pending,
+};
 #[cfg(feature = "scheduler-selftest")]
 pub use selftest::{selftest_passed, start_selftest};
 pub use wait::exit;
@@ -50,6 +52,7 @@ pub const BOOT_TEST_WAIT_ID: u64 = 3;
 pub const CHILD_WAIT_ID: u64 = 4;
 pub const SOUND_WAIT_ID: u64 = 5;
 pub const CONSOLE_INTERRUPT_WAIT_ID: u64 = 6;
+pub const PTY_IO_WAIT_ID: u64 = 7;
 
 /// The reaper sleeps here; `exit_current` wakes it.
 pub static REAPER_WAIT: IrqSpinMutex<WaitQueue> = IrqSpinMutex::new(WaitQueue::new(REAPER_WAIT_ID));

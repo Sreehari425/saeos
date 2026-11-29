@@ -1016,20 +1016,20 @@ fn termios_echo_control_flushes_typeahead_without_echoing_it() {
     assert_eq!(world.call(READ, &[console, BASE + 100, 256]), 4);
     assert_eq!(device.take_output(), b"sae\n");
 
-    let off = world.put(400, &abi::console_termios(false));
+    let off = world.put(400, &abi::terminal_termios(false));
     assert_eq!(world.call(IOCTL, &[console, abi::TCSETSF, off]), 0);
     assert_eq!(world.call(READ, &[console, BASE + 100, 256]), 0);
     assert_eq!(world.call(IOCTL, &[console, abi::TCGETS, BASE + 500]), 0);
     assert_eq!(
         world.user(500, abi::TERMIOS_SIZE),
-        abi::console_termios(false)
+        abi::terminal_termios(false)
     );
     device.feed_input(b"testx\x7f\n");
     assert_eq!(world.call(READ, &[console, BASE + 100, 256]), 5);
     assert_eq!(world.user(100, 5), b"test\n");
     assert!(device.take_output().is_empty());
 
-    let on = world.put(400, &abi::console_termios(true));
+    let on = world.put(400, &abi::terminal_termios(true));
     device.feed_input(b"kept\n");
     assert_eq!(world.call(IOCTL, &[console, abi::TCSETS, on]), 0);
     assert_eq!(world.call(READ, &[console, BASE + 100, 256]), 5);

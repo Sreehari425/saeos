@@ -323,7 +323,7 @@ impl Vfs {
             InodeKind::CharDevice => {}
             InodeKind::Socket => return Err(Errno::EOPNOTSUPP),
         }
-        let session = inode.open(flags)?;
+        let session = inode.open(flags, credentials)?;
         files.insert(OpenFile::from_open(inode, session, flags))
     }
 
@@ -339,9 +339,9 @@ impl Vfs {
         if file.inode.kind() == InodeKind::Directory {
             return Err(Errno::EISDIR);
         }
-        if file.inode.is_terminal() {
-            // A blocking terminal read must not hold an offset lock shared
-            // with stdout and stderr when all three refer to the same file.
+        if file.inode.is_stream() {
+            // A blocking stream read must leave writes through duplicate
+            // descriptors free to run, including terminal stdin and stdout.
             return file.inode.read_at(0, buf);
         }
         let mut offset = file.offset.lock();
@@ -355,7 +355,7 @@ impl Vfs {
         if !file.flags.contains(OpenFlags::WRITE) {
             return Err(Errno::EBADF);
         }
-        if file.inode.kind() == InodeKind::Socket || file.inode.is_terminal() {
+        if file.inode.kind() == InodeKind::Socket || file.inode.is_stream() {
             return file.inode.write_at(0, buf);
         }
         let mut offset = file.offset.lock();

@@ -20,6 +20,7 @@ pub mod numbers;
 pub mod time;
 
 use crate::fs::credentials::{CredentialChange, Credentials, MAX_GROUPS};
+use crate::fs::terminal::Terminal;
 use crate::fs::vfs::Vfs;
 use crate::fs::{Errno, FileTable};
 use crate::process::Job;
@@ -390,11 +391,9 @@ fn sigaction<M: UserMemory>(
     Ok(0)
 }
 
-/// `ioctl(fd, request, arg)`. On the console: the terminal queries a libc
-/// needs (`isatty` uses TIOCGWINSZ). On other files: requests that fill in
-/// a struct (`/dev/fb0`'s), then requests whose argument is one `int`
-/// (`/dev/dsp`'s), copied in and out as the request encodes; the inode
-/// decides, `ENOTTY` if it has none.
+/// `ioctl(fd, request, arg)`. Terminal and PTY requests use their own ABI.
+/// Other files handle a struct output (fbdev) or one `int` (OSS), copied
+/// according to the request encoding.
 fn ioctl<M: UserMemory>(
     context: &Context<M>,
     fd_value: u64,
@@ -402,57 +401,30 @@ fn ioctl<M: UserMemory>(
     argument: u64,
 ) -> Result<u64, Errno> {
     let file = context.files.get(fd(fd_value)?)?;
-    if let Some(console) = file
-        .inode
-        .as_any()
-        .downcast_ref::<crate::fs::devfs::ConsoleFile>()
-    {
-        console.check_current()?;
+    let inode = file.inode.as_any();
+    if let Some(console) = inode.downcast_ref::<crate::fs::devfs::ConsoleFile>() {
+        if request == abi::SAEOS_CONSOLE_RENEW {
+            console.check_current()?;
+            if context.process.getpid() != 1 || context.process.credentials().uid != 0 {
+                return Err(Errno::EPERM);
+            }
+            console.renew()?;
+            return Ok(0);
+        }
+        return terminal_ioctl(context, console, request, argument);
+    }
+    if let Some(slave) = inode.downcast_ref::<crate::fs::pty::PtySlave>() {
+        return terminal_ioctl(context, slave, request, argument);
+    }
+    if let Some(master) = inode.downcast_ref::<crate::fs::pty::PtyMaster>() {
         match request {
-            abi::TCGETS => context
+            abi::TIOCGPTN => context
                 .memory
-                .write(argument, &abi::console_termios(console.echo()?))?,
-            abi::TCSETS | abi::TCSETSF => {
-                let mut settings = [0; abi::TERMIOS_SIZE];
-                context.memory.read(argument, &mut settings)?;
-                let local_flags = u32::from_le_bytes(settings[12..16].try_into().unwrap());
-                let echo = local_flags & abi::ECHO != 0;
-                if settings != abi::console_termios(echo) {
-                    return Err(Errno::EINVAL);
-                }
-                console.set_echo(echo, request == abi::TCSETSF)?;
-            }
-            abi::TIOCGWINSZ => context
-                .memory
-                .write(argument, &abi::console_window_size())?,
-            abi::TIOCSCTTY if argument == 0 => {
-                console.attach(ProcessId(context.process.getpid()), context.process.job(0)?)?
-            }
-            abi::TIOCSCTTY => return Err(Errno::EPERM),
-            abi::TIOCGPGRP => {
-                let group = console.foreground(context.process.job(0)?)?;
-                context
-                    .memory
-                    .write(argument, &(group.0 as i32).to_le_bytes())?;
-            }
-            abi::TIOCSPGRP => {
+                .write(argument, &master.number().to_le_bytes())?,
+            abi::TIOCSPTLCK => {
                 let mut bytes = [0; 4];
                 context.memory.read(argument, &mut bytes)?;
-                let group = i32::from_le_bytes(bytes);
-                if group <= 0 {
-                    return Err(Errno::EINVAL);
-                }
-                console.set_foreground(
-                    context.process.job(0)?,
-                    ProcessId(group as u64),
-                    |job| context.process.has_group(job),
-                )?;
-            }
-            abi::SAEOS_CONSOLE_RENEW => {
-                if context.process.getpid() != 1 || context.process.credentials().uid != 0 {
-                    return Err(Errno::EPERM);
-                }
-                console.renew()?;
+                master.lock_slave(i32::from_le_bytes(bytes) != 0);
             }
             _ => return Err(Errno::ENOTTY),
         }
@@ -472,6 +444,64 @@ fn ioctl<M: UserMemory>(
     file.inode.ioctl(request, &mut value)?;
     if copies.is_some_and(|copies| copies.copy_out) {
         context.memory.write(argument, &value.to_le_bytes())?;
+    }
+    Ok(0)
+}
+
+fn terminal_ioctl<M: UserMemory>(
+    context: &Context<M>,
+    terminal: &impl Terminal,
+    request: u64,
+    argument: u64,
+) -> Result<u64, Errno> {
+    terminal.with_terminal(|_| Ok(()))?;
+    match request {
+        abi::TCGETS => {
+            context
+                .memory
+                .write(argument, &abi::terminal_termios(terminal.echo()?))?;
+        }
+        abi::TCSETS | abi::TCSETSF => {
+            let mut settings = [0; abi::TERMIOS_SIZE];
+            context.memory.read(argument, &mut settings)?;
+            let local_flags = u32::from_le_bytes(settings[12..16].try_into().unwrap());
+            let echo = local_flags & abi::ECHO != 0;
+            if settings != abi::terminal_termios(echo) {
+                return Err(Errno::EINVAL);
+            }
+            terminal.set_echo(echo, request == abi::TCSETSF)?;
+        }
+        abi::TIOCGWINSZ => context
+            .memory
+            .write(argument, &abi::terminal_window_size())?,
+        abi::TIOCSCTTY if argument == 0 => {
+            let pid = ProcessId(context.process.getpid());
+            let job = context.process.job(0)?;
+            terminal.with_terminal(|state| state.attach(pid, job))?;
+        }
+        abi::TIOCSCTTY => return Err(Errno::EPERM),
+        abi::TIOCGPGRP => {
+            let caller = context.process.job(0)?;
+            let group = terminal.with_terminal(|state| state.foreground(caller))?;
+            context
+                .memory
+                .write(argument, &(group.0 as i32).to_le_bytes())?;
+        }
+        abi::TIOCSPGRP => {
+            let mut bytes = [0; 4];
+            context.memory.read(argument, &mut bytes)?;
+            let group = i32::from_le_bytes(bytes);
+            if group <= 0 {
+                return Err(Errno::EINVAL);
+            }
+            let caller = context.process.job(0)?;
+            terminal.with_terminal(|state| {
+                state.set_foreground(caller, ProcessId(group as u64), |job| {
+                    context.process.has_group(job)
+                })
+            })?;
+        }
+        _ => return Err(Errno::ENOTTY),
     }
     Ok(0)
 }
@@ -708,6 +738,7 @@ mod kernel {
             PROCESSES.lock().set_group(caller, pid, group)?;
             // A parent can move a child that is already blocked in a read.
             crate::scheduler::wake_all(&crate::drivers::keyboard::KEY_WAIT);
+            crate::fs::pty::wake_io();
             Ok(())
         }
 
@@ -926,7 +957,7 @@ mod kernel {
             const NANOS_PER_TICK: u64 = 1_000_000_000 / crate::time::TICK_HZ as u64;
             loop {
                 let now = crate::time::now_ns();
-                if now >= deadline || crate::scheduler::sigint_pending() {
+                if now >= deadline || crate::scheduler::termination_pending().is_some() {
                     return;
                 }
                 let ticks = (deadline - now).div_ceil(NANOS_PER_TICK);
