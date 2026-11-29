@@ -13,7 +13,6 @@ use libsaeos::fs::FileType;
 use libsaeos::io::File;
 use libsaeos::prelude::*;
 use libsaeos::{Args, entry, env, fs, process, raw, session, time, tty};
-use zeroize::Zeroizing;
 
 entry!(main);
 
@@ -119,8 +118,8 @@ fn password_login(prepared: bool) -> core::result::Result<(), LoginError> {
     // This scope wipes the input buffer before a successful exec can replace
     // the process and bypass Rust destructors.
     let verified = {
-        let mut buffer = Zeroizing::new([0; INPUT_CAPACITY]);
-        let secret = read_password(&mut buffer)
+        let mut buffer = password::SecretArray([0; INPUT_CAPACITY]);
+        let secret = read_password(&mut buffer.0)
             .map_err(|error| match error {
                 Errno::EINTR => LoginError::Rejected,
                 _ => LoginError::Setup(format!("cannot read password ({error})")),
