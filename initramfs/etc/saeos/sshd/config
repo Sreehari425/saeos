@@ -1,0 +1,5 @@
+# QEMU user-mode network
+listen 10.0.2.15:22
+allow_from 10.0.2.2/32
+worker _sshd
+allow sae publickey,password

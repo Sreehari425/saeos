@@ -13,6 +13,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 pub struct OpenFlags(u32);
 
 impl OpenFlags {
+    pub(crate) const NONE: Self = Self(0);
     pub const READ: Self = Self(1 << 0);
     pub const WRITE: Self = Self(1 << 1);
     pub const READ_WRITE: Self = Self(Self::READ.0 | Self::WRITE.0);
@@ -142,6 +143,24 @@ impl FileTable {
             file,
             close_on_exec,
         })
+    }
+
+    pub(crate) fn insert_pair(&self, files: [Arc<OpenFile>; 2]) -> FsResult<[Fd; 2]> {
+        let mut slots = self.slots.lock();
+        let mut free = (0..MAX_FDS).filter(|&i| slots.get(i).is_none_or(Option::is_none));
+        let first = free.next().ok_or(Errno::EMFILE)?;
+        let second = free.next().ok_or(Errno::EMFILE)?;
+        if second >= slots.len() {
+            slots.resize(second + 1, None);
+        }
+        for (index, file) in [first, second].into_iter().zip(files) {
+            let close_on_exec = file.flags.contains(OpenFlags::CLOEXEC);
+            slots[index] = Some(Descriptor {
+                file,
+                close_on_exec,
+            });
+        }
+        Ok([first as Fd, second as Fd])
     }
 
     fn insert_descriptor(&self, descriptor: Descriptor) -> FsResult<Fd> {

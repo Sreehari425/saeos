@@ -8,6 +8,7 @@ make fmt-check     # Check formatting
 make clippy        # Run Clippy with warnings denied
 make test          # All tests below plus the fault tests, on BIOS and UEFI
 make user-test     # Ring-3 tests: a test program runs as init (PID 1)
+make ssh-test      # Stock OpenSSH against provisioned BIOS and UEFI guests
 make sound-test    # Play tones on AC'97 and HD Audio cards and check QEMU's recording
 make net-test      # BIOS and UEFI IPv4, DHCP, and ping timeout checks
 make net-peer-test # Also verify hostname ping against a private DNS fixture

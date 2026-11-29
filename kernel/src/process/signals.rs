@@ -2,9 +2,10 @@
 
 pub const SIGHUP: i32 = 1;
 pub const SIGINT: i32 = 2;
+pub const SIGKILL: i32 = 9;
 pub const SIGWINCH: i32 = 28;
 pub const SA_RESTORER: u64 = 0x0400_0000;
-const SUPPORTED: u64 = bit(SIGHUP) | bit(SIGINT) | bit(SIGWINCH);
+const SUPPORTED: u64 = bit(SIGHUP) | bit(SIGINT) | bit(SIGWINCH) | bit(SIGKILL);
 
 const fn bit(signal: i32) -> u64 {
     1 << (signal - 1)
@@ -46,6 +47,9 @@ impl Signals {
     }
 
     pub fn action(&self, signal: i32) -> SignalAction {
+        if signal == SIGKILL {
+            return SignalAction::default();
+        }
         self.actions[Self::index(signal)]
     }
 

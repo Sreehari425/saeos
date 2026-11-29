@@ -62,7 +62,7 @@ mod libsaeos_tests;
 #[cfg(test)]
 mod msi_tests;
 #[cfg(test)]
-#[path = "../../../userspace/login/src/password.rs"]
+#[path = "../../../userspace/libsaeos/src/password.rs"]
 mod password;
 #[path = "../../../kernel/src/drivers/pci/mod.rs"]
 pub mod pci;
@@ -78,6 +78,16 @@ mod sh_tests;
 pub mod sound;
 #[cfg(test)]
 mod sound_tests;
+#[cfg(test)]
+#[path = "../../../userspace/sshd/src/crypto.rs"]
+mod ssh_crypto;
+#[cfg(test)]
+#[path = "../../../userspace/sshd/src/privilege.rs"]
+mod ssh_privilege;
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../../../userspace/sshd/src/wire.rs"]
+mod ssh_wire;
 #[path = "../../../kernel/src/syscall/mod.rs"]
 pub mod syscall;
 #[cfg(test)]
@@ -135,3 +145,19 @@ mod random;
 #[cfg(test)]
 #[path = "../../../kernel/src/drivers/virtio_rng.rs"]
 mod virtio_rng;
+
+#[cfg(test)]
+#[test]
+fn ssh_user_signature_cannot_replay_across_sessions() {
+    let signing = ssh_crypto::SigningKey::new(&[21; 32]);
+    let key = ssh_wire::key_blob(&signing.public);
+    let original = ssh_wire::signed_user_request(&[42; 32], b"sae", &key);
+    let signed = signing.sign(&original);
+    assert!(ssh_crypto::verify(&signing.public, &original, &signed));
+    for request in [
+        ssh_wire::signed_user_request(&[88; 32], b"sae", &key),
+        ssh_wire::signed_user_request(&[42; 32], b"other", &key),
+    ] {
+        assert!(!ssh_crypto::verify(&signing.public, &request, &signed));
+    }
+}

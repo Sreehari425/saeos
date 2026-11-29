@@ -5,14 +5,12 @@
 
 extern crate alloc;
 
-mod password;
-
 use libsaeos::accounts::{Account, Accounts};
 use libsaeos::errno::check;
 use libsaeos::fs::FileType;
 use libsaeos::io::File;
 use libsaeos::prelude::*;
-use libsaeos::{Args, entry, env, fs, process, raw, session, time, tty};
+use libsaeos::{Args, entry, env, fs, password, process, raw, session, time, tty};
 
 entry!(main);
 

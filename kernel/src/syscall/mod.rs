@@ -57,6 +57,9 @@ pub trait ProcessOps {
     fn signal_action(&self, signal: i32) -> SignalAction;
     fn set_signal_action(&self, signal: i32, action: SignalAction);
     fn signal_mask(&self) -> u64;
+    fn terminate_child(&self, _pid: u64) -> Result<(), Errno> {
+        Err(Errno::EOPNOTSUPP)
+    }
     fn set_signal_mask(&self, mask: u64);
     fn credentials(&self) -> Credentials;
     fn change_credentials(&self, change: CredentialChange) -> Result<(), Errno>;
@@ -145,6 +148,7 @@ pub fn dispatch<M: UserMemory>(context: &Context<M>, number: u64, args: [u64; 6]
             Ok(0)
         }),
         POLL => descriptor::poll(context, a0, a1, a2 as i32),
+        PIPE2 => descriptor::pipe2(context, a0, a1),
         FCNTL => descriptor::fcntl(context, a0, a1, a2),
         LSEEK => lseek(context, a0, a1, a2),
         MMAP => memory::mmap(context, a0, a1, a2, a3, a4, a5),
@@ -195,6 +199,10 @@ pub fn dispatch<M: UserMemory>(context: &Context<M>, number: u64, args: [u64; 6]
         CHDIR => chdir(context, a0),
         EXIT | EXIT_GROUP => return Outcome::Exit((a0 & 0xff) as i32),
         WAIT4 => wait4(context, a0, a1, a2, a3),
+        KILL if a0 > 0 && a0 <= i32::MAX as u64 && a1 == 9 => {
+            context.process.terminate_child(a0).map(|()| 0)
+        }
+        KILL => Err(Errno::EINVAL),
         RENAME => path(context, a0)
             .and_then(|old| Ok((old, path(context, a1)?)))
             .and_then(|(old, new)| {
@@ -757,6 +765,10 @@ mod kernel {
                 .expect("current process exists")
                 .signals
                 .set_action(signal, action);
+        }
+
+        fn terminate_child(&self, pid: u64) -> Result<(), Errno> {
+            crate::scheduler::terminate_child(process_id(0)?, ProcessId(pid))
         }
 
         fn signal_mask(&self) -> u64 {

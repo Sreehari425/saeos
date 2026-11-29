@@ -125,3 +125,81 @@ is optional for local traffic. `net.dns=10.0.2.3` overrides DHCP DNS and
 accepts up to two comma-separated IPv4 addresses. With no configured
 resolver, use a numeric destination. The first driver targets the
 emulated 82540EM device.
+
+
+## SSH development images
+
+Normal boot leaves SSH disabled. To try it from the Linux host running QEMU,
+set the password for the SaeOS account `sae` and start the VM.
+
+```sh
+make prep-sshd
+make run-sshd
+```
+
+The setup asks for the new password in the Linux terminal with echo disabled.
+It saves the Argon2id hash and per-VM keys under `target/ssh-dev`. Rerun
+`make prep-sshd` to change the password. The same credential works for SaeOS
+console login. The host's Linux account keeps its own credentials.
+
+`make run-sshd` forwards host `127.0.0.1:2222` to guest port `22` on the QEMU
+user network. PID 1 supervises the service alongside getty. Once the guest
+prints `sshd: listening`, use a second terminal on the Linux host and enter
+the password you chose during setup.
+
+```sh
+ssh -F target/ssh-dev/ssh_config saeos
+```
+
+Use `make run-debug SSHD=true` or `make run-uefi-debug SSHD=true` for the
+same setup with the regular debug runner options. The `saeos.sshd=on` boot
+flag also selects the private image with either debug target. SSH needs the
+e1000 network driver and a guest entropy source. Image provisioning uses
+host OpenSSH and the `argon2` CLI. The BIOS and UEFI fixture
+`make ssh-test KVM=false` uses temporary credentials and localhost forwards.
+
+For manual provisioning, put the credentials in a private initramfs overlay.
+Keep the overlay out of source control and the Nix store, and restrict
+access to the image itself.
+
+- Put an unencrypted Ed25519 host key at `/etc/saeos/sshd/host_ed25519_key` with
+  owner `0:0` and mode `0600`. Generate it on the host with
+  `ssh-keygen -t ed25519 -N '' -f host_ed25519_key`. Keep the same private key
+  when rebuilding a given VM and use `host_ed25519_key.pub` to pin its identity
+  in the client's known-hosts file.
+- Give `/etc/saeos/sshd/config`, the policy directories, and
+  `/etc/saeos/sshd/authorized_keys/<account>` root ownership and no group or
+  other write bits. Each authorized-keys line takes a plain OpenSSH Ed25519
+  public key with an optional comment. The stock image defines the locked
+  `_sshd` worker account and group in `/etc/passwd` and `/etc/group`.
+- An `allow` row accepts `publickey`, `password`, or `publickey,password`.
+  Password logins use the same `/etc/shadow` as console login. Use the Argon2id
+  profile described above to replace the demo shadow for every SSH-enabled
+  image that uses passwords. Root and the worker account cannot log in over SSH.
+
+The stock image includes this policy for QEMU's user-mode network.
+
+```text
+listen 10.0.2.15:22
+allow_from 10.0.2.2/32
+worker _sshd
+allow sae publickey,password
+```
+
+With QEMU host forwarding `hostfwd=tcp:127.0.0.1:2222-:22`, connect from the
+host using a client with strict key exchange support, such as OpenSSH 9.6
+or later.
+
+```sh
+printf '[127.0.0.1]:2222 %s\n' "$(cat host_ed25519_key.pub)" > saeos-known-hosts
+ssh -p 2222 -o UserKnownHostsFile=saeos-known-hosts \
+  -o StrictHostKeyChecking=yes -i client_key sae@127.0.0.1
+```
+
+Use `-o PreferredAuthentications=password` for password login. Interactive
+PTY sessions support terminal resize and shell exit status.
+
+A private LAN pilot requires independent review of the in-tree cryptography,
+transport, and broker boundary. Use a unique host key and replacement system
+passwords, bind to the guest's pilot IPv4 address, and set `allow_from` to the
+pilot subnet.

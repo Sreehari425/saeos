@@ -103,7 +103,7 @@ fn digest_matches(candidate: &[u8; TAG_BYTES], expected: &[u8; TAG_BYTES]) -> bo
     core::hint::black_box(difference) == 0
 }
 
-pub(crate) fn verify(record: Option<&str>, password: &[u8]) -> bool {
+pub fn verify(record: Option<&str>, password: &[u8]) -> bool {
     let record = record.and_then(Record::parse);
     let usable = record.is_some();
     let record =

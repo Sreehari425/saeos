@@ -188,6 +188,30 @@ pub fn hangup_terminal(job: crate::process::Job) {
     wake_signaled(&tasks);
 }
 
+pub fn terminate_child(caller: ProcessId, pid: ProcessId) -> Result<(), crate::fs::Errno> {
+    use crate::fs::Errno;
+    use crate::process::signals::SIGKILL;
+
+    let tasks = {
+        let mut processes = PROCESSES.lock();
+        let uid = processes
+            .process(caller)
+            .ok_or(Errno::ESRCH)?
+            .credentials
+            .uid;
+        let child = processes.process_mut(pid).ok_or(Errno::ESRCH)?;
+        if child.parent != Some(caller) || (uid != 0 && uid != child.credentials.uid) {
+            return Err(Errno::EPERM);
+        }
+        if child.exit_status.is_some() || !child.signals.queue(SIGKILL) {
+            return Ok(());
+        }
+        child.threads.clone()
+    };
+    wake_signaled(&tasks);
+    Ok(())
+}
+
 fn wake_signaled(tasks: &[TaskId]) {
     if tasks.is_empty() {
         return;

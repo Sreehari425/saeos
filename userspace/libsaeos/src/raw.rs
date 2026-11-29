@@ -36,6 +36,7 @@ pub mod nr {
     pub const FORK: u64 = 57;
     pub const EXECVE: u64 = 59;
     pub const WAIT4: u64 = 61;
+    pub const KILL: u64 = 62;
     pub const FCNTL: u64 = 72;
     pub const GETCWD: u64 = 79;
     pub const CHDIR: u64 = 80;
@@ -65,6 +66,7 @@ pub mod nr {
     pub const EXIT: u64 = 60;
     pub const EXIT_GROUP: u64 = 231;
     pub const ACCEPT4: u64 = 288;
+    pub const PIPE2: u64 = 293;
     pub const CLOSE_RANGE: u64 = 436;
 }
 

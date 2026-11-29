@@ -9,8 +9,8 @@ mod secret;
 #[path = "password/verifier.rs"]
 mod verifier;
 
-pub(crate) use secret::SecretArray;
-pub(crate) use verifier::verify;
+pub use secret::SecretArray;
+pub use verifier::verify;
 
 // Run the same work when an account has no usable record. A match with
 // this dummy hash can never authorize a login.

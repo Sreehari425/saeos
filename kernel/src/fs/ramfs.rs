@@ -350,7 +350,9 @@ impl Inode for RamDir {
                 RamDir::new(&self.shared, self.this.clone(), permissions, mtime_ns)
             }
             // Device nodes live in devfs.
-            InodeKind::CharDevice | InodeKind::Socket => return Err(Errno::EINVAL),
+            InodeKind::CharDevice | InodeKind::Socket | InodeKind::Pipe => {
+                return Err(Errno::EINVAL);
+            }
         };
         entries.insert(name.to_string(), inode.clone());
         self.mtime_ns.store(mtime_ns, Ordering::Relaxed);

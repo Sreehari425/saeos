@@ -44,6 +44,14 @@ impl Termios {
         Ok(Self(bytes))
     }
 
+    pub fn input_flags(&self) -> u32 {
+        u32::from_le_bytes(self.0[0..4].try_into().unwrap())
+    }
+
+    pub fn output_flags(&self) -> u32 {
+        u32::from_le_bytes(self.0[4..8].try_into().unwrap())
+    }
+
     pub fn local_flags(&self) -> u32 {
         u32::from_le_bytes(self.0[12..16].try_into().unwrap())
     }

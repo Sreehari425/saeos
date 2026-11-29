@@ -179,7 +179,31 @@ fn load_services<'a>(config: &'a str, available: &[&str]) -> Vec<Service<'a>> {
     services
 }
 
-fn child_exited(services: &mut [Service<'_>], pid: u64) {
+struct SshService {
+    child: Option<u64>,
+    next_launch: u64,
+}
+
+impl SshService {
+    fn start(&mut self, now: u64) {
+        self.next_launch = now.saturating_add(time::NANOS_PER_SECOND);
+        match process::fork() {
+            Ok(Fork::Child) => {
+                let error = process::exec_inherit("/bin/sshd", &["sshd"]);
+                eprintln!("init: cannot start sshd ({error})");
+                process::exit(1);
+            }
+            Ok(Fork::Parent(pid)) => self.child = Some(pid),
+            Err(error) => eprintln!("init: cannot fork sshd ({error})"),
+        }
+    }
+}
+
+fn child_exited(services: &mut [Service<'_>], ssh: &mut Option<SshService>, pid: u64) {
+    if let Some(ssh) = ssh.as_mut().filter(|ssh| ssh.child == Some(pid)) {
+        ssh.child = None;
+    }
+
     if let Some(service) = services
         .iter_mut()
         .find(|service| service.child == Some(pid))
@@ -188,10 +212,10 @@ fn child_exited(services: &mut [Service<'_>], pid: u64) {
     }
 }
 
-fn supervise(services: &mut [Service<'_>]) -> ! {
+fn supervise(services: &mut [Service<'_>], mut ssh: Option<SshService>) -> ! {
     loop {
         while let Ok(Some((pid, _))) = process::try_wait(None) {
-            child_exited(services, pid);
+            child_exited(services, &mut ssh, pid);
         }
 
         for service in services
@@ -207,10 +231,22 @@ fn supervise(services: &mut [Service<'_>]) -> ! {
             }
         }
 
+        let now = time::now();
+        if let Some(ssh) = ssh
+            .as_mut()
+            .filter(|ssh| ssh.child.is_none() && now >= ssh.next_launch)
+        {
+            ssh.start(now);
+        }
         if let Some(deadline) = services
             .iter()
             .filter(|service| service.child.is_none())
             .map(|service| service.next_launch)
+            .chain(
+                ssh.as_ref()
+                    .filter(|ssh| ssh.child.is_none())
+                    .map(|ssh| ssh.next_launch),
+            )
             .min()
         {
             // Poll while a restart is scheduled so another child's exit
@@ -218,7 +254,7 @@ fn supervise(services: &mut [Service<'_>]) -> ! {
             time::sleep_until(deadline.min(time::now().saturating_add(50_000_000)));
         } else {
             match process::wait(None) {
-                Ok((pid, _)) => child_exited(services, pid),
+                Ok((pid, _)) => child_exited(services, &mut ssh, pid),
                 Err(error) => {
                     if !services.is_empty() {
                         eprintln!("init: waiting for getty ({error})");
@@ -251,5 +287,14 @@ fn main(_args: Args) -> i32 {
             }
         }
     };
-    supervise(&mut load_services(&config, &available))
+    let ssh = fs::read_to_string("/proc/cmdline")
+        .is_ok_and(|line| {
+            line.split_ascii_whitespace()
+                .any(|word| word == "saeos.sshd=on")
+        })
+        .then_some(SshService {
+            child: None,
+            next_launch: 0,
+        });
+    supervise(&mut load_services(&config, &available), ssh)
 }

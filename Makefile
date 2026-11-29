@@ -41,6 +41,14 @@ INITRAMFS_IMAGE := target/initramfs.cpio
 INITRAMFS_TEST_IMAGE := target/initramfs-test.cpio
 CMDLINE ?=
 BOOT_ENV = INITRAMFS=$(INITRAMFS_IMAGE) CMDLINE='$(CMDLINE)'
+SSH_DEV_DIR := target/ssh-dev
+SSHD ?= false
+DEBUG_SSH = $(or $(filter true,$(SSHD)),$(filter saeos.sshd=on,$(CMDLINE)))
+DEBUG_CMDLINE = $(if $(DEBUG_SSH),$(if $(filter saeos.sshd=on,$(CMDLINE)),$(CMDLINE),saeos.sshd=on $(CMDLINE)),$(CMDLINE))
+DEBUG_INITRAMFS = $(if $(DEBUG_SSH),ssh-dev-image,initramfs)
+DEBUG_BOOT_ENV = INITRAMFS='$(if $(DEBUG_SSH),$(SSH_DEV_DIR)/initramfs.cpio,$(INITRAMFS_IMAGE))' CMDLINE='$(DEBUG_CMDLINE)'
+DEBUG_RUNNER = $(if $(DEBUG_SSH),bash ./scripts/run-qemu-ssh.sh)
+DEBUG_CPU = $(if $(DEBUG_SSH),$(if $(filter -cpu,$(QEMU_ARGS)),,-cpu $(if $(filter true,$(KVM)),host,max)))
 
 # Fixed feature sets for the automated QEMU tests, independent of .config.
 TEST_FEATURES := serial,apic,apic-timer,pit,tsc,keyboard,ac97,hda,bochs-vbe,procfs,kernel-shell
@@ -58,7 +66,7 @@ BIOS_TEST_IMAGE := ./scripts/runner-bios-x86_64.sh target/$(BIOS_TARGET)/debug/$
 UEFI_TEST_IMAGE := ./scripts/runner-uefi-x86_64.sh target/$(UEFI_TARGET)/debug/$(KERNEL).efi $(ACCEL_ARGS)
 
 .PHONY: check-std-lock userspace initramfs initramfs-test all bios uefi asm asm-bios asm-uefi run run-uefi run-debug run-uefi-debug debug debug-uefi gdb gdb-uefi symbolize check menuconfig defconfig tinyconfig olddefconfig savedefconfig
-.PHONY: net-test net-peer-test tcp-test rng-test
+.PHONY: net-test net-peer-test tcp-test prep-sshd run-sshd ssh-dev-image ssh-test rng-test
 .PHONY: headers_check headers_install clean distclean mrproper nix-gc fmt-check clippy host-test kani kani-mapping verus-check lean-check verify mm-test miri mm-stress mm-stress-uefi mm-guard-test fault-test panic-lock-test boot-test user-test sound-test fb-test badapple-test badapple-data iso iso-test test help
 
 all: bios
@@ -67,9 +75,9 @@ all: bios
 # static, SSE, linked with userspace/user.ld) with core and alloc built from
 # source; installed by initramfs.toml. Each must be a static executable
 # whose entry point is in its executable segment.
-USER_PROGRAMS := hello usertest init getty login sh coreutils
+USER_PROGRAMS := hello usertest init getty login sh sshd coreutils
 # The executables they produce (checked, and installed by initramfs.toml).
-USER_BINARIES := hello usertest init getty login sh ls cat echo mkdir rm mv stat id true false lspci sleep play fbinfo fbtest badapple ping ip curl
+USER_BINARIES := hello usertest init getty login sh sshd ls cat echo mkdir rm mv stat id true false lspci sleep play fbinfo fbtest badapple ping ip curl
 USER_TARGET := userspace/x86_64-saeos.json
 USER_BUILD = cargo build --release -Zjson-target-spec \
 	-Zbuild-std=core,alloc -Zbuild-std-features=compiler-builtins-mem \
@@ -90,6 +98,15 @@ initramfs-test: userspace
 	./scripts/make-test-tone.py target/test-tone.wav
 	./scripts/make-test-clip.py target
 	$(MKINITRAMFS) build initramfs.toml -o $(INITRAMFS_TEST_IMAGE) --test-fixtures
+
+ssh-dev-image: initramfs
+	python3 ./scripts/ssh_image.py "$(INITRAMFS_IMAGE)" "$(SSH_DEV_DIR)"
+
+prep-sshd: initramfs
+	python3 ./scripts/ssh_image.py --set-password "$(INITRAMFS_IMAGE)" "$(SSH_DEV_DIR)"
+
+run-sshd:
+	$(MAKE) run-debug SSHD=true
 
 bios: olddefconfig
 	nix build path:.#bios
@@ -119,13 +136,13 @@ run: olddefconfig
 run-uefi: olddefconfig
 	CMDLINE='$(CMDLINE)' nix run path:.#uefi -- -m $(RUN_MEM) $(ACCEL_ARGS) $(QEMU_ARGS) $(SOUND_ARGS)
 
-run-debug: olddefconfig initramfs
+run-debug: olddefconfig $(DEBUG_INITRAMFS)
 	cargo build -p $(KERNEL) --target $(BIOS_TARGET) $(FEATURE_ARGS)
-	$(BOOT_ENV) ./scripts/runner-bios-x86_64.sh target/$(BIOS_TARGET)/debug/$(KERNEL) -m $(RUN_MEM) $(ACCEL_ARGS) $(QEMU_ARGS) $(SOUND_ARGS)
+	$(DEBUG_BOOT_ENV) $(DEBUG_RUNNER) ./scripts/runner-bios-x86_64.sh target/$(BIOS_TARGET)/debug/$(KERNEL) -m $(RUN_MEM) $(ACCEL_ARGS) $(DEBUG_CPU) $(QEMU_ARGS) $(SOUND_ARGS)
 
-run-uefi-debug: olddefconfig initramfs
+run-uefi-debug: olddefconfig $(DEBUG_INITRAMFS)
 	cargo build -p $(KERNEL) --target $(UEFI_TARGET) $(FEATURE_ARGS)
-	$(BOOT_ENV) ./scripts/runner-uefi-x86_64.sh target/$(UEFI_TARGET)/debug/$(KERNEL).efi -m $(RUN_MEM) $(ACCEL_ARGS) $(QEMU_ARGS) $(SOUND_ARGS)
+	$(DEBUG_BOOT_ENV) $(DEBUG_RUNNER) ./scripts/runner-uefi-x86_64.sh target/$(UEFI_TARGET)/debug/$(KERNEL).efi -m $(RUN_MEM) $(ACCEL_ARGS) $(DEBUG_CPU) $(QEMU_ARGS) $(SOUND_ARGS)
 
 # Start QEMU halted with a GDB stub on :1234, then attach with `make gdb`
 # (or `make gdb-uefi`) from a second terminal.
@@ -201,7 +218,7 @@ miri:
 
 # Host tests plus every QEMU test on both boot paths; each run ends with the
 # kernel's own verdict through isa-debug-exit.
-test: host-test miri boot-test user-test net-peer-test tcp-test rng-test sound-test fb-test badapple-test iso-test mm-guard-test fault-test panic-lock-test
+test: host-test miri boot-test user-test net-peer-test tcp-test ssh-test rng-test sound-test fb-test badapple-test iso-test mm-guard-test fault-test panic-lock-test
 
 # Each target boots twice: on QEMU's default CPU, and with -cpu max, where
 # SMEP/SMAP exist and the user-memory test checks they are enforced.
@@ -301,6 +318,12 @@ tcp-test: initramfs-test
 	$(call tcp_test,$(BIOS_TEST_IMAGE))
 	cargo build -p $(KERNEL) --target $(UEFI_TARGET) --features $(UEFI_TEST_FEATURES),user-test,e1000
 	$(call tcp_test,$(UEFI_TEST_IMAGE))
+
+ssh-test: initramfs-test
+	cargo build -p $(KERNEL) --target $(BIOS_TARGET) --features $(BIOS_TEST_FEATURES),user-test,e1000
+	INITRAMFS=$(INITRAMFS_TEST_IMAGE) python3 ./scripts/ssh-test.py $(BIOS_TEST_IMAGE)
+	cargo build -p $(KERNEL) --target $(UEFI_TARGET) --features $(UEFI_TEST_FEATURES),user-test,e1000
+	INITRAMFS=$(INITRAMFS_TEST_IMAGE) python3 ./scripts/ssh-test.py $(UEFI_TEST_IMAGE)
 
 RNG_NO_CPU := -cpu max$(COMMA)-rdrand
 RNG_VIRTIO := $(RNG_NO_CPU) -object rng-random$(COMMA)id=hostrng$(COMMA)filename=/dev/urandom -device virtio-rng-pci$(COMMA)rng=hostrng$(COMMA)disable-legacy=on
@@ -491,9 +514,10 @@ help:
 	    '      QEMU_ARGS="-cpu max -nic user,model=e1000" SOUND=pipewire SOUND_CARD=hda' \
 	    '    With KVM and host RDRAND, use KVM=true and -cpu host.'
 	@echo "  userspace initramfs initramfs-test (from initramfs.toml)"
+	@echo "  prep-sshd sets the SaeOS development password; run-sshd starts QEMU with host SSH"
 	@echo "  iso: target/saeos.iso for BIOS and UEFI, CD or USB stick (CMDLINE built in)"
 	@echo "  menuconfig defconfig tinyconfig olddefconfig savedefconfig"
-	@echo "  test boot-test user-test net-test net-peer-test tcp-test rng-test sound-test fb-test badapple-test iso-test host-test miri mm-stress mm-stress-uefi mm-guard-test fault-test panic-lock-test"
+	@echo "  test boot-test user-test net-test net-peer-test tcp-test ssh-test rng-test sound-test fb-test badapple-test iso-test host-test miri mm-stress mm-stress-uefi mm-guard-test fault-test panic-lock-test"
 	@echo "  kani-mapping (bounded Kani checks of the production mapping planner)"
 	@echo "  verify (kani + verus-check + lean-check); each proof tool is optional"
 	@echo "  fmt-check clippy"

@@ -29,6 +29,13 @@ impl PollFd {
     }
 }
 
+/// Create a pipe and return its read and write descriptors.
+pub fn pipe(flags: u32) -> Result<[u32; 2]> {
+    let mut ends = [0u32; 2];
+    check(unsafe { raw::syscall3(raw::nr::PIPE2, ends.as_mut_ptr() as u64, flags.into(), 0) })?;
+    Ok(ends)
+}
+
 pub fn poll(entries: &mut [PollFd], timeout_ms: i32) -> Result<usize> {
     check(unsafe {
         raw::syscall3(

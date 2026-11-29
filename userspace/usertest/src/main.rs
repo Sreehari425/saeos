@@ -11,6 +11,7 @@
 extern crate alloc;
 
 mod pty;
+mod ssh;
 mod tcp_pty;
 mod terminal_io;
 
@@ -56,6 +57,8 @@ fn main(args: Args) -> i32 {
         }
         Some(b"tty") => tty(),
         Some(b"pty") => return pty::run(),
+        Some(b"ssh-window") => return ssh::run(true),
+        Some(b"ssh-relay") => return ssh::run(false),
         Some(b"terminal-io") => return terminal_io::run(),
         Some(b"check-exec-fds") => return terminal_io::check_exec_fds(&args),
         Some(b"shell") => shell(),

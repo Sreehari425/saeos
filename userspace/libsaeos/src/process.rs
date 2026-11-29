@@ -84,6 +84,11 @@ impl ExitStatus {
     }
 }
 
+/// End a direct child without letting it mask or catch the signal.
+pub fn terminate_child(pid: u64) -> Result<()> {
+    check(unsafe { raw::syscall3(raw::nr::KILL, pid, 9, 0) }).map(|_| ())
+}
+
 /// Wait for `pid` (or any child) to end.
 pub fn wait(pid: Option<u64>) -> Result<(u64, ExitStatus)> {
     let mut status = 0;

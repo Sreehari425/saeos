@@ -62,6 +62,7 @@ fn file_type(kind: InodeKind) -> u32 {
         InodeKind::Directory => S_IFDIR,
         InodeKind::CharDevice => S_IFCHR,
         InodeKind::Socket => S_IFSOCK,
+        InodeKind::Pipe => 0o010000,
     }
 }
 
@@ -112,6 +113,7 @@ pub fn encode_dirent(buffer: &mut Vec<u8>, entry: &DirEntry, next_offset: u64) {
         InodeKind::Directory => DT_DIR,
         InodeKind::CharDevice => DT_CHR,
         InodeKind::Socket => DT_SOCK,
+        InodeKind::Pipe => 1,
     }); // d_type
     buffer.extend_from_slice(entry.name.as_bytes());
     buffer.resize(start + size, 0);

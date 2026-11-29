@@ -31,6 +31,7 @@ pub mod heap;
 pub mod io;
 pub mod lines;
 pub mod net;
+pub mod password;
 pub mod process;
 pub mod raw;
 pub mod session;

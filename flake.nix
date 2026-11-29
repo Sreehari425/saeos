@@ -77,7 +77,7 @@
               # The initramfs ships next to the kernel, not inside it; it
               # carries the user programs.
               cargo build --frozen --locked --release \
-                -p hello -p usertest -p init -p getty -p login -p sh -p coreutils \
+                -p hello -p usertest -p init -p getty -p login -p sh -p sshd -p coreutils \
                 -Zjson-target-spec -Zbuild-std=core,alloc \
                 -Zbuild-std-features=compiler-builtins-mem \
                 --target userspace/x86_64-saeos.json
@@ -280,6 +280,8 @@
               # The test and media scripts (check-wav.py, bav.py, ...) and
               # make badapple-data.
               python3
+              openssh
+              argon2
               lean4
               ffmpeg
             ]

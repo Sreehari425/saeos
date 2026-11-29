@@ -15,10 +15,28 @@ pub fn install_stdio(terminal: u32) -> Result<()> {
 
 /// Become the controlling session leader and keep only the terminal's stdio.
 pub fn prepare_terminal(terminal: u32) -> Result<()> {
+    attach_terminal(terminal)?;
+    close_extra(None)
+}
+
+fn attach_terminal(terminal: u32) -> Result<()> {
     process::setsid()?;
     tty::attach_controlling(terminal)?;
-    install_stdio(terminal)?;
-    check(raw::close_range(3, u32::MAX))?;
+    install_stdio(terminal)
+}
+
+fn close_extra(status_fd: Option<u32>) -> Result<()> {
+    if let Some(fd) = status_fd {
+        if fd < 3 || !crate::descriptor::close_on_exec(fd)? {
+            return Err(Errno::EINVAL);
+        }
+        if fd > 3 {
+            check(raw::close_range(3, fd - 1))?;
+        }
+        check(raw::close_range(fd + 1, u32::MAX))?;
+    } else {
+        check(raw::close_range(3, u32::MAX))?;
+    }
     Ok(())
 }
 
@@ -43,11 +61,27 @@ pub fn exec_shell(account: &Account, groups: &[u32], terminal: u32, term: &str) 
     exec_prepared_shell(account, groups, term)
 }
 
+/// Start a shell while keeping one close-on-exec descriptor for startup errors.
+pub fn exec_shell_with_status(
+    account: &Account,
+    groups: &[u32],
+    terminal: u32,
+    term: &str,
+    status_fd: u32,
+) -> Result<()> {
+    attach_terminal(terminal)?;
+    launch(account, groups, term, Some(status_fd))
+}
+
 /// Start the authenticated account's shell in an already prepared session.
 pub fn exec_prepared_shell(account: &Account, groups: &[u32], term: &str) -> Result<()> {
+    launch(account, groups, term, None)
+}
+
+fn launch(account: &Account, groups: &[u32], term: &str, status_fd: Option<u32>) -> Result<()> {
     check_prepared_terminal()?;
     process::ignore_sigint(false)?;
-    check(raw::close_range(3, u32::MAX))?;
+    close_extra(status_fd)?;
     process::set_groups(groups)?;
     process::set_gid(account.gid)?;
     process::set_uid(account.uid)?;

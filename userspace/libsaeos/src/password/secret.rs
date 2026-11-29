@@ -13,7 +13,7 @@ pub(super) fn wipe<T: Copy + Default>(values: &mut [T]) {
     compiler_fence(Ordering::SeqCst);
 }
 
-pub(crate) struct SecretArray<T: Copy + Default, const N: usize>(pub [T; N]);
+pub struct SecretArray<T: Copy + Default, const N: usize>(pub [T; N]);
 
 impl<T: Copy + Default, const N: usize> Drop for SecretArray<T, N> {
     fn drop(&mut self) {

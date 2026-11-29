@@ -1,0 +1,13 @@
+[package]
+name = "sshd"
+version = "0.1.0"
+edition.workspace = true
+
+[[bin]]
+name = "sshd"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+libsaeos = { path = "../libsaeos" }

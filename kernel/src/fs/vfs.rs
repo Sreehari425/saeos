@@ -321,7 +321,7 @@ impl Vfs {
                 }
             }
             InodeKind::CharDevice => {}
-            InodeKind::Socket => return Err(Errno::EOPNOTSUPP),
+            InodeKind::Socket | InodeKind::Pipe => return Err(Errno::EOPNOTSUPP),
         }
         let session = inode.open(flags, credentials)?;
         files.insert(OpenFile::from_open(inode, session, flags))
@@ -381,7 +381,7 @@ impl Vfs {
         }
         match file.inode.kind() {
             InodeKind::Directory => Err(Errno::EISDIR),
-            InodeKind::CharDevice | InodeKind::Socket => Err(Errno::ESPIPE),
+            InodeKind::CharDevice | InodeKind::Socket | InodeKind::Pipe => Err(Errno::ESPIPE),
             InodeKind::File => file.inode.read_at(offset, buf),
         }
     }
@@ -416,7 +416,7 @@ impl Vfs {
         }
         match file.inode.kind() {
             InodeKind::Directory => Err(Errno::EISDIR),
-            InodeKind::CharDevice | InodeKind::Socket => Err(Errno::EINVAL),
+            InodeKind::CharDevice | InodeKind::Socket | InodeKind::Pipe => Err(Errno::EINVAL),
             InodeKind::File => file.inode.truncate(size),
         }
     }

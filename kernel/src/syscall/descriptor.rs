@@ -2,6 +2,39 @@ use super::{Context, UserMemory, abi, check_range, fd};
 use crate::fs::file::{MAX_FDS, OpenFlags};
 use crate::fs::{Errno, FsResult, readiness::*};
 
+pub(super) fn pipe2<M: UserMemory>(
+    ctx: &Context<'_, M>,
+    pointer: u64,
+    flags: u64,
+) -> FsResult<u64> {
+    if flags & !(abi::O_NONBLOCK | abi::O_CLOEXEC) != 0 {
+        return Err(Errno::EINVAL);
+    }
+    check_range(pointer, 8)?;
+    let mut open_flags = OpenFlags::NONE;
+    if flags & abi::O_NONBLOCK != 0 {
+        open_flags = open_flags | OpenFlags::NONBLOCK;
+    }
+    if flags & abi::O_CLOEXEC != 0 {
+        open_flags = open_flags | OpenFlags::CLOEXEC;
+    }
+    let credentials = ctx.process.credentials();
+    let ends = crate::fs::pipe::open(
+        open_flags,
+        crate::fs::credentials::Permissions::new(credentials.uid, credentials.gid, 0o600),
+    )?;
+    let [read, write] = ctx.files.insert_pair(ends)?;
+    let mut bytes = [0; 8];
+    bytes[..4].copy_from_slice(&read.to_le_bytes());
+    bytes[4..].copy_from_slice(&write.to_le_bytes());
+    if let Err(error) = ctx.memory.write(pointer, &bytes) {
+        let _ = ctx.files.remove(read);
+        let _ = ctx.files.remove(write);
+        return Err(error);
+    }
+    Ok(0)
+}
+
 pub(super) fn fcntl<M: UserMemory>(
     ctx: &Context<'_, M>,
     number: u64,

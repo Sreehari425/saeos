@@ -31,7 +31,7 @@ pub use lifecycle::{
 };
 pub use lifecycle::{
     current_job, exit_if_termination_pending, hangup_terminal, interrupt_group, resize_group,
-    return_from_signal, saeos_prepare_user_return, sigint_ignored, signal_pending,
+    return_from_signal, saeos_prepare_user_return, sigint_ignored, signal_pending, terminate_child,
 };
 #[cfg(feature = "scheduler-selftest")]
 pub use selftest::{selftest_passed, start_selftest};
