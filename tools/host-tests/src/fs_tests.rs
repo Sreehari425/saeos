@@ -1108,13 +1108,19 @@ fn pty_pair_limit_and_replacement() {
         .collect();
     assert_eq!(vfs.open(&files, "/dev/ptmx", RW), Err(Errno::ENOSPC));
     let retired = pty_path(&files, masters[0], true);
+    assert_eq!(retired, "/dev/pts/0");
+    assert_eq!(pty_path(&files, masters[1], false), "/dev/pts/1");
+    let retired_ino = vfs.stat(&retired).unwrap().ino;
     let slave = vfs.open(&files, &retired, RW).unwrap();
     vfs.close(&files, masters[0]).unwrap();
+    assert_eq!(vfs.stat(&retired), Err(Errno::ENOENT));
     assert_eq!(vfs.open(&files, "/dev/ptmx", RW), Err(Errno::ENOSPC));
     vfs.close(&files, slave).unwrap();
     let replacement = vfs.open(&files, "/dev/ptmx", RW).unwrap();
-    assert_ne!(retired, pty_path(&files, replacement, false));
-    assert_eq!(vfs.stat(&retired), Err(Errno::ENOENT));
+    assert_eq!(pty_path(&files, replacement, false), retired);
+    assert_ne!(vfs.stat(&retired).unwrap().ino, retired_ino);
+    assert_eq!(vfs.open(&files, &retired, RW), Err(Errno::EIO));
+    assert_eq!(vfs.open(&files, "/dev/ptmx", RW), Err(Errno::ENOSPC));
 }
 
 #[test]

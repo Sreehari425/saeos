@@ -149,6 +149,10 @@ def command(reader, fd, text, marker=PROMPT):
     return reader.expect(marker)
 
 
+def pts_entries(reader, fd):
+    return re.findall(rb"^(\d+)\r?$", command(reader, fd, "ls /dev/pts"), re.MULTILINE)
+
+
 def rejected(port, known, identity, user):
     options = ssh_options(port, known, identity, user=user)
     run = subprocess.run(options, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -286,13 +290,31 @@ def advanced(port, known, identity):
         # Inspect devfs from the surviving session and allow hangup/reaping.
         deadline = time.monotonic() + 8
         while True:
-            listing = command(first, a, "ls /dev/pts")
-            entries = re.findall(rb"^\d+\r?$", listing, re.MULTILINE)
+            entries = pts_entries(first, a)
             if len(entries) == 1:
                 break
-            assert time.monotonic() < deadline, listing
+            assert time.monotonic() < deadline, entries
             time.sleep(0.15)
         assert b"/home/sae" in command(first, a, "pwd")
+
+
+def numbering(port, known, identity):
+    options = ssh_options(port, known, identity)
+    with client(options) as (ssh, first, a):
+        first.expect(PROMPT)
+        assert pts_entries(first, a) == [b"0"]
+        for _ in range(2):
+            with client(options) as (second, other, b):
+                other.expect(PROMPT)
+                assert pts_entries(first, a) == [b"0", b"1"]
+                command(other, b, "exit", b"closed")
+                assert second.wait(timeout=8) == 0
+            deadline = time.monotonic() + 8
+            while (entries := pts_entries(first, a)) != [b"0"]:
+                assert time.monotonic() < deadline, entries
+                time.sleep(0.15)
+        command(first, a, "exit", b"closed")
+        assert ssh.wait(timeout=8) == 0
 
 
 def main(argv):
@@ -304,10 +326,7 @@ def main(argv):
             basic(port, known, identity, wrong, password)
             advanced(port, known, identity)
         with guest(argv, image) as (_, _, port):
-            with client(ssh_options(port, known, identity)) as (ssh, reader, fd):
-                reader.expect(PROMPT)
-                command(reader, fd, "exit", b"closed")
-                assert ssh.wait(timeout=8) == 0
+            numbering(port, known, identity)
         with guest(argv, image, enabled=False) as (_, _, port):
             no_ssh(port)
         with guest(argv, demo, expect=b"sshd: service configuration (Operation not permitted") as (_, _, port):

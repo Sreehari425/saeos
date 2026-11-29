@@ -21,6 +21,8 @@ use modes::{ReadTimer, Settings};
 
 const MAX_PAIRS: usize = 64;
 const QUEUE_CAPACITY: usize = 16 * 1024;
+// Keep PTY inode identities above the fixed devfs inode numbers.
+const FIRST_PTY_INO: u64 = 1 << 34;
 
 #[cfg(not(host_model))]
 static MOUNTED_PTS: TerminalLock<Option<Arc<PtyDirectory>>> = TerminalLock::new(None);
@@ -61,8 +63,8 @@ pub(super) struct PtyDirectory {
 }
 
 struct Registry {
-    next: u32,
-    pairs: Vec<Weak<PtyPair>>,
+    next_ino: u64,
+    pairs: [Weak<PtyPair>; MAX_PAIRS],
 }
 
 impl PtyDirectory {
@@ -71,8 +73,8 @@ impl PtyDirectory {
             fs_id,
             sessions,
             registry: TerminalLock::new(Registry {
-                next: 0,
-                pairs: Vec::new(),
+                next_ino: FIRST_PTY_INO,
+                pairs: [const { Weak::new() }; MAX_PAIRS],
             }),
         });
         #[cfg(not(host_model))]
@@ -93,15 +95,17 @@ impl PtyDirectory {
 
     fn allocate(&self, owner: &Credentials) -> FsResult<Arc<PtyPair>> {
         let mut registry = self.registry.lock();
-        registry.pairs.retain(|pair| pair.strong_count() != 0);
-        if registry.pairs.len() >= MAX_PAIRS {
-            return Err(Errno::ENOSPC);
-        }
-        let number = registry.next;
-        registry.next = number.checked_add(1).ok_or(Errno::ENOSPC)?;
+        let slot = registry
+            .pairs
+            .iter()
+            .position(|pair| pair.strong_count() == 0)
+            .ok_or(Errno::ENOSPC)?;
+        let ino = registry.next_ino;
+        registry.next_ino = ino.checked_add(1).ok_or(Errno::ENOSPC)?;
         let pair = Arc::new(PtyPair {
             fs_id: self.fs_id,
-            number,
+            number: slot as u32,
+            ino,
             state: TerminalLock::new(PtyState {
                 permissions: Permissions::new(owner.uid, owner.gid, 0o600),
                 terminal: TerminalState::new(self.sessions.clone()),
@@ -118,7 +122,7 @@ impl PtyDirectory {
                 pending_echo: VecDeque::new(),
             }),
         });
-        registry.pairs.push(Arc::downgrade(&pair));
+        registry.pairs[slot] = Arc::downgrade(&pair);
         Ok(pair)
     }
 }
@@ -141,9 +145,13 @@ impl Inode for PtyDirectory {
         if name != number.to_string() {
             return Err(Errno::ENOENT);
         }
-        self.live_pairs()
-            .into_iter()
-            .find(|pair| pair.number == number && pair.state.lock().master_open)
+        let pair = self
+            .registry
+            .lock()
+            .pairs
+            .get(number as usize)
+            .and_then(Weak::upgrade);
+        pair.filter(|pair| pair.state.lock().master_open)
             .map(|pair| Arc::new(PtySlaveNode(pair)) as Arc<dyn Inode>)
             .ok_or(Errno::ENOENT)
     }
@@ -155,7 +163,7 @@ impl Inode for PtyDirectory {
             .filter(|pair| pair.state.lock().master_open)
             .map(|pair| DirEntry {
                 name: pair.number.to_string(),
-                ino: pair.slave_ino(),
+                ino: pair.ino,
                 kind: InodeKind::CharDevice,
             })
             .collect())
@@ -243,19 +251,16 @@ fn character_stat(fs_id: u64, ino: u64, permissions: Permissions, nlink: u32) ->
 struct PtyPair {
     fs_id: u64,
     number: u32,
+    ino: u64,
     state: TerminalLock<PtyState>,
 }
 
 impl PtyPair {
-    fn slave_ino(&self) -> u64 {
-        10 + u64::from(self.number)
-    }
-
     fn slave_stat(&self) -> Stat {
         let state = self.state.lock();
         character_stat(
             self.fs_id,
-            self.slave_ino(),
+            self.ino,
             state.permissions,
             u32::from(state.master_open),
         )

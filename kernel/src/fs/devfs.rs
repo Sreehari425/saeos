@@ -236,7 +236,7 @@ impl DevFs {
                 )
             })
             .collect();
-        // Physical terminals have fixed inodes above the PTY number range.
+        // Physical terminals have fixed inodes below the dynamic PTY inodes.
         for (name, ino, terminal) in [
             ("tty1", 1u64 << 33, &ttys.display),
             ("ttyS0", (1u64 << 33) + 1, &ttys.serial),
