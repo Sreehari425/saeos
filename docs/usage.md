@@ -148,11 +148,15 @@ console login. The host's Linux account keeps its own credentials.
 
 `make run-sshd` forwards host `127.0.0.1:2222` to guest port `22` on the QEMU
 user network. PID 1 supervises the service alongside getty. Once the guest
-prints `sshd: listening`, use a second terminal on the Linux host and enter
-the password you chose during setup.
+prints `sshd: listening`, open a second terminal in the SaeOS repository on
+the Linux host. Run the following command and enter the password you chose
+during setup.
 
 ```sh
-ssh -F target/ssh-dev/ssh_config saeos
+ssh -p 2222 -o PreferredAuthentications=password \
+  -o HostKeyAlias=saeos-dev \
+  -o UserKnownHostsFile=target/ssh-dev/known_hosts \
+  -o StrictHostKeyChecking=yes sae@127.0.0.1
 ```
 
 Use `make run-debug SSHD=true` or `make run-uefi-debug SSHD=true` for the
