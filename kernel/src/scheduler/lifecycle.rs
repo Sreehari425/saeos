@@ -14,7 +14,7 @@ pub fn exit_current(status: ExitStatus) -> ! {
         if let Some(files) = files {
             let _ = files.close_range(0, u32::MAX);
         }
-        crate::fs::devfs::detach_console(process);
+        crate::fs::physical_tty::detach_session(process);
         crate::fs::pty::detach_session(process);
     }
     let now = crate::time::now_ns();
@@ -175,7 +175,7 @@ fn wake_signaled(tasks: &[TaskId]) {
     });
     // Wait predicates check the pending signal before blocking again.
     wake_all(&CHILD_WAIT);
-    wake_all(&crate::drivers::keyboard::KEY_WAIT);
+    crate::fs::physical_tty::wake_readers();
     crate::fs::pty::wake_io();
     crate::time::request_reschedule();
 }

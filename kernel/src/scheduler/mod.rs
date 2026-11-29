@@ -47,12 +47,14 @@ static WAIT_QUEUE_SNAPSHOT: IrqSpinMutex<Vec<(u64, usize)>> = IrqSpinMutex::new(
 
 /// Wait-queue ids, for diagnostics.
 pub const REAPER_WAIT_ID: u64 = 1;
-pub const KEYBOARD_WAIT_ID: u64 = 2;
+pub const CONSOLE_READ_WAIT_ID: u64 = 2;
 pub const BOOT_TEST_WAIT_ID: u64 = 3;
 pub const CHILD_WAIT_ID: u64 = 4;
 pub const SOUND_WAIT_ID: u64 = 5;
 pub const CONSOLE_INTERRUPT_WAIT_ID: u64 = 6;
 pub const PTY_IO_WAIT_ID: u64 = 7;
+pub const DISPLAY_READ_WAIT_ID: u64 = 8;
+pub const SERIAL_READ_WAIT_ID: u64 = 9;
 
 /// The reaper sleeps here; `exit_current` wakes it.
 pub static REAPER_WAIT: IrqSpinMutex<WaitQueue> = IrqSpinMutex::new(WaitQueue::new(REAPER_WAIT_ID));

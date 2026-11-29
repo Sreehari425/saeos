@@ -10,7 +10,7 @@ use super::inode::{DirEntry, FileSystem, Stat};
 use super::procfs::{Generator, ProcFs};
 use super::ramfs::RamFs;
 use super::vfs::Vfs;
-use crate::boot::boot_info::{BootInfo, PhysicalRange};
+use crate::boot::boot_info::{BootInfo, DisplayMode, PhysicalRange};
 use crate::mm::PhysAddr;
 use crate::mm::paging::phys_to_virt;
 use alloc::sync::Arc;
@@ -83,7 +83,27 @@ pub fn init(boot_info: &BootInfo) {
         crate::kinfo!("fs: released {} KiB of initramfs memory", released * 4);
     }
 
-    mount_pseudo("/dev", DevFs::new());
+    let display = cfg!(feature = "keyboard")
+        && match boot_info.display {
+            DisplayMode::VgaText { .. } => cfg!(feature = "vga-text"),
+            DisplayMode::GopFramebuffer(_) => cfg!(feature = "framebuffer"),
+        };
+    let params = crate::cmdline::params();
+    let shared = match params.get("saeos.tty") {
+        Some("shared") => true,
+        Some("split") | None => false,
+        Some(mode) => {
+            crate::kwarn!(
+                "fs: unknown saeos.tty mode {:?}; using split terminals",
+                mode
+            );
+            false
+        }
+    } || (cfg!(feature = "kernel-shell") && params.flag("saeos.kshell"));
+    mount_pseudo(
+        "/dev",
+        DevFs::with_terminals(shared, display, cfg!(feature = "serial")),
+    );
     #[cfg(feature = "procfs")]
     mount_pseudo(
         "/proc",

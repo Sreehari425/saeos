@@ -140,7 +140,10 @@ fn foreground(action: Option<&[u8]>) -> ! {
     }
     say(b"foreground ready\n");
     match action {
-        Some(b"sleep") => {
+        Some(b"sleep" | b"tty1-sleep") => {
+            if action == Some(b"tty1-sleep") {
+                libsaeos::fs::write("tty1-ready", b"ready\n").expect("signal tty1 sleep readiness");
+            }
             let error = process::exec_inherit("/bin/sleep", &["sleep", "30"]);
             libsaeos::eprintln!("usertest: exec sleep ({error})");
         }

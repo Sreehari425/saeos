@@ -3,7 +3,7 @@
 //! ```text
 //! keyboard IRQ ─┐                   reader's context (read on /dev/console)
 //! serial IRQ  ──┴▶ raw bytes ──▶ LineDiscipline::input ──▶ echo
-//!                  (KEY_QUEUE)        │ editing: Backspace/DEL, ^U, ^W, ^C
+//!                  (raw input)        │ editing: Backspace/DEL, ^U, ^W, ^C
 //!                                      ▼
 //!                              completed lines ──▶ read() gets one at a time
 //! ```

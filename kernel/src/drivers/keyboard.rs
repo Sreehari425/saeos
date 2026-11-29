@@ -1,77 +1,5 @@
-use crate::process::Job;
+use crate::fs::physical_tty::{self, Backend};
 use crate::sync::IrqSpinMutex;
-use crate::task::WaitQueue;
-
-const KEY_BUFFER_CAPACITY: usize = 256;
-const INTERRUPT_CAPACITY: usize = 8;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct ConsoleInterrupt {
-    pub generation: u64,
-    pub job: Job,
-}
-
-/// Raw console input bytes, from the keyboard and the serial port, before
-/// line editing (`drivers::tty` reads them in the reader's context).
-pub struct KeyQueue {
-    buffer: [u8; KEY_BUFFER_CAPACITY],
-    head: usize,
-    tail: usize,
-    count: usize,
-    foreground: Option<ConsoleInterrupt>,
-    interrupts: [Option<ConsoleInterrupt>; INTERRUPT_CAPACITY],
-}
-
-impl KeyQueue {
-    pub const fn new() -> Self {
-        Self {
-            buffer: [0; KEY_BUFFER_CAPACITY],
-            head: 0,
-            tail: 0,
-            count: 0,
-            foreground: None,
-            interrupts: [None; INTERRUPT_CAPACITY],
-        }
-    }
-
-    pub fn push(&mut self, c: u8) {
-        if self.count < KEY_BUFFER_CAPACITY {
-            self.buffer[self.tail] = c;
-            self.tail = (self.tail + 1) % KEY_BUFFER_CAPACITY;
-            self.count += 1;
-        }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.count == 0
-    }
-
-    pub fn pop(&mut self) -> Option<u8> {
-        if self.count == 0 {
-            None
-        } else {
-            let c = self.buffer[self.head];
-            self.head = (self.head + 1) % KEY_BUFFER_CAPACITY;
-            self.count -= 1;
-            Some(c)
-        }
-    }
-
-    fn flush(&mut self) {
-        self.head = 0;
-        self.tail = 0;
-        self.count = 0;
-    }
-}
-
-impl Default for KeyQueue {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-// Both are taken by the keyboard IRQ handler, so holders must mask interrupts.
-pub static KEY_QUEUE: IrqSpinMutex<KeyQueue> = IrqSpinMutex::new(KeyQueue::new());
 
 struct KeyboardState {
     lshift: bool,
@@ -98,79 +26,6 @@ impl KeyboardState {
 }
 
 static KEYBOARD_STATE: IrqSpinMutex<KeyboardState> = IrqSpinMutex::new(KeyboardState::new());
-
-/// Readers sleep here until the keyboard interrupt queues a key.
-pub static KEY_WAIT: IrqSpinMutex<WaitQueue> =
-    IrqSpinMutex::new(WaitQueue::new(crate::scheduler::KEYBOARD_WAIT_ID));
-pub static CONSOLE_INTERRUPT_WAIT: IrqSpinMutex<WaitQueue> =
-    IrqSpinMutex::new(WaitQueue::new(crate::scheduler::CONSOLE_INTERRUPT_WAIT_ID));
-
-pub fn has_key() -> bool {
-    !KEY_QUEUE.lock().is_empty()
-}
-
-/// The next input byte as a character (the kernel shell is ASCII-only).
-pub fn pop_key() -> Option<char> {
-    KEY_QUEUE.lock().pop().map(char::from)
-}
-
-pub fn flush_input() {
-    KEY_QUEUE.lock().flush();
-}
-
-pub fn pop_byte() -> Option<u8> {
-    KEY_QUEUE.lock().pop()
-}
-
-pub fn set_console_foreground(foreground: Option<ConsoleInterrupt>) {
-    let mut queue = KEY_QUEUE.lock();
-    if foreground.is_none() {
-        queue.interrupts.fill(None);
-    }
-    queue.foreground = foreground;
-}
-
-pub fn has_console_interrupt() -> bool {
-    peek_console_interrupt().is_some()
-}
-
-pub fn peek_console_interrupt() -> Option<ConsoleInterrupt> {
-    KEY_QUEUE.lock().interrupts[0]
-}
-
-pub fn take_console_interrupt(event: ConsoleInterrupt) -> bool {
-    let mut queue = KEY_QUEUE.lock();
-    if queue.interrupts[0] != Some(event) {
-        return false;
-    }
-    queue.interrupts.rotate_left(1);
-    queue.interrupts[INTERRUPT_CAPACITY - 1] = None;
-    true
-}
-
-/// Queue one input byte and wake a reader. Safe from interrupt handlers.
-pub fn push_input(byte: u8) {
-    let interrupt = {
-        let mut queue = KEY_QUEUE.lock();
-        if let Some(event) = queue.foreground.filter(|_| byte == 3) {
-            queue.flush();
-            if !queue.interrupts.contains(&Some(event))
-                && let Some(slot) = queue.interrupts.iter_mut().find(|entry| entry.is_none())
-            {
-                *slot = Some(event);
-            }
-            true
-        } else {
-            queue.push(byte);
-            false
-        }
-    };
-    if interrupt {
-        crate::scheduler::wake_one(&CONSOLE_INTERRUPT_WAIT);
-    } else {
-        crate::scheduler::wake_one(&KEY_WAIT);
-    }
-}
 
 /// Initialize the 8042 PS/2 keyboard controller.
 /// Enables the keyboard port, enables IRQ1 interrupts in the configuration byte, and starts keyboard scanning.
@@ -356,6 +211,6 @@ pub fn handle_scancode(scancode: u8) {
         } else {
             byte
         };
-        push_input(byte);
+        physical_tty::push_input(Backend::Display, byte);
     }
 }

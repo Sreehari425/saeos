@@ -67,9 +67,9 @@ all: bios
 # static, SSE, linked with userspace/user.ld) with core and alloc built from
 # source; installed by initramfs.toml. Each must be a static executable
 # whose entry point is in its executable segment.
-USER_PROGRAMS := hello usertest init login sh coreutils
+USER_PROGRAMS := hello usertest init getty login sh coreutils
 # The executables they produce (checked, and installed by initramfs.toml).
-USER_BINARIES := hello usertest init login sh ls cat echo mkdir rm mv stat id true false lspci sleep play fbinfo fbtest badapple ping ip curl
+USER_BINARIES := hello usertest init getty login sh ls cat echo mkdir rm mv stat id true false lspci sleep play fbinfo fbtest badapple ping ip curl
 USER_TARGET := userspace/x86_64-saeos.json
 USER_BUILD = cargo build --release -Zjson-target-spec \
 	-Zbuild-std=core,alloc -Zbuild-std-features=compiler-builtins-mem \
@@ -250,11 +250,11 @@ define user_tests
 	CMDLINE='init=/test/bin/usertest saeos.test.exit=sig11 -- crash' QEMU_TEST_EXPECT="killed by SIGSEGV: PAGE FAULT at 0x0" $(USER_TEST_RUN) $(1) -m 2G
 	CMDLINE='init=/test/bin/usertest saeos.test.exit=sig4 -- ud' QEMU_TEST_EXPECT="killed by SIGILL" $(USER_TEST_RUN) $(1) -m 2G
 	CMDLINE='init=/missing saeos.test=no-init' QEMU_TEST_EXPECT="Requested init /missing failed \(error -2\)" $(USER_TEST_RUN) $(1) -m 2G
-	CMDLINE='init=/test/bin/usertest -- tty' $(TTY_INPUT) QEMU_TEST_KEYS='$(TTY_KEYS)' QEMU_TEST_EXPECT="usertest: tty PASS" $(USER_TEST_RUN) $(1) -m 2G
-	CMDLINE='init=/test/bin/usertest -- tty' $(TTY_INPUT) QEMU_TEST_SERIAL='$(TTY_SERIAL)' QEMU_TEST_EXPECT="usertest: tty PASS" $(USER_TEST_RUN) $(1) -m 2G
+	CMDLINE='saeos.tty=shared init=/test/bin/usertest -- tty' $(TTY_INPUT) QEMU_TEST_KEYS='$(TTY_KEYS)' QEMU_TEST_EXPECT="usertest: tty PASS" $(USER_TEST_RUN) $(1) -m 2G
+	CMDLINE='saeos.tty=shared init=/test/bin/usertest -- tty' $(TTY_INPUT) QEMU_TEST_SERIAL='$(TTY_SERIAL)' QEMU_TEST_EXPECT="usertest: tty PASS" $(USER_TEST_RUN) $(1) -m 2G
 	CMDLINE='init=/test/bin/usertest -- shell' QEMU_TEST_EXPECT="usertest: shell PASS" $(USER_TEST_RUN) $(1) -m 2G
 	CMDLINE='init=/test/bin/usertest -- pty' QEMU_TEST_EXPECT="usertest: pty PASS" $(USER_TEST_RUN) $(1) -m 2G
-	CMDLINE='init=/bin/sh saeos.test.exit=5' QEMU_TEST_INPUT_AFTER='saeos:/$$ ' QEMU_TEST_KEYS='$(SHELL_KEYS)' QEMU_TEST_EXPECT="$$(printf '^typed-ok$$\n^/etc$$')" $(USER_TEST_RUN) $(1) -m 2G
+	CMDLINE='saeos.tty=shared init=/bin/sh saeos.test.exit=5' QEMU_TEST_INPUT_AFTER='saeos:/$$ ' QEMU_TEST_KEYS='$(SHELL_KEYS)' QEMU_TEST_EXPECT="$$(printf '^typed-ok$$\n^/etc$$')" $(USER_TEST_RUN) $(1) -m 2G
 	python3 ./scripts/account-test.py $(INITRAMFS_TEST_IMAGE) $(1)
 endef
 

@@ -9,4 +9,5 @@ path = "src/lib.rs"
 [dev-dependencies]
 # The parser is tested against the real archive writer.
 mkinitramfs = { path = "../mkinitramfs" }
-argon2.workspace = true
+# Match the features used by the login verifier under test.
+argon2 = { version = "0.5.3", default-features = false, features = ["alloc", "password-hash", "zeroize"] }

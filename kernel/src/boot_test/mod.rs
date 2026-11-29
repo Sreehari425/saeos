@@ -117,10 +117,7 @@ fn irq_lock_test() -> bool {
     }
     let mut masked = true;
     for _ in 0..1000 {
-        masked &= {
-            let _queue = drivers::keyboard::KEY_QUEUE.lock();
-            !cpu::interrupts_enabled()
-        };
+        masked &= crate::fs::physical_tty::input_lock_masks_interrupts();
         masked &= {
             let _controller = interrupt_controller::CONTROLLER.lock();
             !cpu::interrupts_enabled()

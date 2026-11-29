@@ -737,7 +737,7 @@ mod kernel {
             };
             PROCESSES.lock().set_group(caller, pid, group)?;
             // A parent can move a child that is already blocked in a read.
-            crate::scheduler::wake_all(&crate::drivers::keyboard::KEY_WAIT);
+            crate::fs::physical_tty::wake_readers();
             crate::fs::pty::wake_io();
             Ok(())
         }

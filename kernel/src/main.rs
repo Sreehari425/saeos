@@ -339,7 +339,7 @@ pub fn kernel_main_high(handoff: Handoff) -> ! {
     // 4. Initialize Keyboard Controller & Enable CPU Hardware Interrupts
     #[cfg(feature = "keyboard")]
     drivers::keyboard::init();
-    // Typed serial input goes to the console too.
+    // Start routing serial receive bytes to the registered terminal.
     #[cfg(feature = "serial")]
     drivers::serial::enable_receive_interrupts();
     scheduler::init();

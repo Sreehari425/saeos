@@ -19,6 +19,7 @@
 //! | `quiet`           | same as `loglevel=warn`                           |
 //! | `init=PATH`       | the program PID 1 runs (`kernel/src/init.rs`) |
 //! | `saeos.kshell`    | run the in-kernel debug shell instead of userspace init |
+//! | `saeos.tty=shared` | use one mirrored console for keyboard and serial |
 //! | `-- ARGS...`      | everything after `--` is passed to init as arguments |
 //!
 //! The parser below is pure and is tested in the host model.
@@ -154,6 +155,7 @@ pub const KNOWN: &[&str] = &[
     "quiet",
     "init",
     "saeos.kshell",
+    "saeos.tty",
     "net",
     "net.addr",
     "net.gateway",

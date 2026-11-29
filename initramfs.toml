@@ -32,6 +32,11 @@ target = "/sbin/init"
 mode = 0o755
 
 [[file]]
+source = "target/x86_64-saeos/release/getty"
+target = "/bin/getty"
+mode = 0o755
+
+[[file]]
 source = "target/x86_64-saeos/release/login"
 target = "/bin/login"
 mode = 0o755

@@ -2,13 +2,19 @@
 
 ## Userspace
 
-A normal boot starts `/sbin/init` as root and opens a console shell as `sae`
-in `/home/sae`. Type `logout` or `exit` to return to the login prompt. Sign
-back in as `sae` with the demo password `1234`. Each login rereads the account
-and group files. Type `help` in the shell or use `id` to see the current
-account. Boot with `CMDLINE="init=/bin/sh"` for a root recovery shell or
-`CMDLINE=saeos.kshell` for the in-kernel debug shell. Programs live in
-[`userspace/`](../userspace/) and build with `make userspace`.
+A normal boot starts one getty per configured terminal. On QEMU, COM1
+(`/dev/ttyS0`) opens a shell as `sae` in `/home/sae` on its first launch.
+The graphical terminal (`/dev/tty1`) asks for a password from boot. Log in
+as `sae` with the demo password `1234`. Type `logout` or `exit` to return
+to a login prompt on that terminal. Each login rereads the account and
+group files. Type `help` in the shell or use `id` to see the current account.
+
+Use `CMDLINE=saeos.tty=shared` for one console shared by keyboard, display,
+and serial. In split mode, `/dev/console` uses COM1 when available and
+otherwise the graphical terminal. Boot with `CMDLINE="init=/bin/sh"` for a
+root recovery shell there or `CMDLINE=saeos.kshell` for the in-kernel debug
+shell. Programs live in [`userspace/`](../userspace/) and build with
+`make userspace`.
 
 In a logged-in shell, Ctrl-C interrupts the foreground command and returns
 to the prompt with status `130`. At the prompt it clears the current line.
@@ -24,10 +30,13 @@ the `video` group access to `/dev/fb0` and the `sound` group access to
 
 ### Console password login
 
-The shipped `/etc/saeos/console-mode` is `autologin-once`, which opens the
-first shell automatically and requires a password for subsequent logins.
-Set it to `password` to prompt from boot, or `autologin` to open a shell
-automatically after every exit. A missing mode file also selects `autologin`.
+In split mode, `/etc/saeos/ttys` lists the device path, `TERM`, and login
+mode for each getty. The modes are `password`, `autologin`,
+`autologin-once`, and `console-policy`. The last reads
+`/etc/saeos/console-mode`, which ships as `autologin-once`. Set that file
+to `password` to prompt from boot or `autologin` to open a shell after
+every exit. A missing mode file also selects `autologin`. Shared mode uses
+the same console policy. Auto-login uses `/etc/saeos/console-user`.
 
 The initramfs manifest installs [`configs/console.shadow`](../configs/console.shadow)
 as `/etc/shadow`, with UID and GID `0` and mode `0o600`. Add a `username:hash`

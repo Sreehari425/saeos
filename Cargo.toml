@@ -8,6 +8,7 @@ members = [
     "tools/kani-mapping",
     "tools/ratconf",
     "userspace/coreutils",
+    "userspace/getty",
     "userspace/hello",
     "userspace/init",
     "userspace/libsaeos",
@@ -28,6 +29,3 @@ default-members = [
 
 [workspace.package]
 edition = "2024"
-
-[workspace.dependencies]
-argon2 = { version = "0.5.3", default-features = false, features = ["alloc", "password-hash", "zeroize"] }

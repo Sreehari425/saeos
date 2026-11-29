@@ -143,8 +143,7 @@ pub fn set_color(fg: Color, bg: Color) {
 }
 
 #[doc(hidden)]
-pub fn _print(args: fmt::Arguments) {
-    crate::klog::record(args);
+pub(crate) fn write_display(args: fmt::Arguments) {
     let state = CONSOLE_STATE.lock();
     match state.kind {
         _ if !drawing() => {}
@@ -161,9 +160,19 @@ pub fn _print(args: fmt::Arguments) {
             GOP_WRITER.lock().write_fmt(args).unwrap();
         }
     }
-    // Mirror to serial COM1 console (stdio)
+}
+
+pub(crate) fn write_serial(args: fmt::Arguments) {
     #[cfg(feature = "serial")]
     SERIAL1.lock().write_fmt(args).unwrap();
+    #[cfg(not(feature = "serial"))]
+    let _ = args;
+}
+
+pub fn _print(args: fmt::Arguments) {
+    crate::klog::record(args);
+    write_display(args);
+    write_serial(args);
 }
 
 #[macro_export]

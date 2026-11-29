@@ -14,8 +14,10 @@ import time
 
 
 class Guest:
-    def __init__(self, runner, image, cmdline="", monitor=None):
+    def __init__(self, runner, image, cmdline="", monitor=None, shared=True):
         self.monitor = monitor
+        if shared:
+            cmdline = f"saeos.tty=shared {cmdline}".strip()
         self.process = subprocess.Popen(
             [*runner, "-m", "2G", "-display", "none", "-monitor",
              f"unix:{monitor},server,nowait" if monitor else "none",
@@ -67,10 +69,24 @@ class Guest:
         self.send(text.encode() + b"\r")
         return self.expect(prompt).replace(b"\r", b"")
 
-    def keyboard_interrupt(self):
+    def keyboard(self, keys):
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as monitor:
             monitor.connect(str(self.monitor))
-            monitor.sendall(b"sendkey ctrl-c\n")
+            for key in keys:
+                monitor.sendall(f"sendkey {key} 30\n".encode())
+                time.sleep(0.075)
+
+    def keyboard_interrupt(self):
+        self.keyboard(["ctrl-c"])
+
+    def type_keyboard(self, text):
+        punctuation = {
+            " ": "spc", "\n": "ret", "-": "minus", "/": "slash",
+            ">": "shift-dot", '"': "shift-apostrophe", "$": "shift-4",
+            "?": "shift-slash", "=": "equal",
+        }
+        self.keyboard(punctuation.get(char, f"shift-{char.lower()}" if char.isupper() else char)
+                      for char in text)
 
 
 def line(output, expected):
@@ -154,6 +170,85 @@ def console_interrupts(guest, prompt):
     line(guest.command("echo still-foreground", prompt), b"still-foreground")
 
 
+def expect_file(guest, prompt, path, expected):
+    deadline = time.monotonic() + 6
+    while True:
+        output = guest.command(f"cat {path}", prompt)
+        if re.search(rb"^" + re.escape(expected) + rb"$", output, re.MULTILINE):
+            return
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"missing {expected!r} in {path}: {output!r}")
+        time.sleep(0.1)
+
+
+def keyboard_sign_in(guest):
+    guest.type_keyboard("sae\n")
+    # login flushes typeahead when it switches from username to password.
+    time.sleep(0.25)
+    guest.type_keyboard("1234\n")
+    # The password verifier runs before the shell starts reading.
+    time.sleep(1.5)
+
+
+def split_terminals(runner, image, monitor, prompt, identity):
+    with Guest(runner, image, "loglevel=warn", monitor=monitor, shared=False) as guest:
+        guest.expect(prompt)
+        line(guest.command("id", prompt), identity)
+        line(guest.command('echo "$TERM"', prompt), b"vt100")
+        guest.command("export SERIAL_SESSION=original", prompt)
+
+        # This would create a file if tty1 were already a shell. At the
+        # login prompt it is an unknown username. Cancel its password read.
+        guest.type_keyboard("echo autologin > tty1-before\n")
+        time.sleep(0.25)
+        assert b"No such file" in guest.command("cat tty1-before", prompt)
+        guest.type_keyboard("partial-secret")
+        guest.keyboard_interrupt()
+        time.sleep(1.1)
+
+        keyboard_sign_in(guest)
+        guest.type_keyboard('echo "$TERM" > tty1-term\n')
+        expect_file(guest, prompt, "tty1-term", b"linux")
+        assert b"echo autologin > tty1-before" not in guest.log
+        assert b"partial-secret" not in guest.log
+        assert b'echo "$TERM" > tty1-term' not in guest.log
+        assert b"1234" not in guest.log
+
+        guest.type_keyboard("/test/bin/usertest foreground tty1-sleep\n")
+        expect_file(guest, prompt, "tty1-ready", b"ready")
+        guest.command("/test/bin/usertest foreground sleep", b"foreground ready\n")
+        time.sleep(0.15)
+        guest.send(b"\x03")
+        assert b"killed by SIGINT" in guest.expect(prompt, timeout=5)
+        line(guest.command('echo "$SERIAL_SESSION $?"', prompt), b"original 130")
+
+        # If serial Ctrl-C had also stopped the graphical sleep, its shell
+        # would be ready to execute this command before the keyboard Ctrl-C.
+        guest.type_keyboard("echo premature > tty1-premature\n")
+        assert b"No such file" in guest.command("cat tty1-premature", prompt)
+        guest.keyboard_interrupt()
+        time.sleep(0.15)
+        guest.type_keyboard('echo "$?" > tty1-status\n')
+        expect_file(guest, prompt, "tty1-status", b"130")
+        assert b"No such file" in guest.command("cat tty1-premature", prompt)
+
+        guest.type_keyboard("logout\n")
+        line(guest.command('echo "$SERIAL_SESSION"', prompt), b"original")
+        time.sleep(0.3)
+        keyboard_sign_in(guest)
+        guest.type_keyboard("echo back > tty1-back\n")
+        expect_file(guest, prompt, "tty1-back", b"back")
+
+        guest.command("logout", b"login: ")
+        guest.command("sae", b"Password: ")
+        guest.send(b"serial-secret\x03")
+        assert b"serial-secret" not in guest.expect(b"Login incorrect")
+        guest.expect(b"login: ")
+        guest.type_keyboard("echo still-here > tty1-still\n")
+        sign_in(guest, prompt)
+        expect_file(guest, prompt, "tty1-still", b"still-here")
+
+
 def main(base, runner):
     with tempfile.TemporaryDirectory(prefix="saeos-accounts-") as temporary:
         directory = Path(temporary)
@@ -224,9 +319,12 @@ def main(base, runner):
         expect_failed_logins(runner, malformed, b"login: cannot load accounts and groups (Invalid argument)")
 
         prompt = b"saeos:/$ "
-        with Guest(runner, invalid, "init=/bin/sh") as guest:
+        with Guest(runner, invalid, "init=/bin/sh", shared=False) as guest:
             guest.expect(prompt)
             line(guest.command("id", prompt), b"uid=0(root) gid=0(root) groups=0(root)")
+
+        prompt = b"saeos:/home/sae$ "
+        split_terminals(runner, base, directory / "split.sock", prompt, identity)
 
     print(f"account-test: PASS ({runner[0]})")
 

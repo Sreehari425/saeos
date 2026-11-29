@@ -39,6 +39,7 @@ pub mod initramfs;
 pub mod inode;
 pub mod lock;
 pub mod path;
+pub(crate) mod physical_tty;
 pub mod procfs;
 pub(crate) mod pty;
 pub mod ramfs;

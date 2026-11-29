@@ -20,5 +20,4 @@ pub mod vga;
 pub mod virtio_rng;
 
 pub use console::{backspace, clear_screen, set_color};
-pub use keyboard::pop_key;
 pub use vga::{Color, ColorCode};

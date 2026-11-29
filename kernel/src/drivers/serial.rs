@@ -70,12 +70,13 @@ pub fn enable_receive_interrupts() {
     unsafe { cpu::outb(PORT_COM1 + 1, 0x01) };
 }
 
-/// Move every byte the UART holds into the console input queue. Called by
+/// Move every byte the UART holds into the configured terminal input queue. Called by
 /// the receive interrupt handler.
 pub fn drain_input() {
     unsafe {
         while cpu::inb(PORT_COM1 + LINE_STATUS) & 0x01 != 0 {
-            crate::drivers::keyboard::push_input(cpu::inb(PORT_COM1));
+            use crate::fs::physical_tty::{self, Backend};
+            physical_tty::push_input(Backend::Serial, cpu::inb(PORT_COM1));
         }
     }
 }

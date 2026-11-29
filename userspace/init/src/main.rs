@@ -1,4 +1,4 @@
-//! PID 1 applies the local device policy and supervises the console login.
+//! PID 1 applies the local device policy and supervises terminal logins.
 //! It also collects orphans handed to it by the kernel.
 
 #![no_std]
@@ -14,7 +14,9 @@ use libsaeos::{Args, entry, fs, session, time, tty};
 
 entry!(main);
 
-const LOGIN: &str = "/bin/login";
+const GETTY: &str = "/bin/getty";
+const CONSOLE: &str = "/dev/console";
+const TERMINALS: [&str; 2] = ["/dev/ttyS0", "/dev/tty1"];
 
 fn configure_devices() -> Result<()> {
     let groups = fs::read_to_string("/etc/group")?;
@@ -55,44 +57,174 @@ fn configure_devices() -> Result<()> {
     Ok(())
 }
 
-fn login_option(first_login: bool) -> Result<&'static str> {
-    match fs::read_to_string("/etc/saeos/console-mode") {
-        Ok(mode) => match mode.trim() {
-            "autologin" => Ok("--autologin"),
-            "autologin-once" if first_login => Ok("--autologin"),
-            "autologin-once" | "password" => Ok("--password"),
-            _ => Err(Errno::EINVAL),
-        },
-        Err(Errno::ENOENT) => Ok("--autologin"),
-        Err(error) => Err(error),
+#[derive(Clone, Copy)]
+enum LoginMode {
+    ConsolePolicy,
+    Autologin,
+    AutologinOnce,
+    Password,
+}
+
+impl LoginMode {
+    fn parse(mode: &str) -> Option<Self> {
+        Some(match mode {
+            "autologin" => Self::Autologin,
+            "autologin-once" => Self::AutologinOnce,
+            "password" => Self::Password,
+            _ => return None,
+        })
+    }
+
+    fn option(self, first_launch: bool) -> Result<&'static str> {
+        let mode = match self {
+            Self::ConsolePolicy => match fs::read_to_string("/etc/saeos/console-mode") {
+                Ok(mode) => Self::parse(mode.trim()).ok_or(Errno::EINVAL)?,
+                Err(Errno::ENOENT) => Self::Autologin,
+                Err(error) => return Err(error),
+            },
+            mode => mode,
+        };
+        Ok(match mode {
+            Self::Autologin => "--autologin",
+            Self::AutologinOnce if first_launch => "--autologin",
+            _ => "--password",
+        })
     }
 }
 
-fn start_login(first_login: bool) -> Result<u64> {
-    let console = File::open_read_write("/dev/console")?;
-    tty::renew_console(console.fd())?;
-    session::install_stdio(console.fd())?;
-    drop(console);
+struct Service<'a> {
+    path: &'a str,
+    term: &'a str,
+    mode: LoginMode,
+    next_launch: u64,
+    child: Option<u64>,
+    first_launch: bool,
+}
 
-    let option = login_option(first_login)?;
-    match process::fork()? {
-        Fork::Child => {
-            let error = process::exec_inherit(LOGIN, &["login", option]);
-            eprintln!("init: cannot start {LOGIN} ({error})");
-            process::exit(1);
+impl<'a> Service<'a> {
+    fn new(path: &'a str, term: &'a str, mode: LoginMode) -> Self {
+        Self {
+            path,
+            term,
+            mode,
+            next_launch: 0,
+            child: None,
+            first_launch: true,
         }
-        Fork::Parent(pid) => Ok(pid),
+    }
+
+    fn start(&mut self) -> Result<()> {
+        let option = self.mode.option(self.first_launch)?;
+        let terminal = File::open_read_write(self.path)?;
+        tty::renew_console(terminal.fd())?;
+
+        // Renewing the terminal behind /dev/console can invalidate PID 1's
+        // current stdio. Refresh it without sending diagnostics to a peer.
+        let console = File::open_read_write(CONSOLE)?;
+        session::install_stdio(console.fd())?;
+        drop(console);
+
+        let fd = format!("{}", terminal.fd());
+        match process::fork()? {
+            Fork::Child => {
+                let error = process::exec_inherit(GETTY, &["getty", &fd, self.term, option]);
+                eprintln!("init: cannot start getty on {} ({error})", self.path);
+                process::exit(1);
+            }
+            Fork::Parent(pid) => {
+                self.first_launch = false;
+                self.child = Some(pid);
+                Ok(())
+            }
+        }
     }
 }
 
-fn wait_for_login(login: u64) {
+fn load_services<'a>(config: &'a str, available: &[&str]) -> Vec<Service<'a>> {
+    if available.is_empty() {
+        return vec![Service::new(CONSOLE, "linux", LoginMode::ConsolePolicy)];
+    }
+    let mut services: Vec<Service<'_>> = Vec::new();
+    let mut seen = [false; TERMINALS.len()];
+    for (index, line) in config.lines().enumerate() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut fields = line.split_whitespace();
+        let (Some(path), Some(term), Some(mode)) = (fields.next(), fields.next(), fields.next())
+        else {
+            eprintln!("init: invalid /etc/saeos/ttys row {}", index + 1);
+            continue;
+        };
+        let mode = if mode == "console-policy" {
+            Some(LoginMode::ConsolePolicy)
+        } else {
+            LoginMode::parse(mode)
+        };
+        let terminal = TERMINALS.iter().position(|&device| device == path);
+        let (Some(terminal), Some(mode), None) = (terminal, mode, fields.next()) else {
+            eprintln!("init: invalid /etc/saeos/ttys row {}", index + 1);
+            continue;
+        };
+        if seen[terminal] {
+            eprintln!("init: duplicate terminal {path} in /etc/saeos/ttys");
+            continue;
+        }
+        seen[terminal] = true;
+        if available.contains(&path) {
+            services.push(Service::new(path, term, mode));
+        }
+    }
+    services
+}
+
+fn child_exited(services: &mut [Service<'_>], pid: u64) {
+    if let Some(service) = services
+        .iter_mut()
+        .find(|service| service.child == Some(pid))
+    {
+        service.child = None;
+    }
+}
+
+fn supervise(services: &mut [Service<'_>]) -> ! {
     loop {
-        match process::wait(None) {
-            Ok((pid, _)) if pid == login => return,
-            Ok(_) => {} // An adopted child.
-            Err(error) => {
-                eprintln!("init: waiting for console login ({error})");
-                return;
+        while let Ok(Some((pid, _))) = process::try_wait(None) {
+            child_exited(services, pid);
+        }
+
+        for service in services
+            .iter_mut()
+            .filter(|service| service.child.is_none())
+        {
+            let now = time::now();
+            if now >= service.next_launch {
+                service.next_launch = now.saturating_add(time::NANOS_PER_SECOND);
+                if let Err(error) = service.start() {
+                    eprintln!("init: cannot start getty on {} ({error})", service.path);
+                }
+            }
+        }
+
+        if let Some(deadline) = services
+            .iter()
+            .filter(|service| service.child.is_none())
+            .map(|service| service.next_launch)
+            .min()
+        {
+            // Poll while a restart is scheduled so another child's exit
+            // can be noticed without delaying it until this deadline.
+            time::sleep_until(deadline.min(time::now().saturating_add(50_000_000)));
+        } else {
+            match process::wait(None) {
+                Ok((pid, _)) => child_exited(services, pid),
+                Err(error) => {
+                    if !services.is_empty() {
+                        eprintln!("init: waiting for getty ({error})");
+                    }
+                    time::sleep(time::NANOS_PER_SECOND);
+                }
             }
         }
     }
@@ -100,28 +232,24 @@ fn wait_for_login(login: u64) {
 
 fn main(_args: Args) -> i32 {
     println!("init: SaeOS userspace is up (pid {})", process::id());
-    let mut next_launch = time::now();
-    let mut devices_configured = false;
-    let mut first_login = true;
-    loop {
-        time::sleep_until(next_launch);
-        // Collect any adopted children that exited during the restart delay.
-        while matches!(process::try_wait(None), Ok(Some(_))) {}
-        if !devices_configured {
-            if let Err(error) = configure_devices() {
-                eprintln!("init: device configuration failed ({error})");
-                next_launch = time::now().saturating_add(time::NANOS_PER_SECOND);
-                continue;
-            }
-            devices_configured = true;
-        }
-        next_launch = time::now().saturating_add(time::NANOS_PER_SECOND);
-        match start_login(first_login) {
-            Ok(pid) => {
-                first_login = false;
-                wait_for_login(pid);
-            }
-            Err(error) => eprintln!("init: cannot prepare or fork console login ({error})"),
-        }
+    while let Err(error) = configure_devices() {
+        eprintln!("init: device configuration failed ({error})");
+        time::sleep(time::NANOS_PER_SECOND);
     }
+    let available: Vec<_> = TERMINALS
+        .into_iter()
+        .filter(|path| fs::metadata(path).is_ok())
+        .collect();
+    let config = if available.is_empty() {
+        String::new()
+    } else {
+        match fs::read_to_string("/etc/saeos/ttys") {
+            Ok(config) => config,
+            Err(error) => {
+                eprintln!("init: cannot read /etc/saeos/ttys ({error})");
+                String::new()
+            }
+        }
+    };
+    supervise(&mut load_services(&config, &available))
 }
