@@ -24,4 +24,6 @@ instructions, usage, development, and the roadmap.
 ## License
 
 SaeOS is free software released under the [GNU Affero General Public License
-version 3](LICENSE).
+version 3 only](LICENSE) (`AGPL-3.0-only`). See [REUSE.toml](REUSE.toml) for
+file-level licensing, [AUTHORS](AUTHORS) for authorship, and
+[MAINTAINERS](MAINTAINERS) for project maintenance.

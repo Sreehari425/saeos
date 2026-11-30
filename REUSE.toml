@@ -1,0 +1,50 @@
+version = 1
+
+[[annotations]]
+path = [
+    ".cargo/**",
+    ".github/**",
+    ".envrc",
+    ".gitignore",
+    "AUTHORS",
+    "Cargo.lock",
+    "Cargo.toml",
+    "MAINTAINERS",
+    "Makefile",
+    "README.md",
+    "REUSE.toml",
+    "SBuild.toml",
+    "check.sh",
+    "configs/**",
+    "docs/**",
+    "flake.lock",
+    "flake.nix",
+    "initramfs.toml",
+    "initramfs/**",
+    "kernel/**",
+    "rust-toolchain.toml",
+    "rustfmt.toml",
+    "scripts/**",
+    "shared/**",
+    "tools/**",
+    "userspace/**",
+    "verification/**",
+]
+precedence = "closest"
+SPDX-FileCopyrightText = "2026 Sreehari Anil"
+SPDX-License-Identifier = "AGPL-3.0-only"
+
+[[annotations]]
+# Rust's library/Cargo.lock, copied from the pinned rust-src toolchain.
+path = "userspace/std-library.Cargo.lock"
+precedence = "override"
+SPDX-FileCopyrightText = "The Rust Project Contributors"
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+# SaeOS wraps glyphs rasterized from Pillow's subset of Aileron Regular.
+# https://dotcolon.net/fonts/aileron/
+path = "kernel/src/drivers/font.rs"
+precedence = "override"
+SPDX-FileCopyrightText = ["2026 Sreehari Anil", "Sora Sagano"]
+SPDX-License-Identifier = "AGPL-3.0-only AND CC0-1.0"

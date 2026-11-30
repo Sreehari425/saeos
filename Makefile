@@ -67,6 +67,7 @@ UEFI_TEST_IMAGE := ./scripts/runner-uefi-x86_64.sh target/$(UEFI_TARGET)/debug/$
 
 .PHONY: check-std-lock userspace initramfs initramfs-test all bios uefi asm asm-bios asm-uefi run run-uefi run-debug run-uefi-debug debug debug-uefi gdb gdb-uefi symbolize check menuconfig defconfig tinyconfig olddefconfig savedefconfig
 .PHONY: net-test net-peer-test tcp-test prep-sshd run-sshd ssh-dev-image ssh-test rng-test
+.PHONY: authors
 .PHONY: headers_check headers_install clean distclean mrproper nix-gc fmt-check clippy host-test kani kani-mapping verus-check lean-check verify mm-test miri mm-stress mm-stress-uefi mm-guard-test fault-test panic-lock-test boot-test user-test sound-test fb-test badapple-test badapple-data iso iso-test test help
 
 all: bios
@@ -506,6 +507,11 @@ mrproper: distclean
 nix-gc:
 	nix-collect-garbage -d
 
+authors:
+	@set -eu; \
+	authors=$$(git log --no-merges --format='%aN' HEAD); \
+	printf '%s\n' "$$authors" | LC_ALL=C sort -u > AUTHORS
+
 help:
 	@echo "SaeOS build targets:"
 	@echo "  all bios uefi asm asm-bios asm-uefi run run-uefi run-debug run-uefi-debug check"
@@ -521,5 +527,6 @@ help:
 	@echo "  kani-mapping (bounded Kani checks of the production mapping planner)"
 	@echo "  verify (kani + verus-check + lean-check); each proof tool is optional"
 	@echo "  fmt-check clippy"
+	@echo "  authors (regenerate AUTHORS from Git history)"
 	@echo "  debug debug-uefi gdb gdb-uefi symbolize LOG=<file>"
 	@echo "  clean distclean mrproper nix-gc"

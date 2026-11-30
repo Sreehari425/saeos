@@ -1,0 +1,22 @@
+name: Repository metadata
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  metadata:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check SPDX and copyright metadata
+        run: pipx run --spec reuse==6.3.0 reuse lint --lines
+      - name: Check AUTHORS
+        run: |
+          git ls-files --error-unmatch AUTHORS
+          make authors
+          git diff --exit-code -- AUTHORS

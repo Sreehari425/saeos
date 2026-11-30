@@ -86,3 +86,14 @@ Some useful areas include:
 
 Please keep changes focused and run `make check`, `make fmt-check`, and
 `make clippy` before submitting a patch when possible.
+
+## License metadata and authors
+
+New first-party files in the paths listed in [REUSE.toml](../REUSE.toml)
+inherit the project's SPDX license and copyright metadata. Preserve upstream
+notices when importing code or assets and record their metadata explicitly.
+Run `reuse lint --lines` to check coverage locally.
+
+Run `make authors` after a new author appears in Git history and include any
+change to [AUTHORS](../AUTHORS) in the pull request. The list uses non-merge
+commit authors from the full history. CI checks both REUSE metadata and AUTHORS.
