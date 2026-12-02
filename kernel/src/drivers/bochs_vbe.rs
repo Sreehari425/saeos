@@ -266,6 +266,7 @@ pub fn probe(device: &PciDevice) -> Result<(), &'static str> {
             height,
             stride,
             order: PixelOrder::Bgrx,
+            write_combining: true,
         },
         y_offset: y_offset as u16,
         text_mode: None,

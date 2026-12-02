@@ -31,7 +31,7 @@
 
 extern crate alloc;
 
-use coreutils::bav::{self, Decoder};
+use coreutils::bav::Decoder;
 use coreutils::wav;
 use libsaeos::fb::Framebuffer;
 use libsaeos::io::{File, SeekFrom};
@@ -101,29 +101,55 @@ struct Stats {
     max_behind_ns: u64,
 }
 
-/// Decode and draw every frame due by `clock_ns`.
+/// Decode every frame due by the audio clock and present once per batch.
 fn catch_up(
     decoder: &mut Decoder,
     screen: &mut Screen,
     clock_ns: u64,
     stats: &mut Stats,
     changed: &mut Vec<u16>,
-) -> core::result::Result<(), bav::BavError> {
+) -> core::result::Result<(), String> {
     let header = decoder.header();
-    let period = header.frame_time_ns(1);
+    let first = decoder.decoded();
+    let started = time::now();
+    let mut top = screen.fb.height;
+    let mut bottom = 0;
     while decoder.decoded() < header.frames {
-        let due = header.frame_time_ns(decoder.decoded());
-        if due > clock_ns {
+        if header.frame_time_ns(decoder.decoded()) > clock_ns {
             break;
         }
-        decoder.next_frame(changed)?;
+        decoder
+            .next_frame(changed)
+            .map_err(|error| format!("decode video: {}", error.message()))?;
         for &y in changed.iter() {
             let y = usize::from(y);
-            // Borrow the row, then draw it.
-            let row: Vec<u8> = decoder.row(y).to_vec();
-            screen.draw_row(y, &row);
+            screen.draw_row(y, decoder.row(y));
+            let first_row = screen.top + y * screen.scale;
+            top = top.min(first_row);
+            bottom = bottom.max((first_row + screen.scale).min(screen.fb.height));
         }
-        let lag = clock_ns - due;
+    }
+    if decoder.decoded() == first {
+        return Ok(());
+    }
+    let present = if first == 0 {
+        screen.fb.present(0, 0, screen.fb.width, screen.fb.height)
+    } else if top < bottom {
+        let width = (usize::from(header.width) * screen.scale).min(screen.fb.width - screen.left);
+        screen.fb.present(screen.left, top, width, bottom - top)
+    } else {
+        Ok(())
+    };
+    present.map_err(|error| format!("present /dev/fb0: {error}"))?;
+    // The initial frame is prepared before the audio clock starts.
+    let presented_at = if first == 0 {
+        clock_ns
+    } else {
+        clock_ns.saturating_add(time::now().saturating_sub(started))
+    };
+    let period = header.frame_time_ns(1);
+    for frame in first..decoder.decoded() {
+        let lag = presented_at - header.frame_time_ns(frame);
         stats.max_lag_ns = stats.max_lag_ns.max(lag);
         if lag > period {
             stats.late += 1;
@@ -205,6 +231,17 @@ fn play(video_path: &str, audio_path: &str) -> core::result::Result<Stats, Strin
             / u64::from(header.fps_numerator)
             * frame_bytes
     };
+    let mut stats = Stats {
+        drawn: 0,
+        max_lag_ns: 0,
+        late: 0,
+        max_ahead_ns: 0,
+        max_behind_ns: 0,
+    };
+    let mut changed = Vec::new();
+    // Present the first frame before writing audio. On VirtIO this full
+    // transfer would otherwise compete with filling the playback ring.
+    catch_up(&mut decoder, &mut screen, 0, &mut stats, &mut changed)?;
     let started = time::now();
     let heard_ns = |written: u64, dsp: &mut Dsp, stats: &mut Stats| {
         let delay = dsp.delay().unwrap_or(0) as u64;
@@ -214,16 +251,6 @@ fn play(video_path: &str, audio_path: &str) -> core::result::Result<Stats, Strin
         stats.max_behind_ns = stats.max_behind_ns.max(elapsed.saturating_sub(heard));
         heard
     };
-    let bad = |error: bav::BavError| format!("{video_path}: {}", error.message());
-
-    let mut stats = Stats {
-        drawn: 0,
-        max_lag_ns: 0,
-        late: 0,
-        max_ahead_ns: 0,
-        max_behind_ns: 0,
-    };
-    let mut changed = Vec::new();
     let mut chunk = Vec::new();
     let mut written: u64 = 0;
     let mut slice = 1;
@@ -245,14 +272,14 @@ fn play(video_path: &str, audio_path: &str) -> core::result::Result<Stats, Strin
         written += count as u64;
         left -= count;
         let clock = heard_ns(written, &mut dsp, &mut stats);
-        catch_up(&mut decoder, &mut screen, clock, &mut stats, &mut changed).map_err(bad)?;
+        catch_up(&mut decoder, &mut screen, clock, &mut stats, &mut changed)?;
     }
     // The sound is all written: draw along as the rest is heard, then go
     // on by the clock if the video is longer.
     let audio_ns = written * 1_000_000_000 / bytes_per_second;
     loop {
         let clock = heard_ns(written, &mut dsp, &mut stats);
-        catch_up(&mut decoder, &mut screen, clock, &mut stats, &mut changed).map_err(bad)?;
+        catch_up(&mut decoder, &mut screen, clock, &mut stats, &mut changed)?;
         if clock >= audio_ns || decoder.decoded() == header.frames {
             break;
         }
@@ -261,7 +288,7 @@ fn play(video_path: &str, audio_path: &str) -> core::result::Result<Stats, Strin
     let drained = time::now();
     while decoder.decoded() < header.frames {
         let clock = audio_ns + (time::now() - drained);
-        catch_up(&mut decoder, &mut screen, clock, &mut stats, &mut changed).map_err(bad)?;
+        catch_up(&mut decoder, &mut screen, clock, &mut stats, &mut changed)?;
         time::sleep(5 * time::NANOS_PER_MILLISECOND);
     }
     dsp.sync().map_err(|error| format!("/dev/dsp: {error}"))?;

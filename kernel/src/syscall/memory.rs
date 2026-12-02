@@ -52,7 +52,7 @@ pub fn mmap<M: UserMemory>(
         let file = context
             .files
             .get(u32::try_from(fd).map_err(|_| Errno::EBADF)?)?;
-        let physical = file.inode.mmap(offset, length)?;
+        let mapping = file.inode.mmap(offset, length)?;
         if flags & (MAP_SHARED | MAP_PRIVATE) != MAP_SHARED || flags & MAP_FIXED_NOREPLACE != 0 {
             return Err(Errno::EINVAL);
         }
@@ -63,7 +63,7 @@ pub fn mmap<M: UserMemory>(
         {
             return Err(Errno::EACCES);
         }
-        return process.mmap_device(hint, length, protection, physical, flags & MAP_FIXED != 0);
+        return process.mmap_device(hint, length, protection, mapping, flags & MAP_FIXED != 0);
     }
     if flags & (MAP_SHARED | MAP_PRIVATE) != MAP_PRIVATE || flags & MAP_FIXED_NOREPLACE != 0 {
         return Err(Errno::EINVAL);

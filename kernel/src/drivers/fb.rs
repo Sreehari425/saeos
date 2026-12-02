@@ -5,25 +5,25 @@
 //! UEFI: the GOP framebuffer the firmware set up (registered at boot)
 //! BIOS: QEMU's VGA through Bochs VBE (drivers/bochs_vbe.rs), switched to
 //!       its graphics mode when /dev/fb0 is first opened
+//! QEMU: an optional VirtIO GPU, a separate scanout from the boot console
 //! ```
 //!
-//! While `/dev/fb0` is open the console stops drawing on the screen
+//! While `/dev/fb0` is open on the boot display, the console stops drawing
 //! ([`crate::drivers::console::take_screen`]); after the last close it
 //! clears it and draws again, and a Bochs VBE display goes back to VGA text
 //! mode. **Keep the descriptor open while drawing**, also through a
 //! mapping: the screen belongs to whoever has it open (a forked child
 //! shares the parent's open file).
 //!
-//! The device file: `read`/`write` at byte offsets, `mmap(MAP_SHARED)`
-//! (write-combining, shared with forked children), and the fbdev queries
-//! `FBIOGET_VSCREENINFO` and `FBIOGET_FSCREENINFO`. The mode is fixed per
+//! The device file supports byte I/O, shared mappings (including across fork),
+//! the two fbdev info queries, and explicit presentation. The mode is fixed per
 //! boot. Pixels are 32-bit; [`PixelOrder`] says where each colour is.
 
-use crate::fs::{Errno, FsResult, Inode, InodeKind, Stat};
+use crate::fs::{Errno, FsResult, Inode, InodeKind, Stat, inode::DeviceMapping};
 use crate::sync::SpinMutex;
 use crate::syscall::abi::{
-    FBIOGET_FSCREENINFO, FBIOGET_VSCREENINFO, ScreenInfo, encode_fix_screeninfo,
-    encode_var_screeninfo,
+    FB_PRESENT_SIZE, FBIOGET_FSCREENINFO, FBIOGET_VSCREENINFO, SAEOS_FB_PRESENT, ScreenInfo,
+    encode_fix_screeninfo, encode_var_screeninfo,
 };
 use alloc::boxed::Box;
 use alloc::sync::Arc;
@@ -50,6 +50,7 @@ pub struct Mode {
     /// Bytes per row.
     pub stride: usize,
     pub order: PixelOrder,
+    pub write_combining: bool,
 }
 
 impl Mode {
@@ -75,10 +76,23 @@ impl Mode {
     }
 }
 
+pub struct Rect {
+    pub x: usize,
+    pub y: usize,
+    pub width: usize,
+    pub height: usize,
+}
+
 /// A display a driver found.
 pub trait Display: Send {
     fn name(&self) -> &'static str;
     fn mode(&self) -> Mode;
+    fn shares_console(&self) -> bool {
+        true
+    }
+    fn present(&mut self, _rect: Rect) -> FsResult<()> {
+        Ok(())
+    }
     /// The first open: switch the display to `mode()` if it is not.
     fn activate(&mut self) {}
     /// The last close: give the screen back to the text console.
@@ -91,6 +105,7 @@ struct Registered {
     users: usize,
 }
 
+// Serialize presentation with open and close while leaving interrupts enabled.
 static DISPLAY: SpinMutex<Option<Registered>> = SpinMutex::new(None);
 
 /// Whether a display is already `/dev/fb0`.
@@ -101,11 +116,12 @@ pub fn registered() -> Option<&'static str> {
         .map(|registered| registered.display.name())
 }
 
-/// Offer a display; the first one stays (on UEFI the GOP framebuffer comes
-/// before PCI drivers). Returns whether it was taken.
+/// Register during boot. Prefer the first separate display over a boot display.
 pub fn register(display: Box<dyn Display>) -> bool {
     let mut registered = DISPLAY.lock();
-    if let Some(existing) = registered.as_ref() {
+    if let Some(existing) = registered.as_ref()
+        && (display.shares_console() || !existing.display.shares_console() || existing.users != 0)
+    {
         crate::kinfo!(
             "fb: {} not used, {} is /dev/fb0",
             display.name(),
@@ -155,6 +171,7 @@ pub fn register_gop(info: crate::boot::boot_info::FramebufferInfo) {
             // GOP counts the stride in pixels.
             stride: info.stride * 4,
             order,
+            write_combining: true,
         },
     }));
 }
@@ -186,7 +203,9 @@ pub fn open(ino: u64, fs_id: u64) -> FsResult<Arc<dyn Inode>> {
     let mut registered = DISPLAY.lock();
     let registered = registered.as_mut().ok_or(Errno::ENODEV)?;
     if registered.users == 0 {
-        crate::drivers::console::take_screen();
+        if registered.display.shares_console() {
+            crate::drivers::console::take_screen();
+        }
         registered.display.activate();
         let mode = registered.display.mode();
         // Start from black, not from whatever the console drew.
@@ -278,12 +297,43 @@ impl Inode for FbHandle {
         })
     }
 
-    fn mmap(&self, offset: u64, length: u64) -> FsResult<u64> {
+    fn ioctl_in(&self, request: u64, bytes: &[u8]) -> FsResult<()> {
+        if request != SAEOS_FB_PRESENT {
+            return Err(Errno::ENOTTY);
+        }
+        let bytes: &[u8; FB_PRESENT_SIZE] = bytes.try_into().map_err(|_| Errno::EINVAL)?;
+        let [x, y, width, height] = core::array::from_fn(|i| {
+            u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap()) as usize
+        });
+        if x.checked_add(width)
+            .is_none_or(|right| right > self.mode.width)
+            || y.checked_add(height)
+                .is_none_or(|bottom| bottom > self.mode.height)
+        {
+            return Err(Errno::EINVAL);
+        }
+        if width == 0 || height == 0 {
+            return Ok(());
+        }
+        let mut registered = DISPLAY.lock();
+        let display = &mut registered.as_mut().ok_or(Errno::ENODEV)?.display;
+        display.present(Rect {
+            x,
+            y,
+            width,
+            height,
+        })
+    }
+
+    fn mmap(&self, offset: u64, length: u64) -> FsResult<DeviceMapping> {
         let size = (self.mode.size() as u64).next_multiple_of(4096);
         if offset.checked_add(length).is_none_or(|end| end > size) {
             return Err(Errno::EINVAL);
         }
-        Ok(self.mode.physical + offset)
+        Ok(DeviceMapping {
+            physical: self.mode.physical + offset,
+            write_combining: self.mode.write_combining,
+        })
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -298,7 +348,7 @@ impl Drop for FbHandle {
             return;
         };
         registered.users -= 1;
-        if registered.users == 0 {
+        if registered.users == 0 && registered.display.shares_console() {
             registered.display.deactivate();
             crate::drivers::console::release_screen();
         }
@@ -310,6 +360,7 @@ pub fn reclaim_for_panic() {
     if let Some(mut registered) = DISPLAY.try_lock()
         && let Some(registered) = registered.as_mut()
         && registered.users > 0
+        && registered.display.shares_console()
     {
         registered.display.deactivate();
     }

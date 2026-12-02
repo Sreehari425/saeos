@@ -5,16 +5,17 @@
 //! let mut screen = Framebuffer::open()?;     // 960x720 on BIOS (QEMU), the GOP mode on UEFI
 //! screen.fill_rect(0, 0, 100, 50, 0xff0000); // colours are 0xRRGGBB
 //! screen.put(10, 10, 0xffffff);
+//! screen.present(0, 0, 100, 50)?;
 //! ```
 //!
-//! While a `Framebuffer` exists the screen is the program's: the kernel
-//! console stops drawing on it, and draws again once it is dropped (the
-//! last descriptor to `/dev/fb0` closed). Forked children share the
-//! mapping (and the open file).
+//! The boot console yields its display while the framebuffer is open. A
+//! separate VirtIO display leaves the boot console running. Forked children
+//! share the mapping and the open file.
 
 use crate::errno::{Errno, Result, check};
 use crate::raw;
 
+const SAEOS_FB_PRESENT: u64 = 0x4010_46e0;
 const FBIOGET_VSCREENINFO: u64 = 0x4600;
 const FBIOGET_FSCREENINFO: u64 = 0x4602;
 
@@ -79,6 +80,19 @@ impl Framebuffer {
 
     pub fn fd(&self) -> u32 {
         self.fd
+    }
+
+    /// Show the pixels in this rectangle. Finish drawing before calling and
+    /// leave the rectangle alone until this returns. On direct framebuffers,
+    /// the pixels are already visible.
+    pub fn present(&self, x: usize, y: usize, width: usize, height: usize) -> Result<()> {
+        let mut bytes = [0u8; 16];
+        for (chunk, value) in bytes.chunks_exact_mut(4).zip([x, y, width, height]) {
+            let value = u32::try_from(value).map_err(|_| Errno::EINVAL)?;
+            chunk.copy_from_slice(&value.to_le_bytes());
+        }
+        check(raw::ioctl(self.fd, SAEOS_FB_PRESENT, bytes.as_ptr() as u64))?;
+        Ok(())
     }
 
     /// A `0xRRGGBB` colour as this screen's pixel.

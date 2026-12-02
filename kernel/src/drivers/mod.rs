@@ -16,6 +16,10 @@ pub mod pci;
 pub mod serial;
 pub mod tty;
 pub mod vga;
+#[cfg(feature = "virtio-gpu")]
+pub mod virtio_gpu;
+#[cfg(any(feature = "virtio-gpu", feature = "virtio-rng"))]
+mod virtio_pci;
 #[cfg(feature = "virtio-rng")]
 pub mod virtio_rng;
 

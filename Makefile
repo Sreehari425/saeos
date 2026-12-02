@@ -68,7 +68,7 @@ UEFI_TEST_IMAGE := ./scripts/runner-uefi-x86_64.sh target/$(UEFI_TARGET)/debug/$
 .PHONY: check-std-lock userspace initramfs initramfs-test all bios uefi asm asm-bios asm-uefi run run-uefi run-debug run-uefi-debug debug debug-uefi gdb gdb-uefi symbolize check menuconfig defconfig tinyconfig olddefconfig savedefconfig
 .PHONY: net-test net-peer-test tcp-test prep-sshd run-sshd ssh-dev-image ssh-test rng-test
 .PHONY: authors
-.PHONY: headers_check headers_install clean distclean mrproper nix-gc fmt-check clippy host-test kani kani-mapping verus-check lean-check verify mm-test miri mm-stress mm-stress-uefi mm-guard-test fault-test panic-lock-test boot-test user-test sound-test fb-test badapple-test badapple-data iso iso-test test help
+.PHONY: headers_check headers_install clean distclean mrproper nix-gc fmt-check clippy host-test kani kani-mapping verus-check lean-check verify mm-test miri mm-stress mm-stress-uefi mm-guard-test fault-test panic-lock-test boot-test user-test sound-test fb-test virtio-gpu-test badapple-test badapple-data iso iso-test test help
 
 all: bios
 
@@ -219,7 +219,7 @@ miri:
 
 # Host tests plus every QEMU test on both boot paths; each run ends with the
 # kernel's own verdict through isa-debug-exit.
-test: host-test miri boot-test user-test net-peer-test tcp-test ssh-test rng-test sound-test fb-test badapple-test iso-test mm-guard-test fault-test panic-lock-test
+test: host-test miri boot-test user-test net-peer-test tcp-test ssh-test rng-test sound-test fb-test virtio-gpu-test badapple-test iso-test mm-guard-test fault-test panic-lock-test
 
 # Each target boots twice: on QEMU's default CPU, and with -cpu max, where
 # SMEP/SMAP exist and the user-memory test checks they are enforced.
@@ -368,7 +368,7 @@ sound-test: initramfs-test
 # back once it lets go (on BIOS: VGA text mode again, 720x400, with its
 # font). BIOS gets Bochs VBE at exactly 960x720, UEFI the firmware's GOP
 # mode.
-FB_RUN = CMDLINE='init=/test/bin/usertest -- fb $(3)' QEMU_TEST_EXPECT="usertest: fb PASS" \
+FB_RUN = CMDLINE='saeos.tty=shared init=/test/bin/usertest -- fb $(3)' QEMU_TEST_EXPECT="$$(printf '%s\n' $(5) 'usertest: fb PASS')" \
 	QEMU_TEST_SCREENDUMPS="$$(printf 'usertest: fb ready|%s\nusertest: fb released|%s' $(abspath $(2))-drawn.ppm $(abspath $(2))-console.ppm)" \
 	QEMU_TEST_POSTCHECK="./scripts/check-screen.py drawn $(2)-drawn.ppm $(3) && ./scripts/check-screen.py console $(2)-console.ppm $(4)" \
 	$(USER_TEST_RUN) $(1) -m 2G
@@ -377,7 +377,7 @@ fb-test: initramfs-test
 	cargo build -p $(KERNEL) --target $(BIOS_TARGET) --features $(BIOS_TEST_FEATURES),user-test
 	$(call FB_RUN,$(BIOS_TEST_IMAGE),target/fb-bios,960x720,720x400)
 	cargo build -p $(KERNEL) --target $(UEFI_TARGET) --features $(UEFI_TEST_FEATURES),user-test
-	$(call FB_RUN,$(UEFI_TEST_IMAGE),target/fb-uefi,)
+	$(call FB_RUN,$(UEFI_TEST_IMAGE),target/fb-uefi,,,'Using firmware GOP framebuffer')
 
 # Bad Apple's player on a generated clip (a square moving for 2 s, then a
 # known last frame, over a 440 Hz tone): every frame drawn, under 100 ms
@@ -385,15 +385,36 @@ fb-test: initramfs-test
 # and the tone recorded whole.
 BADAPPLE_RUN = CMDLINE='init=/bin/badapple -- /test/clip.bav /test/clip.wav --check' \
 	QEMU_TEST_EXPECT="$$(printf 'badapple: 61 frames\nbadapple: done')" \
-	QEMU_TEST_SCREENDUMPS="badapple: done|$(abspath $(2))-final.ppm" \
+	QEMU_TEST_SCREENDUMPS="badapple: done|$(abspath $(2))-final.ppm$(if $(3),|saeos-gpu)" \
 	QEMU_TEST_POSTCHECK="./scripts/check-screen.py bav-final $(2)-final.ppm && ./scripts/check-wav.py $(2).wav 440:2" \
-	$(USER_TEST_RUN) $(1) -m 2G -audiodev wav,id=snd,path=$(2).wav $(AC97_DEVICES)
+	$(USER_TEST_RUN) $(1) -m 2G -audiodev wav,id=snd,path=$(2).wav $(AC97_DEVICES) $(3)
 badapple-test: initramfs-test
 	./scripts/bav.py --self-test
 	cargo build -p $(KERNEL) --target $(BIOS_TARGET) --features $(BIOS_TEST_FEATURES),user-test
 	$(call BADAPPLE_RUN,$(BIOS_TEST_IMAGE),target/badapple-bios)
 	cargo build -p $(KERNEL) --target $(UEFI_TARGET) --features $(UEFI_TEST_FEATURES),user-test
 	$(call BADAPPLE_RUN,$(UEFI_TEST_IMAGE),target/badapple-uefi)
+
+# VirtIO uses its own scanout while the standard VGA/GOP console keeps drawing.
+VIRTIO_GPU := -vga std -device virtio-gpu-pci$(COMMA)id=saeos-gpu$(COMMA)disable-legacy=on$(COMMA)xres=1024$(COMMA)yres=768
+GPU_TARGET = $(abspath $(2))
+GPU_FB_RUN = CMDLINE='saeos.tty=shared init=/test/bin/usertest -- fb-virtio' QEMU_TEST_EXPECT='usertest: fb PASS' \
+	QEMU_TEST_SCREENDUMPS="$$(printf '%s\n' 'usertest: fb console baseline|$(GPU_TARGET)-console-before.ppm' \
+		'usertest: fb ready|$(GPU_TARGET)-console-during.ppm' 'usertest: fb ready|$(GPU_TARGET)-drawn.ppm|saeos-gpu' \
+		'usertest: fb released|$(GPU_TARGET)-released.ppm|saeos-gpu' 'usertest: fbtest picture|$(GPU_TARGET)-fbtest.ppm|saeos-gpu')" \
+	QEMU_TEST_POSTCHECK="cmp $(2)-drawn.ppm $(2)-released.ppm && \
+		./scripts/check-screen.py drawn $(2)-drawn.ppm 1024x768 && \
+		./scripts/check-screen.py fbtest $(2)-fbtest.ppm 1024x768 && \
+		./scripts/check-screen.py console-active $(2)-console-during.ppm $(2)-console-before.ppm" \
+	$(USER_TEST_RUN) $(1) -m 2G $(VIRTIO_GPU)
+
+virtio-gpu-test: initramfs-test
+	cargo build -p $(KERNEL) --target $(BIOS_TARGET) --features $(BIOS_TEST_FEATURES),user-test,virtio-gpu
+	$(call GPU_FB_RUN,$(BIOS_TEST_IMAGE),target/virtio-gpu-bios)
+	$(call BADAPPLE_RUN,$(BIOS_TEST_IMAGE),target/virtio-badapple-bios,$(VIRTIO_GPU))
+	cargo build -p $(KERNEL) --target $(UEFI_TARGET) --features $(UEFI_TEST_FEATURES),user-test,virtio-gpu
+	$(call GPU_FB_RUN,$(UEFI_TEST_IMAGE),target/virtio-gpu-uefi)
+	$(call BADAPPLE_RUN,$(UEFI_TEST_IMAGE),target/virtio-badapple-uefi,$(VIRTIO_GPU))
 
 # Bad Apple itself, from the original video (ffmpeg; not part of the
 # tests): initramfs/badapple/ (git-ignored), played by `badapple`.
@@ -515,15 +536,19 @@ authors:
 help:
 	@echo "SaeOS build targets:"
 	@echo "  all bios uefi asm asm-bios asm-uefi run run-uefi run-debug run-uefi-debug check"
-	@printf '%s\n' '  UEFI example with DHCP networking and HDA audio' \
+	@printf '%s\n' '  UEFI example with VirtIO graphics, DHCP networking, and AC97 audio' \
 	    '    make run-uefi KVM=false RUN_MEM=16G CMDLINE="loglevel=debug" \' \
-	    '      QEMU_ARGS="-cpu max -nic user,model=e1000" SOUND=pipewire SOUND_CARD=hda' \
+	    '      QEMU_ARGS="-cpu max -nic user,model=e1000 -display gtk \' \
+	    '        $(VIRTIO_GPU)" \' \
+	    '      SOUND=pipewire SOUND_CARD=ac97' \
+	    '    Enable Drivers -> VirtIO GPU 2D in make menuconfig.' \
+	    '    Run fbtest in SaeOS and select the VirtIO output from the QEMU View menu.' \
 	    '    With KVM and host RDRAND, use KVM=true and -cpu host.'
 	@echo "  userspace initramfs initramfs-test (from initramfs.toml)"
 	@echo "  prep-sshd sets the SaeOS development password; run-sshd starts QEMU with host SSH"
 	@echo "  iso: target/saeos.iso for BIOS and UEFI, CD or USB stick (CMDLINE built in)"
 	@echo "  menuconfig defconfig tinyconfig olddefconfig savedefconfig"
-	@echo "  test boot-test user-test net-test net-peer-test tcp-test ssh-test rng-test sound-test fb-test badapple-test iso-test host-test miri mm-stress mm-stress-uefi mm-guard-test fault-test panic-lock-test"
+	@echo "  test boot-test user-test net-test net-peer-test tcp-test ssh-test rng-test sound-test fb-test virtio-gpu-test badapple-test iso-test host-test miri mm-stress mm-stress-uefi mm-guard-test fault-test panic-lock-test"
 	@echo "  kani-mapping (bounded Kani checks of the production mapping planner)"
 	@echo "  verify (kani + verus-check + lean-check); each proof tool is optional"
 	@echo "  fmt-check clippy"

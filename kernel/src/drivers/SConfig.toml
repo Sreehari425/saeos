@@ -58,3 +58,11 @@ type = "bool"
 default = true
 feature = "virtio-rng"
 help = "Accept host entropy from a modern VirtIO PCI entropy device."
+
+[[option]]
+id = "virtio_gpu"
+name = "VirtIO GPU 2D"
+type = "bool"
+default = false
+feature = "virtio-gpu"
+help = "Use a modern non-VGA VirtIO GPU PCI device for /dev/fb0 on a separate QEMU output."

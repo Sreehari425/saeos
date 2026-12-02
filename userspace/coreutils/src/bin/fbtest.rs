@@ -1,6 +1,6 @@
 //! `fbtest [SECONDS]`: draw a test picture on `/dev/fb0` (red, green,
 //! blue and white quadrants in a white border) and keep it up for SECONDS
-//! (default 3), then give the screen back to the console.
+//! (default 3), then close the framebuffer.
 
 #![no_std]
 #![no_main]
@@ -39,6 +39,9 @@ fn main(_args: Args) -> i32 {
     screen.fill_rect(0, height - border, width, border, 0xffffff);
     screen.fill_rect(0, 0, border, height, 0xffffff);
     screen.fill_rect(width - border, 0, border, height, 0xffffff);
+    if let Err(error) = screen.present(0, 0, width, height) {
+        return coreutils::report("fbtest", "present /dev/fb0", error);
+    }
     time::sleep(seconds * time::NANOS_PER_SECOND);
     drop(screen);
     println!("fbtest: {width}x{height}");

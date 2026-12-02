@@ -1,104 +1,7 @@
 //! Polled modern VirtIO PCI entropy device. The device owns the DMA buffer
 //! between publication in the available ring and a matching used entry.
 
-#[cfg(not(host_model))]
-use crate::drivers::pci;
-#[cfg(host_model)]
-use crate::pci;
-use pci::{
-    config::ConfigSpace,
-    device::{Bar, PciDevice},
-};
-
-const CAP_VENDOR: u8 = 9;
-const CAP_COMMON: u8 = 1;
-const CAP_NOTIFY: u8 = 2;
 const MAX_SEED: usize = 48;
-
-#[derive(Clone, Copy)]
-struct Region {
-    bar: usize,
-    offset: u32,
-    length: u32,
-}
-
-struct Layout {
-    common: Region,
-    notify: Region,
-    multiplier: u32,
-}
-
-fn layout(config: &dyn ConfigSpace, device: &PciDevice) -> Result<Layout, &'static str> {
-    let mut common = None;
-    let mut notify = None;
-    for &(id, offset) in &device.capabilities {
-        if id != CAP_VENDOR {
-            continue;
-        }
-        if !(0x40..=0xfc).contains(&offset) || offset & 3 != 0 {
-            return Err("invalid VirtIO PCI capability offset");
-        }
-        let kind = config.read8(device.address, offset + 3);
-        let minimum = match kind {
-            CAP_COMMON => 16,
-            CAP_NOTIFY => 20,
-            _ => continue,
-        };
-        let cap_len = config.read8(device.address, offset + 2);
-        if cap_len < minimum || u16::from(offset) + u16::from(cap_len) > 256 {
-            return Err("truncated VirtIO PCI capability");
-        }
-        let region = Region {
-            bar: usize::from(config.read8(device.address, offset + 4)),
-            offset: config.read32(device.address, offset + 8),
-            length: config.read32(device.address, offset + 12),
-        };
-        let required = if kind == CAP_COMMON { 56 } else { 2 };
-        let alignment = if kind == CAP_COMMON { 4 } else { 2 };
-        let Some(Some(Bar::Memory { address, size, .. })) = device.bars.get(region.bar) else {
-            return Err("VirtIO PCI capability needs a memory BAR");
-        };
-        if region.length < required
-            || address
-                .checked_add(u64::from(region.offset))
-                .is_none_or(|start| !start.is_multiple_of(alignment))
-            || u64::from(region.offset) + u64::from(region.length) > *size
-            || address.checked_add(*size).is_none()
-        {
-            return Err("invalid VirtIO PCI capability range");
-        }
-        if kind == CAP_COMMON {
-            if common.replace(region).is_some() {
-                return Err("duplicate VirtIO common capability");
-            }
-        } else if notify
-            .replace((region, config.read32(device.address, offset + 16)))
-            .is_some()
-        {
-            return Err("duplicate VirtIO notify capability");
-        }
-    }
-    let common = common.ok_or("missing VirtIO common capability")?;
-    let (notify, multiplier) = notify.ok_or("missing VirtIO notify capability")?;
-    Ok(Layout {
-        common,
-        notify,
-        multiplier,
-    })
-}
-
-fn notification_offset(region: Region, multiplier: u32, queue: u16) -> Result<u32, &'static str> {
-    let offset = u32::from(queue)
-        .checked_mul(multiplier)
-        .ok_or("VirtIO notify offset overflow")?;
-    if offset & 1 != 0 || offset.checked_add(2).is_none_or(|end| end > region.length) {
-        return Err("VirtIO notify offset outside capability");
-    }
-    region
-        .offset
-        .checked_add(offset)
-        .ok_or("VirtIO notify offset overflow")
-}
 
 fn completion(
     expected: u16,
@@ -120,29 +23,12 @@ fn completion(
 
 #[cfg(not(host_model))]
 mod driver {
-    use super::{MAX_SEED, completion, layout, notification_offset};
-    use crate::drivers::pci::{
-        self,
-        config::{
-            Address, COMMAND, COMMAND_BUS_MASTER, COMMAND_INTX_DISABLE, COMMAND_MEMORY, ConfigSpace,
-        },
-        device::{Bar, PciDevice},
-    };
-    use crate::mm::{
-        PhysAddr,
-        dma::{DmaBuffer, DmaConstraints},
-        paging::map_mmio,
-    };
+    use super::{MAX_SEED, completion};
+    use crate::drivers::pci::device::PciDevice;
+    use crate::drivers::virtio_pci::{Transport, read, write};
+    use crate::mm::dma::{DmaBuffer, DmaConstraints};
     use crate::random::wipe;
     use crate::sync::IrqSpinMutex;
-    use core::ptr::{read_volatile, write_volatile};
-
-    const ACKNOWLEDGE: u8 = 1;
-    const DRIVER: u8 = 2;
-    const DRIVER_OK: u8 = 4;
-    const FEATURES_OK: u8 = 8;
-    const NEEDS_RESET: u8 = 64;
-    const FAILED: u8 = 128;
 
     // One descriptor, one entry in each ring. Align used entries to 4 bytes.
     const DESC: u64 = 0;
@@ -151,8 +37,7 @@ mod driver {
     const DATA: u64 = 64;
 
     struct Device {
-        address: Address,
-        common: u64,
+        transport: Transport,
         notify: u64,
         dma: DmaBuffer,
         used_index: u16,
@@ -160,43 +45,6 @@ mod driver {
     }
 
     static DEVICE: IrqSpinMutex<Option<Device>> = IrqSpinMutex::new(None);
-
-    // Register and ring offsets are aligned to the specified width, within
-    // the validated MMIO or DMA allocation. The queue is owned by this driver.
-    fn read<T: Copy>(base: u64, offset: u64) -> T {
-        unsafe { read_volatile((base + offset) as *const T) }
-    }
-
-    fn write<T>(base: u64, offset: u64, value: T) {
-        unsafe { write_volatile((base + offset) as *mut T, value) }
-    }
-
-    fn reset(common: u64) -> bool {
-        write(common, 0x14, 0u8);
-        (0..100_000).any(|_| {
-            core::hint::spin_loop();
-            read::<u8>(common, 0x14) == 0
-        })
-    }
-
-    fn map_region(
-        device: &PciDevice,
-        bar: usize,
-        offset: u32,
-        len: u64,
-    ) -> Result<u64, &'static str> {
-        let Some(Bar::Memory { address, .. }) = device.bars[bar] else {
-            return Err("VirtIO entropy BAR is not MMIO");
-        };
-        // The capability and register range have already been checked. Map
-        // only the pages the driver touches, even when the BAR is large.
-        let start = address + u64::from(offset);
-        start
-            .checked_add(len)
-            .and_then(|end| end.checked_next_multiple_of(4096))
-            .ok_or("VirtIO entropy MMIO range overflow")?;
-        map_mmio(PhysAddr(start), len).map(|address| address.0)
-    }
 
     pub fn matches(device: &PciDevice) -> bool {
         device.vendor == 0x1af4 && device.device_id == 0x1044
@@ -207,78 +55,31 @@ mod driver {
         if slot.is_some() {
             return Err("only one VirtIO entropy device is supported");
         }
-        let config = pci::config_space();
-        let regions = layout(config, device)?;
-        let address = device.address;
-        let common = map_region(device, regions.common.bar, regions.common.offset, 56)?;
-
-        let command = (config.read16(address, COMMAND) | COMMAND_MEMORY | COMMAND_INTX_DISABLE)
-            & !COMMAND_BUS_MASTER;
-        config.write16(address, COMMAND, command);
-        if !reset(common) {
-            return Err("VirtIO entropy reset timed out");
-        }
-        match initialize(device, common, &regions) {
+        let transport = Transport::open(device)?;
+        match initialize(device, transport) {
             Ok(device) => {
-                config.write16(address, COMMAND, command | COMMAND_BUS_MASTER);
-                write(common, 0x14, ACKNOWLEDGE | DRIVER | FEATURES_OK | DRIVER_OK);
+                device.transport.start();
                 *slot = Some(device);
                 Ok(())
             }
             Err(error) => {
-                write(common, 0x14, read::<u8>(common, 0x14) | FAILED);
+                transport.mark_failed();
                 Err(error)
             }
         }
     }
 
-    fn initialize(
-        device: &PciDevice,
-        common: u64,
-        regions: &super::Layout,
-    ) -> Result<Device, &'static str> {
-        write(common, 0x14, ACKNOWLEDGE);
-        write(common, 0x14, ACKNOWLEDGE | DRIVER);
-        write(common, 0x00, 1u32);
-        if read::<u32>(common, 0x04) & 1 == 0 {
-            return Err("VirtIO entropy device lacks VERSION_1");
-        }
-        write(common, 0x08, 0u32);
-        write(common, 0x0c, 0u32);
-        write(common, 0x08, 1u32);
-        write(common, 0x0c, 1u32);
-        write(common, 0x14, ACKNOWLEDGE | DRIVER | FEATURES_OK);
-        if read::<u8>(common, 0x14) & FEATURES_OK == 0 {
-            return Err("VirtIO entropy rejected features");
-        }
-        if read::<u16>(common, 0x12) == 0 {
-            return Err("VirtIO entropy request queue missing");
-        }
-        write(common, 0x16, 0u16);
-        if read::<u16>(common, 0x18) == 0 || read::<u16>(common, 0x1c) != 0 {
-            return Err("invalid VirtIO entropy queue geometry");
-        }
-        let notify_off = read::<u16>(common, 0x1e);
-        let notify_offset = notification_offset(regions.notify, regions.multiplier, notify_off)?;
-        let notify = map_region(device, regions.notify.bar, notify_offset, 2)?;
-        write(common, 0x18, 1u16);
-        if read::<u16>(common, 0x18) != 1 {
-            return Err("VirtIO entropy rejected queue size");
-        }
+    fn initialize(device: &PciDevice, transport: Transport) -> Result<Device, &'static str> {
+        transport.negotiate_version_1()?;
+        let notify = transport.select_queue(device, 0, 1)?;
         let dma = DmaBuffer::new(DATA as usize + MAX_SEED, DmaConstraints::BELOW_4G)
             .map_err(|_| "could not allocate VirtIO entropy DMA buffer")?;
         let phys = dma.device_address().0;
         write(dma.as_ptr() as u64, AVAIL, 1u16); // VRING_AVAIL_F_NO_INTERRUPT
-        for (register, offset) in [(0x20, DESC), (0x28, AVAIL), (0x30, USED)] {
-            let value = phys + offset;
-            write(common, register, value as u32);
-            write(common, register + 4, (value >> 32) as u32);
-        }
         dma.sync_for_device();
-        write(common, 0x1c, 1u16);
+        transport.enable_queue(phys + DESC, phys + AVAIL, phys + USED);
         Ok(Device {
-            address: device.address,
-            common,
+            transport,
             notify,
             dma,
             used_index: 0,
@@ -288,8 +89,7 @@ mod driver {
 
     impl Device {
         fn poll(&mut self, output: &mut [u8]) -> Result<usize, &'static str> {
-            let status = read::<u8>(self.common, 0x14);
-            if status & (NEEDS_RESET | FAILED) != 0 || status & DRIVER_OK == 0 {
+            if !self.transport.ready() {
                 return Err("VirtIO entropy device is no longer ready");
             }
             let base = self.dma.as_ptr() as u64;
@@ -338,11 +138,7 @@ mod driver {
         }
 
         fn stop(mut self) {
-            let stopped = reset(self.common);
-            let config = pci::config_space();
-            let command = config.read16(self.address, COMMAND);
-            config.write16(self.address, COMMAND, command & !COMMAND_BUS_MASTER);
-            if stopped {
+            if self.transport.stop() {
                 self.dma.sync_for_cpu();
                 wipe(&mut self.dma.as_mut_slice()[DATA as usize..]);
             } else {
@@ -379,7 +175,11 @@ pub use driver::{available, matches, poll, probe};
 #[cfg(all(test, host_model))]
 mod tests {
     use super::*;
-    use crate::pci::config::Address;
+    use crate::pci::{
+        config::{Address, ConfigSpace},
+        device::{Bar, PciDevice},
+    };
+    use crate::virtio_pci::{CAP_COMMON, CAP_NOTIFY, CAP_VENDOR, layout, notification_offset};
     use alloc::vec;
 
     struct Config([u8; 256]);

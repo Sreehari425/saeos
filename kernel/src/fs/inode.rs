@@ -15,6 +15,12 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
 
+/// Borrowed, page-aligned physical memory mapped into userspace.
+pub struct DeviceMapping {
+    pub physical: u64,
+    pub write_combining: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InodeKind {
     File,
@@ -171,10 +177,13 @@ pub trait Inode: Send + Sync + Any {
         Ok(None)
     }
 
-    /// `mmap(MAP_SHARED)` of `length` bytes at `offset`: the physical
-    /// address of device memory to map (page-aligned). Only devices that
-    /// are memory (`/dev/fb0`) can.
-    fn mmap(&self, _offset: u64, _length: u64) -> FsResult<u64> {
+    /// An ioctl with a fixed-size input copied by the syscall.
+    fn ioctl_in(&self, _request: u64, _bytes: &[u8]) -> FsResult<()> {
+        Err(Errno::ENOTTY)
+    }
+
+    /// `mmap(MAP_SHARED)` of `length` bytes at `offset` on a memory-backed device.
+    fn mmap(&self, _offset: u64, _length: u64) -> FsResult<DeviceMapping> {
         Err(Errno::ENODEV)
     }
 

@@ -17,12 +17,6 @@ use proto::{
     EfiSystemTable,
 };
 
-// Static handle buffer — enough for up to 64 GOP handles (8 bytes each on x86_64)
-#[cfg(feature = "framebuffer")]
-const HANDLE_BUF_SIZE: usize = 64 * 8;
-#[cfg(feature = "framebuffer")]
-static mut HANDLE_BUF: [u8; HANDLE_BUF_SIZE] = [0u8; HANDLE_BUF_SIZE];
-
 // Memory map buffer — must be at least 8-byte aligned because
 // EfiMemoryDescriptor contains u64 fields and we cast the buffer pointer
 // directly to *const EfiMemoryDescriptor. A bare [u8; N] has alignment 1
@@ -324,22 +318,20 @@ pub unsafe extern "efiapi" fn efi_main(
         let fb_info = {
             // Step 1: Try GOP via LocateHandle (ByProtocol)
             let mut gop_ptr: *mut EfiGraphicsOutputProtocol = core::ptr::null_mut();
-            let mut buf_size: usize = HANDLE_BUF_SIZE;
-            let handles_ptr = core::ptr::addr_of_mut!(HANDLE_BUF) as *mut EfiHandle;
+            let mut handles: [EfiHandle; 64] = [core::ptr::null_mut(); 64];
+            let mut buf_size = core::mem::size_of_val(&handles);
 
             let locate_status = (bs.locate_handle)(
                 2, // ByProtocol
                 &EFI_GRAPHICS_OUTPUT_PROTOCOL_GUID,
                 core::ptr::null_mut(),
                 &mut buf_size,
-                handles_ptr,
+                handles.as_mut_ptr(),
             );
 
             if locate_status == EFI_SUCCESS && buf_size > 0 {
                 let num_handles = buf_size / core::mem::size_of::<EfiHandle>();
-                let handles_slice = core::slice::from_raw_parts(handles_ptr, num_handles);
-
-                for &handle in handles_slice {
+                for &handle in handles.iter().take(num_handles) {
                     if handle.is_null() {
                         continue;
                     }
@@ -395,6 +387,9 @@ pub unsafe extern "efiapi" fn efi_main(
 
             // Step 2: Extract GOP framebuffer (if found)
             let gop_fb = extract_framebuffer(gop_ptr);
+            if gop_fb.is_some() {
+                serial_str("[UEFI] Using firmware GOP framebuffer.\n");
+            }
 
             // Step 4: If GOP was unavailable, probe Bochs VBE hardware directly
             // (works with QEMU's -vga std after ExitBootServices)

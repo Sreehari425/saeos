@@ -11,7 +11,7 @@
 # ("h i ret ctrl-d"); QEMU_TEST_SERIAL is text (with \r, \x7f escapes)
 # sent to the serial port. See scripts/qemu-input.py.
 #
-# QEMU_TEST_SCREENDUMPS takes screenshots: lines of `marker|/path.ppm`,
+# QEMU_TEST_SCREENDUMPS takes screenshots: lines of `marker|/path.ppm[|device]`,
 # each saved once its marker appears in the log.
 #
 # QEMU_TEST_POSTCHECK is a command run after a PASS (e.g. checking a file
@@ -43,10 +43,10 @@ if [ -n "${QEMU_TEST_KEYS:-}" ]; then
     "$(dirname "$0")/qemu-input.py" "$LOG_FILE" "$INPUT_MARKER" keys "$MONITOR" "$QEMU_TEST_KEYS" &
 fi
 if [ -n "${QEMU_TEST_SCREENDUMPS:-}" ]; then
-    while IFS='|' read -r marker path; do
+    while IFS='|' read -r marker path device; do
         [ -z "$marker" ] && continue
         rm -f "$path"
-        "$(dirname "$0")/qemu-input.py" "$LOG_FILE" "$marker" screendump "$MONITOR" "$path" &
+        "$(dirname "$0")/qemu-input.py" "$LOG_FILE" "$marker" screendump "$MONITOR" "$path" "${device:-}" &
     done <<< "$QEMU_TEST_SCREENDUMPS"
 fi
 # The guest's serial input is QEMU's stdin: a FIFO when there is text to

@@ -188,12 +188,12 @@ impl ProcessOps for FakeProcess {
         hint: u64,
         length: u64,
         protection: Protection,
-        physical: u64,
+        mapping: crate::fs::inode::DeviceMapping,
         fixed: bool,
     ) -> Result<u64, Errno> {
         self.map
             .borrow_mut()
-            .mmap_device(hint, length, protection, physical, fixed)
+            .mmap_device(hint, length, protection, mapping.physical, fixed)
             .map(|change| change.address)
     }
 
@@ -682,14 +682,21 @@ impl crate::fs::Inode for FakeDevice {
         crate::fs::InodeKind::CharDevice
     }
 
-    fn mmap(&self, offset: u64, length: u64) -> crate::fs::FsResult<u64> {
+    fn mmap(
+        &self,
+        offset: u64,
+        length: u64,
+    ) -> crate::fs::FsResult<crate::fs::inode::DeviceMapping> {
         if offset
             .checked_add(length)
             .is_none_or(|end| end > DEVICE_BYTES)
         {
             return Err(Errno::EINVAL);
         }
-        Ok(DEVICE_MEMORY + offset)
+        Ok(crate::fs::inode::DeviceMapping {
+            physical: DEVICE_MEMORY + offset,
+            write_combining: true,
+        })
     }
 
     fn ioctl_out(&self, request: u64) -> crate::fs::FsResult<Option<Vec<u8>>> {

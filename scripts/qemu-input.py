@@ -3,7 +3,7 @@
 
 usage: qemu-input.py LOG MARKER keys MONITOR_SOCKET "h e l l o ret ..."
        qemu-input.py LOG MARKER serial FIFO "text with \\r and \\x7f escapes"
-       qemu-input.py LOG MARKER screendump MONITOR_SOCKET /path/to/screen.ppm
+       qemu-input.py LOG MARKER screendump MONITOR_SOCKET /path/to/screen.ppm [DEVICE]
 
 `keys` sends QEMU key names (`sendkey`, so the guest sees PS/2 scancodes)
 through the monitor socket; `serial` writes bytes to the FIFO that feeds
@@ -62,7 +62,10 @@ elif mode == "serial":
 elif mode == "screendump":
     monitor = connect(target)
     monitor.settimeout(0.5)
-    monitor.sendall(f"screendump {payload}\n".encode())
+    device = sys.argv[6] if len(sys.argv) > 6 else ""
+    output = '"' + payload.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    selector = f" {device} 0" if device else ""
+    monitor.sendall(f"screendump {output}{selector}\n".encode())
     # Done once the file stops growing.
     size = -1
     for _ in range(100):

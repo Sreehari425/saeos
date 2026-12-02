@@ -22,6 +22,7 @@ mod signal;
 pub mod time;
 
 use crate::fs::credentials::{CredentialChange, Credentials, MAX_GROUPS};
+use crate::fs::inode::DeviceMapping;
 use crate::fs::terminal::Terminal;
 use crate::fs::vfs::Vfs;
 use crate::fs::{Errno, FileTable};
@@ -85,14 +86,14 @@ pub trait ProcessOps {
         protection: Protection,
         fixed: bool,
     ) -> Result<u64, Errno>;
-    /// Map device memory at `physical` (page-aligned), shared; returns its
+    /// Map borrowed device memory, shared; returns its
     /// address.
     fn mmap_device(
         &self,
         hint: u64,
         length: u64,
         protection: Protection,
-        physical: u64,
+        mapping: DeviceMapping,
         fixed: bool,
     ) -> Result<u64, Errno>;
     fn munmap(&self, start: u64, length: u64) -> Result<(), Errno>;
@@ -430,6 +431,15 @@ fn ioctl<M: UserMemory>(
         }
         return Ok(0);
     }
+    if request == abi::SAEOS_FB_PRESENT {
+        if !file.flags.contains(crate::fs::OpenFlags::WRITE) {
+            return Err(Errno::EBADF);
+        }
+        let mut bytes = [0; abi::FB_PRESENT_SIZE];
+        context.memory.read(argument, &mut bytes)?;
+        file.inode.ioctl_in(request, &bytes)?;
+        return Ok(0);
+    }
     // Requests that fill in a struct (the fbdev queries).
     if let Some(bytes) = file.inode.ioctl_out(request)? {
         context.memory.write(argument, &bytes)?;
@@ -679,8 +689,8 @@ fn getdents64<M: UserMemory>(
 #[cfg(not(host_model))]
 mod kernel {
     use super::{
-        Context, CredentialChange, Credentials, Outcome, ProcessOps, Protection, SignalAction,
-        dispatch,
+        Context, CredentialChange, Credentials, DeviceMapping, Outcome, ProcessOps, Protection,
+        SignalAction, dispatch,
     };
     use crate::arch::x86_64::syscall::UserFrame;
     use crate::fs::Errno;
@@ -926,7 +936,7 @@ mod kernel {
             hint: u64,
             length: u64,
             protection: Protection,
-            physical: u64,
+            mapping: DeviceMapping,
             fixed: bool,
         ) -> Result<u64, Errno> {
             user_memory::mmap_device(
@@ -934,7 +944,7 @@ mod kernel {
                 hint,
                 length,
                 protection,
-                physical,
+                mapping,
                 fixed,
             )
         }

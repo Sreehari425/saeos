@@ -8,10 +8,10 @@
 //! consistent state instead of leaving half a mapping behind.
 //!
 //! Device memory (`mmap` of `/dev/fb0`) is mapped, not allocated: its
-//! pages are borrowed (unmapping never frees them), write-combining like
-//! the kernel's own framebuffer mapping, and shared with forked children.
+//! pages are borrowed (unmapping never frees them), use the same cache type
+//! as the kernel mapping, and are shared with forked children.
 
-use crate::fs::Errno;
+use crate::fs::{Errno, inode::DeviceMapping};
 use crate::mm::address_space::{self, OwnedSpace};
 use crate::mm::paging::{AddressSpace, MappingOwnership, PageFlags};
 use crate::mm::vma::{BrkChange, PAGE_SIZE, Protection, Span};
@@ -156,9 +156,10 @@ pub fn mmap_device(
     hint: u64,
     length: u64,
     protection: Protection,
-    physical: u64,
+    mapping: DeviceMapping,
     fixed: bool,
 ) -> Result<u64, Errno> {
+    let physical = mapping.physical;
     with_space(id, |owned| {
         let saved = owned.map.clone();
         let change = owned
@@ -169,7 +170,7 @@ pub fn mmap_device(
         }
         // PWT selects write-combining through PAT_LAYOUT (as
         // PageFlags::FRAMEBUFFER does for the kernel).
-        let flags = page_flags(protection).with_cache(true, false);
+        let flags = page_flags(protection).with_cache(mapping.write_combining, false);
         let mut mapped = change.new.start;
         let mut result = Ok(());
         for page in pages(&change.new) {

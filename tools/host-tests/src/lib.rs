@@ -143,6 +143,9 @@ mod http_tests;
 #[path = "../../../kernel/src/random/mod.rs"]
 mod random;
 #[cfg(test)]
+#[path = "../../../kernel/src/drivers/virtio_pci.rs"]
+mod virtio_pci;
+#[cfg(test)]
 #[path = "../../../kernel/src/drivers/virtio_rng.rs"]
 mod virtio_rng;
 

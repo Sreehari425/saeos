@@ -221,6 +221,8 @@ pub fn terminal_window_size() -> [u8; WINSIZE_SIZE] {
     size
 }
 
+pub const SAEOS_FB_PRESENT: u64 = 0x4010_46e0;
+pub const FB_PRESENT_SIZE: usize = 16;
 pub const FBIOGET_VSCREENINFO: u64 = 0x4600;
 pub const FBIOGET_FSCREENINFO: u64 = 0x4602;
 pub const FB_VAR_SCREENINFO_SIZE: usize = 160;

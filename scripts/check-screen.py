@@ -3,6 +3,8 @@
 
 usage: check-screen.py drawn SCREEN.ppm [WIDTHxHEIGHT]
        check-screen.py console SCREEN.ppm [WIDTHxHEIGHT]
+       check-screen.py fbtest SCREEN.ppm WIDTHxHEIGHT
+       check-screen.py console-active AFTER.ppm BEFORE.ppm
        check-screen.py bav-final SCREEN.ppm
        check-screen.py --self-test
 
@@ -71,7 +73,7 @@ def expected_colour(width, height, x, y):
     return [[RED, GREEN], [BLUE, WHITE]][y >= height // 2][x >= width // 2]
 
 
-def drawn_problems(image, expected_size=None):
+def drawn_problems(image, expected_size=None, fbtest=False):
     width, height, data = image
     problems = []
     if expected_size and (width, height) != expected_size:
@@ -81,13 +83,18 @@ def drawn_problems(image, expected_size=None):
         row = data[y * width * 3 : (y + 1) * width * 3]
         for x in range(width):
             found = tuple(row[x * 3 : x * 3 + 3])
-            if found != expected_colour(width, height, x, y):
-                wrong.append((x, y, found))
+            if fbtest:
+                border = x < 8 or y < 8 or x >= width - 8 or y >= height - 8
+                want = WHITE if border else [[RED, GREEN], [BLUE, WHITE]][y >= height // 2][x >= width // 2]
+            else:
+                want = expected_colour(width, height, x, y)
+            if found != want:
+                wrong.append((x, y, found, want))
     if wrong:
-        x, y, found = wrong[0]
+        x, y, found, want = wrong[0]
         problems.append(
             f"{len(wrong)} pixels differ from the picture; the first at ({x}, {y}) is {found}, "
-            f"expected {expected_colour(width, height, x, y)}"
+            f"expected {want}"
         )
     return problems
 
@@ -199,7 +206,7 @@ def main():
     if sys.argv[1:] == ["--self-test"]:
         self_test()
         return
-    if len(sys.argv) < 3 or sys.argv[1] not in ("drawn", "console", "bav-final"):
+    if len(sys.argv) < 3 or sys.argv[1] not in ("drawn", "console", "bav-final", "fbtest", "console-active"):
         raise SystemExit(__doc__)
     image = read_ppm(sys.argv[2])
     if sys.argv[1] == "bav-final":
@@ -210,12 +217,19 @@ def main():
             raise SystemExit(f"check-screen: {sys.argv[2]} FAILED")
         print(f"check-screen: {sys.argv[2]}: {image[0]}x{image[1]} last frame: PASS")
         return
-    if sys.argv[1] == "drawn":
+    if sys.argv[1] == "console-active":
+        earlier = read_ppm(sys.argv[3])
+        changed_bytes = sum(after != before for after, before in zip(image[2], earlier[2]))
+        if image[:2] != earlier[:2] or changed_bytes < 100 or not any(image[2]):
+            raise SystemExit("check-screen: boot console did not draw while VirtIO was open")
+        print(f"check-screen: {sys.argv[2]}: boot console continued drawing: PASS")
+        return
+    if sys.argv[1] in ("drawn", "fbtest"):
         size = None
         if len(sys.argv) > 3:
             width, height = sys.argv[3].split("x")
             size = (int(width), int(height))
-        problems = drawn_problems(image, size)
+        problems = drawn_problems(image, size, fbtest=sys.argv[1] == "fbtest")
         for problem in problems:
             print(f"check-screen: {problem}")
         if problems:

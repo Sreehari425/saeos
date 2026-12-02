@@ -63,7 +63,8 @@ fn main(args: Args) -> i32 {
         Some(b"check-exec-fds") => return terminal_io::check_exec_fds(&args),
         Some(b"shell") => shell(),
         Some(b"sound") => sound(),
-        Some(b"fb") => fb(args.get(2)),
+        Some(b"fb") => fb(args.get(2), false),
+        Some(b"fb-virtio") => fb(Some(b"1024x768"), true),
         Some(b"account-devices") => return account_devices(args.get(2) == Some(b"allowed")),
         Some(b"login-refresh") => return login_refresh(),
         Some(b"console-renew") => return console_renew(),
@@ -1153,7 +1154,7 @@ fn sound() -> ! {
 /// shared, not copied); a magenta row written with write(). Then it lets
 /// go of the screen, and the console must come back. With WIDTHxHEIGHT,
 /// the mode must be exactly that.
-fn fb(expected: Option<&[u8]>) -> ! {
+fn fb(expected: Option<&[u8]>, virtio: bool) -> ! {
     use libsaeos::fb::Framebuffer;
     use libsaeos::raw::lseek;
     use libsaeos::time;
@@ -1183,6 +1184,33 @@ fn fb(expected: Option<&[u8]>) -> ! {
         height - half_height,
         0xffffff,
     );
+
+    if virtio {
+        let report = fs::read_to_string("/proc/fb").unwrap_or_default();
+        if !report.contains("display: VirtIO GPU\n") {
+            println!("{report}");
+            fail(159, b"wrong framebuffer backend");
+        }
+        if screen.present(0, 0, width, height).is_err()
+            || screen.present(width, height, 0, 0).is_err()
+            || screen.present(width, 0, 1, 1) != Err(Errno::EINVAL)
+            || screen.present(0, u32::MAX as usize, 0, 2) != Err(Errno::EINVAL)
+        {
+            fail(160, b"framebuffer presentation bounds");
+        }
+        let read_only = libsaeos::raw::open(b"/dev/fb0\0", libsaeos::raw::O_RDONLY);
+        if read_only < 0 {
+            fail(161, b"read-only framebuffer open");
+        }
+        let rect = [0u32, 0, 1, 1];
+        let result = libsaeos::raw::ioctl(read_only as u32, 0x4010_46e0, rect.as_ptr() as u64);
+        close(read_only as u32);
+        if libsaeos::errno::check(result) != Err(Errno::EBADF) {
+            fail(162, b"read-only framebuffer present");
+        }
+        println!("usertest: fb console baseline");
+        time::sleep(1500 * time::NANOS_PER_MILLISECOND);
+    }
 
     // The child draws through the mapping it inherited.
     let (square_x, square_y) = (width / 4 - 20, height / 4 - 20);
@@ -1222,11 +1250,22 @@ fn fb(expected: Option<&[u8]>) -> ! {
     if read(screen.fd(), &mut first) != 4 || u32::from_le_bytes(first) != screen.pixel(0xff0000) {
         fail(157, b"read from /dev/fb0");
     }
+    if virtio {
+        // Leave an unsubmitted change outside the two dirty rectangles. The
+        // host must still show the red pixel from the full-frame presentation.
+        screen.put(0, 0, 0);
+        if screen.present(square_x, square_y, 40, 40).is_err()
+            || screen.present(0, row_y, width, 1).is_err()
+        {
+            fail(163, b"present framebuffer damage");
+        }
+    } else if screen.present(0, 0, width, height).is_err() {
+        fail(163, b"present framebuffer");
+    }
     println!("usertest: fb ready ({mode})");
     time::sleep(1500 * time::NANOS_PER_MILLISECOND);
     drop(screen);
-    // The last descriptor is gone (the child's copy too): the screen is
-    // the console's again.
+    // The last descriptor is gone, including the child's copy.
     let report = fs::read_to_string("/proc/fb").unwrap_or_default();
     if !report.contains("open: 0\n") {
         println!("{report}");
@@ -1234,6 +1273,22 @@ fn fb(expected: Option<&[u8]>) -> ! {
     }
     println!("usertest: fb released");
     time::sleep(1500 * time::NANOS_PER_MILLISECOND);
+    if virtio {
+        match process::fork() {
+            Ok(process::Fork::Child) => {
+                process::exec("/bin/fbtest", &["fbtest", "0"], &[]);
+                exit(1)
+            }
+            Ok(process::Fork::Parent(pid)) => {
+                if process::wait(Some(pid)).map(|(_, status)| status.success()) != Ok(true) {
+                    fail(164, b"fbtest application");
+                }
+            }
+            Err(_) => fail(164, b"fork fbtest application"),
+        }
+        println!("usertest: fbtest picture");
+        time::sleep(1500 * time::NANOS_PER_MILLISECOND);
+    }
     println!("usertest: fb PASS");
     exit(0)
 }

@@ -83,6 +83,35 @@ Files in [`initramfs/`](../initramfs/) appear at `/` after boot. The
 `/proc/cmdline`. See the [VFS source](../kernel/src/fs/mod.rs) and the
 [command-line parser](../kernel/src/cmdline.rs) for details.
 
+## VirtIO-GPU display in QEMU
+
+Enable **Drivers → VirtIO GPU 2D** through `make menuconfig`, then boot with
+standard VGA and a separate modern VirtIO GPU. Use `run-uefi-debug` for UEFI.
+
+```sh
+make run-debug QEMU_ARGS='-vga std -device virtio-gpu-pci,id=saeos-gpu,disable-legacy=on,xres=1024,yres=768'
+```
+
+The QEMU window shows the boot console on VGA (BIOS) or GOP (UEFI). With
+the GTK frontend, use the **View** menu to select the VirtIO output.
+Run `fbinfo` to check the selected display and `fbtest` to draw a test
+picture. The VirtIO output keeps the last presented frame when the app
+closes. When the VirtIO device is absent or cannot initialize, `/dev/fb0`
+uses the boot display.
+
+For Bad Apple with both displays and software emulation (`KVM=false`), use
+`SOUND=pipewire SOUND_CARD=ac97`. With QEMU 11.1.3, repeatedly resizing
+the GTK window during playback triggered HDA output-buffer overruns and
+audible skips. AC97 kept the audio on time in the same resize test. To
+check an HDA run, add `-trace hda_audio_overrun` to `QEMU_ARGS`.
+
+For framebuffer apps, use `libsaeos::fb::Framebuffer::present(x, y, width, height)`
+after writing pixels through the mapping or the file. The rectangle is in
+pixels, measured from the top left. The mode is fixed at boot.
+
+Run `make virtio-gpu-test` to check both boot paths and the generated
+Bad Apple clip.
+
 ## Networking
 
 The default configuration uses DHCP on a QEMU Intel E1000 NIC. The toggle
