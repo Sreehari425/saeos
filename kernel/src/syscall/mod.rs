@@ -448,6 +448,13 @@ fn ioctl<M: UserMemory>(
         display::ACQUIRE | display::RELEASE => (0, 0, true),
         display::ALLOCATE | display::DESTROY => (4, 0, true),
         display::COMMIT => (display::COMMIT_SIZE, 0, true),
+        display::GPU_INFO => (0, display::GPU_INFO_SIZE, false),
+        display::GPU_OUTPUT => (4, display::GPU_OUTPUT_SIZE, false),
+        display::GPU_MODE => (8, display::GPU_MODE_SIZE, false),
+        display::GPU_CLAIM => (4, 0, true),
+        display::GPU_ALLOCATE => (8, 0, true),
+        display::GPU_BUFFER => (4, display::GPU_BUFFER_SIZE, false),
+        display::GPU_COMMIT => (display::GPU_COMMIT_SIZE, 0, true),
         _ => (0, 0, false),
     };
     if input != 0 || output != 0 || writable {
@@ -457,7 +464,7 @@ fn ioctl<M: UserMemory>(
         if !writable && !file.flags.contains(crate::fs::OpenFlags::READ) {
             return Err(Errno::EBADF);
         }
-        let mut record = [0; display::OUTPUT_SIZE];
+        let mut record = [0; display::GPU_COMMIT_SIZE];
         if input != 0 {
             context.memory.read(argument, &mut record[..input])?;
         }

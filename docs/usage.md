@@ -132,8 +132,10 @@ pixels, measured from the top left. The legacy framebuffer geometry is fixed at 
 
 Use `modetest --list` to see the native display nodes and their modes, then
 try `modetest --device /dev/display0 --mode 1280x720 --frames 24` on the
-plain VirtIO output. See the [native display API](display-api.md) for
-permissions, buffer lifetime, and the complete userspace interface.
+plain VirtIO output. Use `modetest --list-gpus` to group outputs by card.
+A display server can submit updates to several heads through one
+`/dev/gpu/N/modeset` descriptor. The API reference covers permissions,
+buffer lifetimes, and a two-head QEMU launch. [SaeOS native display API](display-api.md)
 
 Run `make virtio-gpu-test` to check both boot paths and the generated
 Bad Apple clip. `make fb-multi-test` uses two separate VirtIO devices and

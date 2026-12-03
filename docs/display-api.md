@@ -1,10 +1,10 @@
 # SaeOS native display API
 
-A display server uses `/dev/displayN` to discover an output, acquire it,
-choose a resolution, and present CPU-drawn scanout buffers. Each node uses
-the same boot index as its legacy `/dev/fbN` counterpart. The number remains
-fixed until reboot, including after a driver failure. The API is version 1
-of the SaeOS display ABI.
+A display server uses `/dev/gpu/N/modeset` to claim several outputs on a
+GPU and set their modes or present CPU-drawn buffers in one commit.
+`/dev/displayN` controls a single output and uses the same boot index as
+its legacy `/dev/fbN` counterpart. Both interfaces use the same output
+ownership and keep their numbering for the boot.
 
 ## Adapters and permissions
 
@@ -160,6 +160,83 @@ A failed adapter remains enumerable with the failure capability set.
 Presentation returns `EIO` and event polling reports `POLLERR`. Other
 adapters and existing CPU mappings remain usable.
 
+## GPU-wide modesetting
+
+`/dev/gpu/N/modeset` is a character device owned by root with mode `0600`.
+The existing device policy accepts rules such as
+`/dev/gpu/0/modeset video 0660` in `/etc/saeos/devices`. Card numbers
+are assigned in PCI address order for the boot. `saeos.fb=boot` or a PCI
+primary selection can change the per-output indices without changing card
+numbers. On a card with several enabled heads, the PCI selection picks
+its first head. GOP and Bochs VBE stay available through their per-output
+nodes. Read-only GPU descriptors can query the card, outputs, and modes.
+Claims and changes require a read-write descriptor.
+
+Use `libsaeos::display::GpuDisplay` to query a GPU and enumerate its outputs.
+`output(ordinal)` returns a GPU-local output ID and an `OutputInfo` whose
+`index` names the matching `/dev/displayN`. Output IDs are the boot-detected
+VirtIO scanout indices and can have gaps. `mode(output_id, mode_id)` uses
+mode IDs scoped to that output.
+
+`claim(&[output_id, ...])` adds a set of outputs to the session. A conflict
+with a framebuffer opener, a per-output session, or a second GPU session
+returns `EBUSY` without changing any claims. The same session can claim
+an output it already holds. Therefore, two sessions can drive separate
+heads of one card. `release()` or the last descriptor close restores the
+previous legacy image on every claimed head and drops the session's handles
+and unread event.
+
+Allocate a buffer with `allocate(output_id, mode_id)`. A handle is unique
+to the open session and works on its original output and mode. The
+per-output limit of 16 handles and 128 MiB of pinned CPU backing applies
+to these buffers as well. Use `map_buffer(handle)` to draw and `destroy(handle)`
+to release a retired buffer. The mapping can outlive the handle or the
+descriptor, including across fork.
+
+Submit a slice of `GpuUpdate { output, mode, buffer }` entries to
+`test_commit` or `commit`. Each output may appear once. A test-only commit
+checks the batch and leaves scanout and the event slot alone. Apply checks all
+entries and reserves guest backing before sending the first device command.
+An invalid entry or an unsuccessful guest allocation leaves every output as
+it was. After the final fenced update, `read_completion` or `wait_completion`
+returns one `GpuCompletion` with the request's cookie and each output's
+submitted and retired handles. Drain that event before applying the next
+batch. If it is still queued, the next apply returns `EAGAIN`.
+
+VirtIO programs individual heads. A batch can become visible on different
+heads at different times. If the device fails during application, the GPU
+is reset, the batch returns `EIO` without a success event, and the adapter
+stays enumerable with `CAP_FAILED`. Existing mappings and separate GPUs
+remain usable. The event reports completion of the update, with no physical
+vblank timestamp.
+
+### GPU ioctl records
+
+These requests use the same little-endian encoding as the per-output ABI,
+with distinct request numbers. GPU records and events are version 1.
+The kernel reads only the selector fields on query input, then writes the
+whole reply. The existing word-sized `DESTROY` and argument-free `RELEASE`
+requests work on this node with GPU-session semantics.
+
+| Request | Number | Record | Fields and behavior |
+| --- | --- | --- | --- |
+| `GPU_INFO` | `0x80404710` | 64 bytes out | Eight `u32` values for version, GPU index, capabilities, PCI address, output count, reserved zero, name length, and reserved zero, followed by the driver name in 32 bytes. |
+| `GPU_OUTPUT` | `0xc0484711` | 72 bytes in/out | Pass the enumeration ordinal in the first `u32`. Returns local output ID and reserved zero as two `u32` values, followed by the 64-byte `GET_OUTPUT` record for that output. |
+| `GPU_MODE` | `0xc0184712` | 24 bytes in/out | Pass output ID and mode ID as the first two `u32` values. The reply is output ID followed by the 20-byte `GET_MODE` record. |
+| `GPU_CLAIM` | `0x40044713` | 4 bytes in | Output bitmask as a `u32`, with bit N selecting output ID N. A zero mask or unavailable bit returns `EINVAL`. |
+| `GPU_ALLOCATE` | `0x40084714` | 8 bytes in | Two `u32` values for output ID and mode ID. The ioctl return value is the new handle. |
+| `GPU_BUFFER` | `0xc0304715` | 48 bytes in/out | Pass the handle in the first `u32`. Returns output ID and reserved zero as two `u32` values, followed by the 40-byte `GET_BUFFER` record. |
+| `GPU_COMMIT` | `0x41104716` | 272 bytes in | A `u32` flags field, `u32` entry count, and `u64` cookie, followed by room for 16 entries. Each entry is four `u32` values for output ID, mode ID, handle, and reserved zero. Pass 1–16 entries and use flags zero to apply or 1 to test only. |
+
+GPU completion events are 272 bytes. The header is a `u64` cookie,
+`u32` entry count, and `u32` reserved zero. It is followed by room for
+16 entries in request order. Each entry is four `u32` values for output
+ID, submitted handle, retired handle, and reserved zero. A retired handle
+of zero means there was no previous buffer or the same buffer was submitted
+again. Each read consumes one complete event. `poll` reports `POLLIN` when
+an event is queued, `POLLERR` on device failure, and `POLLHUP` after a healthy
+session releases its claims until it claims an output again.
+
 ## Try it in QEMU
 
 Run `make dev-gpu` for UEFI or `make dev-gpu-bios` for BIOS. Select the
@@ -178,3 +255,30 @@ Run `make modeset-test` for the headless BIOS and UEFI tests or
 modesetting and offscreen 3D pixel readback on the VirGL adapter. The GL
 test checks the host scanout trace and guest completions. The headless
 2D test verifies the actual scanout pixels at each resolution.
+
+### Two outputs on one GPU
+
+Enable **Drivers → VirtIO GPU 2D** through `make menuconfig`. This QEMU
+11.1 example explicitly enables both heads with their own boot resolutions.
+Use `make run-uefi-debug` with the same arguments for UEFI.
+
+```sh
+gpu='{"driver":"virtio-gpu-pci","id":"saeos-gpu","disable-legacy":"on","max_outputs":2,"outputs":[{"name":"Head A","xres":1024,"yres":768},{"name":"Head B","xres":800,"yres":600}]}'
+make run-debug CMDLINE='saeos.tty=shared init=/bin/sh' \
+  QEMU_ARGS="-vga std -display gtk -device '$gpu'"
+```
+
+From the guest shell, list the heads and change head 0 to 1280×720 while
+alternating frames on both outputs. Select the VirtIO heads in QEMU's View
+menu.
+
+```sh
+modetest --list-gpus
+modetest --gpu /dev/gpu/0/modeset --set 0:1280x720 --set 1:800x600 --frames 24
+```
+
+Run `make gpu-modeset-test` with a QEMU build that supports the `outputs`
+property. It captures both heads on BIOS and UEFI before and after an
+applied commit, a rejected request, and an allocation failure.
+The test also checks recovery from allocation failure and per-GPU isolation
+after a malformed completion.

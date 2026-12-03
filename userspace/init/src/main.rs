@@ -33,9 +33,9 @@ fn configure_devices() -> Result<()> {
             return Err(Errno::EINVAL);
         };
         let device = path.strip_prefix("/dev/").ok_or(Errno::EINVAL)?;
-        if device.is_empty()
-            || device.contains('/')
-            || matches!(device, "." | "..")
+        if device
+            .split('/')
+            .any(|component| matches!(component, "" | "." | ".."))
             || rules.iter().any(|&(existing, _, _)| existing == *path)
         {
             return Err(Errno::EINVAL);

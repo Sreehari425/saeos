@@ -11,7 +11,7 @@
 # ("h i ret ctrl-d"); QEMU_TEST_SERIAL is text (with \r, \x7f escapes)
 # sent to the serial port. See scripts/qemu-input.py.
 #
-# QEMU_TEST_SCREENDUMPS takes screenshots: lines of `marker|/path.ppm[|device]`,
+# QEMU_TEST_SCREENDUMPS takes screenshots: lines of `marker|/path.ppm[|device[|head]]`,
 # each saved once its marker appears in the log.
 #
 # QEMU_TEST_POSTCHECK is a command run after a PASS (e.g. checking a file
@@ -45,7 +45,7 @@ fi
 if [ -n "${QEMU_TEST_SCREENDUMPS:-}" ]; then
     SCREEN_SOCKET="$WORK_DIR/screen.sock"
     EXTRA+=(-qmp "unix:$SCREEN_SOCKET,server,nowait")
-    while IFS='|' read -r marker path device; do
+    while IFS='|' read -r marker path device head; do
         [ -z "$marker" ] && continue
         rm -f "$path"
     done <<< "$QEMU_TEST_SCREENDUMPS"

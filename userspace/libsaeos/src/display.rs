@@ -1,4 +1,6 @@
-//! The native SaeOS display interface, for querying and controlling /dev/displayN.
+//! Native display control through /dev/displayN and /dev/gpu/N/modeset.
+
+use alloc::vec::Vec;
 
 use crate::descriptor::{self, O_CLOEXEC, O_NONBLOCK, POLLIN, PollFd};
 use crate::errno::{Errno, Result, check};
@@ -67,11 +69,9 @@ impl Display {
     }
 
     fn open_flags(path: &str, flags: u64) -> Result<Self> {
-        let fd = check(raw::open(
-            &crate::io::c_path(path)?,
-            flags | u64::from(O_CLOEXEC | O_NONBLOCK),
-        ))?;
-        Ok(Self { fd: fd as u32 })
+        Ok(Self {
+            fd: open_fd(path, flags)?,
+        })
     }
 
     pub fn fd(&self) -> u32 {
@@ -85,20 +85,7 @@ impl Display {
     pub fn output(&self) -> Result<OutputInfo> {
         let mut record = [0; abi::OUTPUT_SIZE];
         self.ioctl(abi::GET_OUTPUT, &mut record)?;
-        if abi::word(&record, 0) != abi::ABI_VERSION {
-            return Err(Errno::EOPNOTSUPP);
-        }
-        let pci = abi::word(&record, 3);
-        let [_, bus, device, function] = pci.to_be_bytes();
-        Ok(OutputInfo {
-            index: abi::word(&record, 1),
-            capabilities: abi::word(&record, 2),
-            pci: (pci != abi::PCI_ABSENT).then_some((bus, device, function)),
-            mode_count: abi::word(&record, 4),
-            current_mode: abi::word(&record, 5),
-            name: record[32..].try_into().unwrap(),
-            name_len: (abi::word(&record, 6) as usize).min(32),
-        })
+        decode_output(&record, abi::ABI_VERSION)
     }
 
     pub fn mode(&self, id: u32) -> Result<Mode> {
@@ -127,29 +114,11 @@ impl Display {
         let mut record = [0; abi::BUFFER_SIZE];
         abi::set_words(&mut record, &[handle]);
         self.ioctl(abi::GET_BUFFER, &mut record)?;
-        Ok(BufferInfo {
-            handle: abi::word(&record, 0),
-            mode: decode_mode(&record[4..]),
-            size: abi::wide(&record, 24),
-            offset: abi::wide(&record, 32),
-        })
+        Ok(decode_buffer(&record))
     }
 
     pub fn map_buffer(&self, handle: u32) -> Result<MappedBuffer> {
-        let info = self.buffer(handle)?;
-        let length = info.size.next_multiple_of(4096);
-        let address = check(raw::mmap_file(
-            length,
-            raw::PROT_READ | raw::PROT_WRITE,
-            raw::MAP_SHARED,
-            self.fd,
-            info.offset,
-        ))?;
-        Ok(MappedBuffer {
-            address: address as *mut u8,
-            length,
-            info,
-        })
+        map(self.fd, self.buffer(handle)?)
     }
 
     pub fn destroy(&self, handle: u32) -> Result<()> {
@@ -174,10 +143,7 @@ impl Display {
 
     pub fn read_completion(&self) -> Result<Completion> {
         let mut record = [0; abi::EVENT_SIZE];
-        let count = check(raw::read(self.fd, &mut record))? as usize;
-        if count != record.len() {
-            return Err(Errno::EIO);
-        }
+        read_record(self.fd, &mut record)?;
         let retired = abi::word(&record, 3);
         Ok(Completion {
             cookie: abi::wide(&record, 0),
@@ -187,12 +153,73 @@ impl Display {
     }
 
     pub fn wait_completion(&self) -> Result<Completion> {
-        loop {
-            descriptor::poll(&mut [PollFd::new(self.fd as i32, POLLIN)], -1)?;
-            match self.read_completion() {
-                Err(Errno::EAGAIN) => continue,
-                result => return result,
-            }
+        wait_event(self.fd, || self.read_completion())
+    }
+}
+
+fn open_fd(path: &str, flags: u64) -> Result<u32> {
+    check(raw::open(
+        &crate::io::c_path(path)?,
+        flags | u64::from(O_CLOEXEC | O_NONBLOCK),
+    ))
+    .map(|fd| fd as u32)
+}
+
+fn decode_output(record: &[u8], version: u32) -> Result<OutputInfo> {
+    if abi::word(record, 0) != version {
+        return Err(Errno::EOPNOTSUPP);
+    }
+    let pci = abi::word(record, 3);
+    let [_, bus, device, function] = pci.to_be_bytes();
+    Ok(OutputInfo {
+        index: abi::word(record, 1),
+        capabilities: abi::word(record, 2),
+        pci: (pci != abi::PCI_ABSENT).then_some((bus, device, function)),
+        mode_count: abi::word(record, 4),
+        current_mode: abi::word(record, 5),
+        name: record[32..64].try_into().unwrap(),
+        name_len: (abi::word(record, 6) as usize).min(32),
+    })
+}
+
+fn decode_buffer(record: &[u8]) -> BufferInfo {
+    BufferInfo {
+        handle: abi::word(record, 0),
+        mode: decode_mode(&record[4..]),
+        size: abi::wide(record, 24),
+        offset: abi::wide(record, 32),
+    }
+}
+
+fn map(fd: u32, info: BufferInfo) -> Result<MappedBuffer> {
+    let length = info.size.next_multiple_of(4096);
+    let address = check(raw::mmap_file(
+        length,
+        raw::PROT_READ | raw::PROT_WRITE,
+        raw::MAP_SHARED,
+        fd,
+        info.offset,
+    ))?;
+    Ok(MappedBuffer {
+        address: address as *mut u8,
+        length,
+        info,
+    })
+}
+
+fn read_record(fd: u32, record: &mut [u8]) -> Result<()> {
+    if check(raw::read(fd, record))? as usize != record.len() {
+        return Err(Errno::EIO);
+    }
+    Ok(())
+}
+
+fn wait_event<T>(fd: u32, mut read: impl FnMut() -> Result<T>) -> Result<T> {
+    loop {
+        descriptor::poll(&mut [PollFd::new(fd as i32, POLLIN)], -1)?;
+        match read() {
+            Err(Errno::EAGAIN) => continue,
+            result => return result,
         }
     }
 }
@@ -208,6 +235,217 @@ fn decode_mode(record: &[u8]) -> Mode {
 }
 
 impl Drop for Display {
+    fn drop(&mut self) {
+        raw::close(self.fd);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GpuInfo {
+    pub index: u32,
+    pub capabilities: u32,
+    pub pci: Option<(u8, u8, u8)>,
+    pub output_count: u32,
+    name: [u8; 32],
+    name_len: usize,
+}
+
+impl GpuInfo {
+    pub fn name(&self) -> &str {
+        core::str::from_utf8(&self.name[..self.name_len]).unwrap_or("GPU")
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GpuOutputInfo {
+    /// GPU-local output ID, independent of the /dev/displayN index.
+    pub id: u32,
+    pub info: OutputInfo,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GpuBufferInfo {
+    pub output: u32,
+    pub info: BufferInfo,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GpuUpdate {
+    pub output: u32,
+    pub mode: u32,
+    pub buffer: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OutputCompletion {
+    pub output: u32,
+    pub buffer: u32,
+    pub retired: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GpuCompletion {
+    pub cookie: u64,
+    pub outputs: Vec<OutputCompletion>,
+}
+
+/// A modesetting session on /dev/gpu/N/modeset.
+pub struct GpuDisplay {
+    fd: u32,
+}
+
+impl GpuDisplay {
+    pub fn open(path: &str) -> Result<Self> {
+        Ok(Self {
+            fd: open_fd(path, raw::O_RDWR)?,
+        })
+    }
+
+    pub fn open_query(path: &str) -> Result<Self> {
+        Ok(Self {
+            fd: open_fd(path, raw::O_RDONLY)?,
+        })
+    }
+
+    pub fn fd(&self) -> u32 {
+        self.fd
+    }
+
+    fn ioctl(&self, request: u64, record: &mut [u8]) -> Result<u64> {
+        check(raw::ioctl(self.fd, request, record.as_mut_ptr() as u64))
+    }
+
+    pub fn info(&self) -> Result<GpuInfo> {
+        let mut record = [0; abi::GPU_INFO_SIZE];
+        self.ioctl(abi::GPU_INFO, &mut record)?;
+        let info = decode_output(&record, abi::GPU_ABI_VERSION)?;
+        Ok(GpuInfo {
+            index: info.index,
+            capabilities: info.capabilities,
+            pci: info.pci,
+            output_count: info.mode_count,
+            name: info.name,
+            name_len: info.name_len,
+        })
+    }
+
+    /// Enumerate by ordinal. The returned ID is used in claims and commits.
+    pub fn output(&self, ordinal: u32) -> Result<GpuOutputInfo> {
+        let mut record = [0; abi::GPU_OUTPUT_SIZE];
+        abi::set_words(&mut record, &[ordinal]);
+        self.ioctl(abi::GPU_OUTPUT, &mut record)?;
+        Ok(GpuOutputInfo {
+            id: abi::word(&record, 0),
+            info: decode_output(&record[8..], abi::ABI_VERSION)?,
+        })
+    }
+
+    pub fn mode(&self, output: u32, id: u32) -> Result<Mode> {
+        let mut record = [0; abi::GPU_MODE_SIZE];
+        abi::set_words(&mut record, &[output, id]);
+        self.ioctl(abi::GPU_MODE, &mut record)?;
+        Ok(decode_mode(&record[4..]))
+    }
+
+    /// Add the given outputs to this session's claim as one operation.
+    pub fn claim(&self, outputs: &[u32]) -> Result<()> {
+        let mut mask = 0u32;
+        for &output in outputs {
+            if output as usize >= abi::GPU_MAX_OUTPUTS {
+                return Err(Errno::EINVAL);
+            }
+            mask |= 1 << output;
+        }
+        self.ioctl(abi::GPU_CLAIM, &mut mask.to_le_bytes())
+            .map(|_| ())
+    }
+
+    pub fn release(&self) -> Result<()> {
+        check(raw::ioctl(self.fd, abi::RELEASE, 0)).map(|_| ())
+    }
+
+    pub fn allocate(&self, output: u32, mode: u32) -> Result<GpuBufferInfo> {
+        let mut record = [0; 8];
+        abi::set_words(&mut record, &[output, mode]);
+        let handle = self.ioctl(abi::GPU_ALLOCATE, &mut record)? as u32;
+        self.buffer(handle).inspect_err(|_| {
+            let _ = self.destroy(handle);
+        })
+    }
+
+    pub fn buffer(&self, handle: u32) -> Result<GpuBufferInfo> {
+        let mut record = [0; abi::GPU_BUFFER_SIZE];
+        abi::set_words(&mut record, &[handle]);
+        self.ioctl(abi::GPU_BUFFER, &mut record)?;
+        Ok(GpuBufferInfo {
+            output: abi::word(&record, 0),
+            info: decode_buffer(&record[8..]),
+        })
+    }
+
+    pub fn map_buffer(&self, handle: u32) -> Result<MappedBuffer> {
+        map(self.fd, self.buffer(handle)?.info)
+    }
+
+    pub fn destroy(&self, handle: u32) -> Result<()> {
+        self.ioctl(abi::DESTROY, &mut handle.to_le_bytes())
+            .map(|_| ())
+    }
+
+    pub fn test_commit(&self, updates: &[GpuUpdate]) -> Result<()> {
+        self.commit_flags(updates, 0, abi::COMMIT_TEST_ONLY)
+    }
+
+    pub fn commit(&self, updates: &[GpuUpdate], cookie: u64) -> Result<()> {
+        self.commit_flags(updates, cookie, 0)
+    }
+
+    fn commit_flags(&self, updates: &[GpuUpdate], cookie: u64, flags: u32) -> Result<()> {
+        if !(1..=abi::GPU_MAX_OUTPUTS).contains(&updates.len()) {
+            return Err(Errno::EINVAL);
+        }
+        let mut record = [0; abi::GPU_COMMIT_SIZE];
+        abi::set_words(&mut record, &[flags, updates.len() as u32]);
+        abi::set_wide(&mut record, 8, cookie);
+        for (update, entry) in updates
+            .iter()
+            .zip(record[16..].as_chunks_mut::<{ abi::GPU_ENTRY_SIZE }>().0)
+        {
+            abi::set_words(entry, &[update.output, update.mode, update.buffer, 0]);
+        }
+        self.ioctl(abi::GPU_COMMIT, &mut record).map(|_| ())
+    }
+
+    pub fn read_completion(&self) -> Result<GpuCompletion> {
+        let mut record = [0; abi::GPU_EVENT_SIZE];
+        read_record(self.fd, &mut record)?;
+        let count = abi::word(&record, 2) as usize;
+        if !(1..=abi::GPU_MAX_OUTPUTS).contains(&count) {
+            return Err(Errno::EIO);
+        }
+        let outputs = record[16..].as_chunks::<{ abi::GPU_ENTRY_SIZE }>().0[..count]
+            .iter()
+            .map(|entry| {
+                let retired = abi::word(entry, 2);
+                OutputCompletion {
+                    output: abi::word(entry, 0),
+                    buffer: abi::word(entry, 1),
+                    retired: (retired != 0).then_some(retired),
+                }
+            })
+            .collect();
+        Ok(GpuCompletion {
+            cookie: abi::wide(&record, 0),
+            outputs,
+        })
+    }
+
+    pub fn wait_completion(&self) -> Result<GpuCompletion> {
+        wait_event(self.fd, || self.read_completion())
+    }
+}
+
+impl Drop for GpuDisplay {
     fn drop(&mut self) {
         raw::close(self.fd);
     }

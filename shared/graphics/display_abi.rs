@@ -18,6 +18,23 @@ pub const GET_BUFFER: u64 = ioctl(3, 5, BUFFER_SIZE);
 pub const DESTROY: u64 = ioctl(1, 6, 4);
 pub const COMMIT: u64 = ioctl(1, 7, COMMIT_SIZE);
 
+pub const GPU_MAX_OUTPUTS: usize = 16;
+pub const GPU_INFO_SIZE: usize = 64;
+pub const GPU_OUTPUT_SIZE: usize = 8 + OUTPUT_SIZE;
+pub const GPU_MODE_SIZE: usize = 4 + MODE_SIZE;
+pub const GPU_BUFFER_SIZE: usize = 8 + BUFFER_SIZE;
+pub const GPU_ENTRY_SIZE: usize = 16;
+pub const GPU_COMMIT_SIZE: usize = 16 + GPU_MAX_OUTPUTS * GPU_ENTRY_SIZE;
+pub const GPU_EVENT_SIZE: usize = GPU_COMMIT_SIZE;
+pub const GPU_INFO: u64 = ioctl(2, 0x10, GPU_INFO_SIZE);
+pub const GPU_OUTPUT: u64 = ioctl(3, 0x11, GPU_OUTPUT_SIZE);
+pub const GPU_MODE: u64 = ioctl(3, 0x12, GPU_MODE_SIZE);
+pub const GPU_CLAIM: u64 = ioctl(1, 0x13, 4);
+pub const GPU_ALLOCATE: u64 = ioctl(1, 0x14, 8);
+pub const GPU_BUFFER: u64 = ioctl(3, 0x15, GPU_BUFFER_SIZE);
+pub const GPU_COMMIT: u64 = ioctl(1, 0x16, GPU_COMMIT_SIZE);
+pub const GPU_ABI_VERSION: u32 = 1;
+
 pub const ABI_VERSION: u32 = 1;
 pub const CAP_MODESET: u32 = 1;
 pub const CAP_CONSOLE: u32 = 2;

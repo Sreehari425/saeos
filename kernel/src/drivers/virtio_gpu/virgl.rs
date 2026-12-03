@@ -57,7 +57,7 @@ mod smoke {
     const RESOURCE_UNREF: u32 = 0x0102;
     const RESOURCE_DETACH_BACKING: u32 = 0x0107;
 
-    // The GPU resource namespace is per adapter. The 2D scanout uses ID 1.
+    // The GPU resource namespace is per adapter. The first legacy scanout uses ID 1.
     const TARGET: u32 = 2;
     const CONTEXT: u32 = 1;
     const SURFACE: u32 = 1;

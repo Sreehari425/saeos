@@ -1,10 +1,10 @@
-//! One scanout per modern VirtIO-GPU PCI adapter, separate from the console.
+//! Scanouts on a modern VirtIO-GPU PCI adapter, sharing one control queue.
 
 mod protocol;
 #[cfg(feature = "virtio-gpu-virgl")]
 mod virgl;
 
-use super::fb::{self, Display, Mode, PixelOrder, Rect, ScanoutMode, ScanoutPixels};
+use super::fb::{self, GpuDriver, Mode, PixelOrder, Rect, ScanoutUpdate};
 use super::pci::device::PciDevice;
 use super::virtio_pci::{Transport, read, write};
 use crate::fs::{Errno, FsResult};
@@ -32,7 +32,8 @@ const RESOURCE_ATTACH_BACKING: u32 = 0x0106;
 const RESOURCE_DETACH_BACKING: u32 = 0x0107;
 const OK_NODATA: Response = Response::new(0x1100, 0);
 const OK_DISPLAY_INFO: Response = Response::new(0x1101, 16 * 24);
-const SCANOUT_RESOURCE: u32 = 1;
+const NUM_SCANOUTS: u32 = 8;
+const MAX_SCANOUTS: u32 = 16;
 // ID 2 is reserved for the kernel's VirGL smoke test.
 const FIRST_NATIVE_RESOURCE: u32 = 3;
 const B8G8R8X8_UNORM: u32 = 2;
@@ -207,8 +208,14 @@ impl ControlQueue {
         self.attach_backing(resource, backing)
     }
 
-    fn set_scanout(&mut self, resource: u32, width: u32, height: u32) -> Result<(), &'static str> {
-        self.command(SET_SCANOUT, &[0, 0, width, height, 0, resource])
+    fn set_scanout(
+        &mut self,
+        head: u32,
+        resource: u32,
+        width: u32,
+        height: u32,
+    ) -> Result<(), &'static str> {
+        self.command(SET_SCANOUT, &[0, 0, width, height, head, resource])
     }
 
     fn transfer(
@@ -255,61 +262,57 @@ impl ControlQueue {
         self.command(RESOURCE_UNREF, &[resource, 0])
     }
 
-    fn scanout_size(&mut self) -> Result<(usize, usize), &'static str> {
+    fn scanouts(&mut self, device: &PciDevice) -> Result<Vec<(u32, usize, usize)>, &'static str> {
+        let count = self.transport.read_config_u32(device, NUM_SCANOUTS)?;
+        if !(1..=MAX_SCANOUTS).contains(&count) {
+            return Err("invalid VirtIO GPU scanout count");
+        }
         let display = self.request(GET_DISPLAY_INFO, 0, &[], OK_DISPLAY_INFO)?;
-        let mode = |offset| u32::from_le_bytes(display[offset..offset + 4].try_into().unwrap());
-        let width = mode(8) as usize;
-        let height = mode(12) as usize;
-        if mode(16) == 0 || width == 0 || height == 0 {
-            return Ok((1024, 768));
-        }
-        if width
-            .checked_mul(height)
-            .is_none_or(|pixels| pixels > MAX_PIXELS)
+        let mut modes = Vec::new();
+        for (head, entry) in display
+            .as_chunks::<24>()
+            .0
+            .iter()
+            .take(count as usize)
+            .enumerate()
         {
-            return Err("VirtIO GPU scanout is too large");
+            let word = |offset| u32::from_le_bytes(entry[offset..offset + 4].try_into().unwrap());
+            let width = word(8) as usize;
+            let height = word(12) as usize;
+            if word(16) == 0 || width == 0 || height == 0 {
+                continue;
+            }
+            if width
+                .checked_mul(height)
+                .is_none_or(|pixels| pixels > MAX_PIXELS)
+            {
+                return Err("VirtIO GPU scanout is too large");
+            }
+            modes.push((head as u32, width, height));
         }
-        Ok((width, height))
+        if modes.is_empty() {
+            modes.push((0, 1024, 768));
+        }
+        Ok(modes)
     }
 }
 
-struct ScanoutResource {
-    handle: u32,
+struct LegacyScanout {
+    head: u32,
     id: u32,
-    backing: DmaBuffer,
-}
-
-struct Gpu {
-    // These two device-visible allocations must stay alive until reset.
-    control: Option<ControlQueue>,
-    backing: Option<DmaBuffer>,
-    native: Vec<ScanoutResource>,
-    // Pinned for the life of a registered display, including when all fds close.
+    // Staging stays pinned for the boot, independently of DMA reset and fd close.
     staging: DmaBuffer,
+    backing: Option<DmaBuffer>,
     mode: Mode,
-    #[cfg(feature = "virtio-gpu-virgl")]
-    virgl_available: bool,
 }
 
-impl Gpu {
-    fn initialize(device: &PciDevice) -> Result<Self, &'static str> {
-        let mut control = ControlQueue::start(device)?;
-        let memory = (|| {
-            let (width, height) = control.scanout_size()?;
-            let size = width * height * 4;
-            let staging = DmaBuffer::new(size, DmaConstraints::BELOW_4G)
-                .map_err(|_| "could not allocate VirtIO GPU staging pixels")?;
-            let backing = DmaBuffer::new(size, DmaConstraints::BELOW_4G)
-                .map_err(|_| "could not allocate VirtIO GPU resource backing")?;
-            Ok((width, height, staging, backing))
-        })();
-        let (width, height, staging, backing) = match memory {
-            Ok(memory) => memory,
-            Err(error) => {
-                Self::stop(control, None);
-                return Err(error);
-            }
-        };
+impl LegacyScanout {
+    fn new(head: u32, width: usize, height: usize) -> Result<Self, &'static str> {
+        let size = width * height * 4;
+        let staging = DmaBuffer::new(size, DmaConstraints::BELOW_4G)
+            .map_err(|_| "could not allocate VirtIO GPU staging pixels")?;
+        let backing = DmaBuffer::new(size, DmaConstraints::BELOW_4G)
+            .map_err(|_| "could not allocate VirtIO GPU resource backing")?;
         let mode = Mode {
             physical: staging.device_address().0,
             mapped: staging.as_ptr() as u64,
@@ -319,47 +322,42 @@ impl Gpu {
             order: PixelOrder::Bgrx,
             write_combining: false,
         };
-        let mut gpu = Self {
-            control: Some(control),
-            backing: Some(backing),
-            native: Vec::new(),
+        let id = if head == 0 { 1 } else { head + 2 };
+        Ok(Self {
+            head,
+            id,
             staging,
+            backing: Some(backing),
             mode,
-            #[cfg(feature = "virtio-gpu-virgl")]
-            virgl_available: false,
-        };
-        gpu.configure_scanout(width as u32, height as u32)?;
-        #[cfg(feature = "virtio-gpu-virgl")]
-        {
-            let queue = gpu.control.as_mut().unwrap();
-            gpu.virgl_available = queue.virgl && virgl::discover(queue, device)?;
-        }
-        Ok(gpu)
-    }
-
-    fn configure_scanout(&mut self, width: u32, height: u32) -> Result<(), &'static str> {
-        let queue = self.control.as_mut().unwrap();
-        let backing = self.backing.as_ref().unwrap();
-        queue.create_2d(SCANOUT_RESOURCE, width, height, backing)?;
-        queue.set_scanout(SCANOUT_RESOURCE, width, height)?;
-        self.submit(Rect {
-            x: 0,
-            y: 0,
-            width: width as usize,
-            height: height as usize,
         })
     }
 
-    fn submit(&mut self, rect: Rect) -> Result<(), &'static str> {
-        let queue = self.control.as_mut().ok_or("VirtIO GPU is stopped")?;
+    fn rect(&self) -> Rect {
+        Rect {
+            x: 0,
+            y: 0,
+            width: self.mode.width,
+            height: self.mode.height,
+        }
+    }
+
+    fn restore(&self, queue: &mut ControlQueue) -> Result<(), &'static str> {
+        queue.set_scanout(
+            self.head,
+            self.id,
+            self.mode.width as u32,
+            self.mode.height as u32,
+        )?;
+        queue.flush(self.id, self.rect())
+    }
+
+    fn submit(&mut self, queue: &mut ControlQueue, rect: Rect) -> Result<(), &'static str> {
         let backing = self.backing.as_mut().unwrap();
         let start = rect.y * self.mode.stride + rect.x * 4;
         let row_bytes = rect.width * 4;
         for row in 0..rect.height {
             let offset = start + row * self.mode.stride;
-            // Read the shared mapping through raw pointers. A caller that
-            // changes it during presentation may tear its own frame. Only
-            // the kernel writes the separate device backing.
+            // The legacy staging mapping is shared with userspace.
             unsafe {
                 core::ptr::copy_nonoverlapping(
                     self.staging.as_ptr().add(offset),
@@ -368,79 +366,180 @@ impl Gpu {
                 );
             }
         }
-        queue.transfer(SCANOUT_RESOURCE, rect, start as u64, backing)?;
-        queue.flush(SCANOUT_RESOURCE, rect)
+        queue.transfer(self.id, rect, start as u64, backing)?;
+        queue.flush(self.id, rect)
+    }
+}
+
+struct ScanoutResource {
+    head: u32,
+    handle: u32,
+    id: u32,
+    width: u32,
+    height: u32,
+    backing: DmaBuffer,
+}
+
+struct Gpu {
+    control: Option<ControlQueue>,
+    legacy: Vec<LegacyScanout>,
+    native: Vec<ScanoutResource>,
+    #[cfg(feature = "virtio-gpu-virgl")]
+    virgl_available: bool,
+    #[cfg(feature = "user-test")]
+    truncate_on_head: Option<u32>,
+    #[cfg(feature = "user-test")]
+    fail_batch_reserve: bool,
+}
+
+impl Gpu {
+    fn initialize(device: &PciDevice) -> Result<Self, &'static str> {
+        let mut gpu = Self {
+            control: Some(ControlQueue::start(device)?),
+            legacy: Vec::new(),
+            native: Vec::new(),
+            #[cfg(feature = "virtio-gpu-virgl")]
+            virgl_available: false,
+            #[cfg(feature = "user-test")]
+            truncate_on_head: None,
+            #[cfg(feature = "user-test")]
+            fail_batch_reserve: false,
+        };
+        let queue = gpu.control.as_mut().unwrap();
+        for (head, width, height) in queue.scanouts(device)? {
+            gpu.legacy.push(LegacyScanout::new(head, width, height)?);
+        }
+        for output in &mut gpu.legacy {
+            queue.create_2d(
+                output.id,
+                output.mode.width as u32,
+                output.mode.height as u32,
+                output.backing.as_ref().unwrap(),
+            )?;
+            queue.set_scanout(
+                output.head,
+                output.id,
+                output.mode.width as u32,
+                output.mode.height as u32,
+            )?;
+            output.submit(queue, output.rect())?;
+        }
+        #[cfg(feature = "virtio-gpu-virgl")]
+        {
+            gpu.virgl_available = queue.virgl && virgl::discover(queue, device)?;
+        }
+        Ok(gpu)
     }
 
-    fn submit_native(
-        &mut self,
-        handle: u32,
-        mode: ScanoutMode,
-        pixels: &ScanoutPixels,
-    ) -> FsResult<()> {
-        let queue = self.control.as_mut().ok_or(Errno::EIO)?;
-        let resource = if let Some(index) = self
-            .native
+    fn reserve_batch(&mut self, updates: &[ScanoutUpdate<'_>]) -> FsResult<()> {
+        let missing = |resources: &[ScanoutResource], update: &ScanoutUpdate<'_>| {
+            resources
+                .iter()
+                .all(|resource| (resource.head, resource.handle) != (update.head, update.handle))
+        };
+        let count = updates
             .iter()
-            .position(|resource| resource.handle == handle)
+            .filter(|update| missing(&self.native, update))
+            .count();
+        self.native.try_reserve(count).map_err(|_| Errno::ENOMEM)?;
+        let mut resources: Vec<ScanoutResource> = Vec::new();
+        resources
+            .try_reserve_exact(count)
+            .map_err(|_| Errno::ENOMEM)?;
+        for update in updates
+            .iter()
+            .filter(|update| missing(&self.native, update))
         {
-            &mut self.native[index]
-        } else {
+            #[cfg(feature = "user-test")]
+            if update.head == 1 && core::mem::take(&mut self.fail_batch_reserve) {
+                return Err(Errno::ENOMEM);
+            }
             let id = (FIRST_NATIVE_RESOURCE..)
-                .find(|id| self.native.iter().all(|resource| resource.id != *id))
+                .find(|id| {
+                    self.legacy.iter().all(|output| output.id != *id)
+                        && self
+                            .native
+                            .iter()
+                            .chain(&resources)
+                            .all(|resource| resource.id != *id)
+                })
                 .unwrap();
-            self.native.try_reserve(1).map_err(|_| Errno::ENOMEM)?;
-            let backing =
-                DmaBuffer::new(mode.size(), DmaConstraints::BELOW_4G).map_err(|_| Errno::ENOMEM)?;
-            // Own the backing before issuing commands that might expose it to DMA.
-            self.native.push(ScanoutResource {
-                handle,
+            let backing = DmaBuffer::new(update.mode.size(), DmaConstraints::BELOW_4G)
+                .map_err(|_| Errno::ENOMEM)?;
+            resources.push(ScanoutResource {
+                head: update.head,
+                handle: update.handle,
                 id,
+                width: update.mode.width,
+                height: update.mode.height,
                 backing,
             });
-            let resource = self.native.last_mut().unwrap();
-            let created = queue.create_2d(id, mode.width, mode.height, &resource.backing);
-            if created.is_err() {
-                return self.finish_runtime(created);
-            }
-            resource
-        };
-        let rect = Rect {
-            x: 0,
-            y: 0,
-            width: mode.width as usize,
-            height: mode.height as usize,
-        };
-        pixels.copy_into(&mut resource.backing);
-        let result = queue
-            .transfer(resource.id, rect, 0, &resource.backing)
-            .and_then(|()| queue.set_scanout(resource.id, mode.width, mode.height))
-            .and_then(|()| queue.flush(resource.id, rect));
-        self.finish_runtime(result)
+        }
+        // Every backing is owned by the adapter before a device command can
+        // see it. A failed reservation drops just its local allocations.
+        self.native.extend(resources);
+        Ok(())
     }
 
-    fn restore_legacy(&mut self) -> Result<(), &'static str> {
-        let queue = self.control.as_mut().ok_or("VirtIO GPU is stopped")?;
-        if self.native.is_empty() {
+    fn submit_batch(
+        &mut self,
+        updates: &[ScanoutUpdate<'_>],
+        first_new: usize,
+    ) -> Result<(), &'static str> {
+        let queue = self.control.as_mut().unwrap();
+        for resource in &self.native[first_new..] {
+            queue.create_2d(
+                resource.id,
+                resource.width,
+                resource.height,
+                &resource.backing,
+            )?;
+        }
+        let mut targets = [(0, 0, 0, 0); MAX_SCANOUTS as usize];
+        for (update, target) in updates.iter().zip(&mut targets) {
+            let resource = self
+                .native
+                .iter_mut()
+                .find(|resource| (resource.head, resource.handle) == (update.head, update.handle))
+                .unwrap();
+            update.pixels.copy_into(&mut resource.backing);
+            queue.transfer(
+                resource.id,
+                full_rect(resource.width, resource.height),
+                0,
+                &resource.backing,
+            )?;
+            *target = (update.head, resource.id, resource.width, resource.height);
+        }
+        for &(head, id, width, height) in &targets[..updates.len()] {
+            #[cfg(feature = "user-test")]
+            if self.truncate_on_head == Some(head) {
+                self.truncate_on_head = None;
+                queue.truncate_next = true;
+            }
+            queue.set_scanout(head, id, width, height)?;
+            queue.flush(id, full_rect(width, height))?;
+        }
+        Ok(())
+    }
+
+    fn restore_legacy(&mut self, head: u32) -> Result<(), &'static str> {
+        let queue = self.control.as_mut().unwrap();
+        if self.native.iter().all(|resource| resource.head != head) {
             return Ok(());
         }
-        queue.set_scanout(
-            SCANOUT_RESOURCE,
-            self.mode.width as u32,
-            self.mode.height as u32,
-        )?;
-        queue.flush(
-            SCANOUT_RESOURCE,
-            Rect {
-                x: 0,
-                y: 0,
-                width: self.mode.width,
-                height: self.mode.height,
-            },
-        )?;
-        while let Some(resource) = self.native.last() {
-            queue.destroy_2d(resource.id)?;
-            self.native.pop();
+        self.legacy
+            .iter()
+            .find(|output| output.head == head)
+            .unwrap()
+            .restore(queue)?;
+        while let Some(index) = self
+            .native
+            .iter()
+            .position(|resource| resource.head == head)
+        {
+            queue.destroy_2d(self.native[index].id)?;
+            self.native.swap_remove(index);
         }
         Ok(())
     }
@@ -453,26 +552,33 @@ impl Gpu {
         })
     }
 
-    fn stop(control: ControlQueue, backing: Option<DmaBuffer>) -> bool {
+    fn stop_adapter(&mut self) -> bool {
+        let Some(control) = self.control.take() else {
+            return true;
+        };
         let stopped = control.transport.stop();
         if !stopped {
             core::mem::forget(control.ring);
-            core::mem::forget(backing);
+            core::mem::forget(core::mem::take(&mut self.native));
+        } else {
+            self.native.clear();
+        }
+        for output in &mut self.legacy {
+            let backing = output.backing.take();
+            if !stopped {
+                core::mem::forget(backing);
+            }
         }
         stopped
     }
+}
 
-    fn stop_adapter(&mut self) -> bool {
-        let stopped = match self.control.take() {
-            Some(control) => Self::stop(control, self.backing.take()),
-            None => true,
-        };
-        if stopped {
-            self.native.clear();
-        } else {
-            core::mem::forget(core::mem::take(&mut self.native));
-        }
-        stopped
+fn full_rect(width: u32, height: u32) -> Rect {
+    Rect {
+        x: 0,
+        y: 0,
+        width: width as usize,
+        height: height as usize,
     }
 }
 
@@ -482,47 +588,32 @@ impl Drop for Gpu {
     }
 }
 
-impl Display for Gpu {
-    fn name(&self) -> &'static str {
-        "VirtIO GPU"
-    }
-
-    fn mode(&self) -> Mode {
-        self.mode
-    }
-
-    fn shares_console(&self) -> bool {
-        false
-    }
-
+impl GpuDriver for Gpu {
     #[cfg(feature = "virtio-gpu-virgl")]
     fn render_driver(&self) -> Option<&'static str> {
-        (self.virgl_available && self.control.is_some()).then_some("VirGL")
-    }
-
-    fn additional_modes(&self) -> &'static [(u32, u32)] {
-        &[(1024, 768), (1280, 720)]
+        (self.virgl_available && !self.failed()).then_some("VirGL")
     }
 
     fn failed(&self) -> bool {
         self.control.is_none()
     }
 
-    fn commit_scanout(
-        &mut self,
-        handle: u32,
-        mode: ScanoutMode,
-        pixels: &ScanoutPixels,
-    ) -> FsResult<()> {
-        self.submit_native(handle, mode, pixels)
+    fn commit(&mut self, updates: &[ScanoutUpdate<'_>]) -> FsResult<()> {
+        if self.failed() {
+            return Err(Errno::EIO);
+        }
+        let first_new = self.native.len();
+        self.reserve_batch(updates)?;
+        let result = self.submit_batch(updates, first_new);
+        self.finish_runtime(result)
     }
 
-    fn destroy_scanout(&mut self, handle: u32) -> FsResult<()> {
+    fn destroy_scanout(&mut self, head: u32, handle: u32) -> FsResult<()> {
         let queue = self.control.as_mut().ok_or(Errno::EIO)?;
         if let Some(index) = self
             .native
             .iter()
-            .position(|resource| resource.handle == handle)
+            .position(|resource| (resource.head, resource.handle) == (head, handle))
         {
             let result = queue.destroy_2d(self.native[index].id);
             self.finish_runtime(result)?;
@@ -531,19 +622,22 @@ impl Display for Gpu {
         Ok(())
     }
 
-    fn release_scanout(&mut self) -> FsResult<()> {
+    fn release_scanout(&mut self, head: u32) -> FsResult<()> {
         if self.failed() {
             return Err(Errno::EIO);
         }
-        let result = self.restore_legacy();
+        let result = self.restore_legacy(head);
         self.finish_runtime(result)
     }
 
-    fn present(&mut self, rect: Rect) -> FsResult<()> {
-        if self.failed() {
-            return Err(Errno::EIO);
-        }
-        let result = self.submit(rect);
+    fn present(&mut self, head: u32, rect: Rect) -> FsResult<()> {
+        let queue = self.control.as_mut().ok_or(Errno::EIO)?;
+        let output = self
+            .legacy
+            .iter_mut()
+            .find(|output| output.head == head)
+            .ok_or(Errno::EINVAL)?;
+        let result = output.submit(queue, rect);
         self.finish_runtime(result)
     }
 }
@@ -569,9 +663,31 @@ pub fn probe(device: &PciDevice) -> Result<(), &'static str> {
         if params.get("saeos.test.fb-fail").and_then(fb::parse_address) == Some(device.address) {
             gpu.control.as_mut().unwrap().truncate_next = true;
         }
+        if params
+            .get("saeos.test.gpu-fail")
+            .and_then(fb::parse_address)
+            == Some(device.address)
+        {
+            gpu.truncate_on_head = Some(1);
+        }
+        gpu.fail_batch_reserve = params
+            .get("saeos.test.gpu-reserve-fail")
+            .and_then(fb::parse_address)
+            == Some(device.address);
         gpu
     };
-    fb::register(Some(device.address), Box::new(gpu))
-        .then_some(())
-        .ok_or("duplicate VirtIO GPU display")
+    let modes: Vec<_> = gpu
+        .legacy
+        .iter()
+        .map(|output| (output.head, output.mode))
+        .collect();
+    fb::register_gpu(
+        device.address,
+        "VirtIO GPU",
+        &modes,
+        &[(1024, 768), (1280, 720)],
+        Box::new(gpu),
+    )
+    .then_some(())
+    .ok_or("duplicate VirtIO GPU display")
 }

@@ -3,7 +3,7 @@
 
 usage: qemu-input.py LOG MARKER keys MONITOR_SOCKET "h e l l o ret ..."
        qemu-input.py LOG MARKER serial FIFO "text with \\r and \\x7f escapes"
-       qemu-input.py LOG '' screendumps QMP_SOCKET 'MARKER|/path/to/screen.ppm[|DEVICE]...'
+       qemu-input.py LOG '' screendumps QMP_SOCKET 'MARKER|/path/to/screen.ppm[|DEVICE[|HEAD]]...'
 
 `keys` sends QEMU key names (`sendkey`, so the guest sees PS/2 scancodes)
 through the monitor socket; `serial` writes bytes to the FIFO that feeds
@@ -85,13 +85,23 @@ elif mode == "screendumps":
         for line in payload.splitlines():
             if not line:
                 continue
-            marker, filename, *device = line.split("|")
+            marker, filename, *output = line.split("|")
+            if len(output) > 2 or (len(output) == 2 and not output[0]):
+                sys.exit(f"qemu-input: invalid output selector {output!r}")
             if marker != previous_marker:
                 wait_for_marker(marker)
                 previous_marker = marker
             arguments = {"filename": filename}
-            if device and device[0]:
-                arguments.update(device=device[0], head=0)
+            if output and output[0]:
+                head = 0
+                if len(output) == 2:
+                    try:
+                        head = int(output[1])
+                        if head < 0:
+                            raise ValueError
+                    except ValueError:
+                        sys.exit(f"qemu-input: invalid head {output[1]!r}")
+                arguments.update(device=output[0], head=head)
             qmp(stream, "screendump", **arguments)
 else:
     sys.exit(f"qemu-input: unknown mode {mode}")

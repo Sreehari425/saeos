@@ -1,6 +1,8 @@
 //! Native modesetting sessions and userspace scanout buffers.
 
-use super::{DisplayState, Mode, PixelOrder, Registered, registered};
+use super::{
+    Backend, ControllerState, DisplayState, Mode, PixelOrder, Registered, ScanoutUpdate, registered,
+};
 use crate::fs::inode::DeviceMapping;
 use crate::fs::readiness::{POLLERR, POLLHUP, POLLIN};
 use crate::fs::{Errno, FsResult, Inode, Stat};
@@ -69,7 +71,7 @@ impl Output {
         }
     }
 
-    fn mode(&self, id: u32) -> FsResult<ScanoutMode> {
+    pub(super) fn mode(&self, id: u32) -> FsResult<ScanoutMode> {
         self.modes.get(id as usize).copied().ok_or(Errno::EINVAL)
     }
 }
@@ -113,6 +115,7 @@ impl ScanoutPixels {
         }))
     }
 
+    #[cfg(feature = "virtio-gpu")]
     pub(crate) fn copy_into(&self, target: &mut DmaBuffer) {
         assert_eq!(self.memory.len(), target.len());
         // The source is shared with userspace. Keep the copy on raw pointers.
@@ -122,10 +125,49 @@ impl ScanoutPixels {
     }
 }
 
-struct Buffer {
-    handle: u32,
-    mode: u32,
-    pixels: Arc<ScanoutPixels>,
+pub(super) struct Buffer {
+    pub handle: u32,
+    pub mode: u32,
+    pub pixels: Arc<ScanoutPixels>,
+}
+
+impl Buffer {
+    pub(super) fn encode(&self, output: &Output, record: &mut [u8]) -> FsResult<()> {
+        let mode = output.mode(self.mode)?;
+        abi::set_words(
+            record,
+            &[
+                self.handle,
+                self.mode,
+                mode.width,
+                mode.height,
+                mode.stride,
+                mode.format,
+            ],
+        );
+        abi::set_wide(record, 24, mode.size() as u64);
+        abi::set_wide(record, 32, u64::from(self.handle) * PAGE_SIZE);
+        Ok(())
+    }
+
+    pub(super) fn mapping(&self, length: u64) -> FsResult<DeviceMapping> {
+        let mapped = (self.pixels.memory.len() as u64).next_multiple_of(PAGE_SIZE);
+        if length == 0 || length > mapped {
+            return Err(Errno::EINVAL);
+        }
+        Ok(DeviceMapping {
+            physical: self.pixels.memory.device_address().0,
+            write_combining: false,
+            owner: Some(self.pixels.clone()),
+        })
+    }
+}
+
+pub(super) fn mapping_handle(offset: u64) -> FsResult<u32> {
+    if !offset.is_multiple_of(PAGE_SIZE) {
+        return Err(Errno::EINVAL);
+    }
+    u32::try_from(offset / PAGE_SIZE).map_err(|_| Errno::EINVAL)
 }
 
 pub(super) struct Owner {
@@ -136,7 +178,7 @@ pub(super) struct Owner {
 }
 
 impl Owner {
-    fn buffer(&self, handle: u32) -> FsResult<&Buffer> {
+    pub(super) fn buffer(&self, handle: u32) -> FsResult<&Buffer> {
         self.buffers
             .iter()
             .find(|buffer| buffer.handle == handle)
@@ -148,96 +190,125 @@ impl Owner {
             .and_then(|handle| self.buffer(handle).ok())
             .map_or(0, |buffer| buffer.mode)
     }
+
+    pub(super) fn prepare<'a>(
+        &'a self,
+        output: &Registered,
+        mode: u32,
+        handle: u32,
+    ) -> FsResult<ScanoutUpdate<'a>> {
+        let geometry = output.native.mode(mode)?;
+        let buffer = self.buffer(handle)?;
+        if buffer.mode != mode {
+            return Err(Errno::EINVAL);
+        }
+        Ok(ScanoutUpdate {
+            head: output.head,
+            handle,
+            mode: geometry,
+            pixels: &buffer.pixels,
+        })
+    }
+
+    pub(super) fn activate(&mut self, handle: u32) -> u32 {
+        self.active
+            .replace(handle)
+            .filter(|&old| old != handle)
+            .unwrap_or(0)
+    }
+
+    pub(super) fn destroy(
+        &mut self,
+        backend: &mut Backend,
+        head: u32,
+        handle: u32,
+    ) -> FsResult<()> {
+        if self.active == Some(handle) {
+            return Err(Errno::EBUSY);
+        }
+        let index = self
+            .buffers
+            .iter()
+            .position(|buffer| buffer.handle == handle)
+            .ok_or(Errno::ENOENT)?;
+        backend.gpu()?.destroy_scanout(head, handle)?;
+        self.buffers.swap_remove(index);
+        Ok(())
+    }
 }
 
-struct DisplayFile {
-    stat: Stat,
-    index: usize,
-    session: u64,
+pub(super) struct Session {
+    id: u64,
     next_buffer: AtomicU64,
     released: AtomicBool,
-    output: Arc<Registered>,
 }
 
-pub(crate) fn open(index: usize, stat: Stat) -> FsResult<Arc<dyn Inode>> {
-    Ok(Arc::new(DisplayFile {
-        stat,
-        index,
-        session: NEXT_SESSION.fetch_add(1, Ordering::Relaxed),
-        next_buffer: AtomicU64::new(1),
-        released: AtomicBool::new(false),
-        output: registered(index)?,
-    }))
-}
+impl Session {
+    pub(super) fn new() -> Self {
+        Self {
+            id: NEXT_SESSION.fetch_add(1, Ordering::Relaxed),
+            next_buffer: AtomicU64::new(1),
+            released: AtomicBool::new(false),
+        }
+    }
 
-impl DisplayFile {
-    fn owner<'a>(&self, owner: &'a mut Option<Owner>) -> FsResult<&'a mut Owner> {
-        owner
-            .as_mut()
-            .filter(|owner| owner.session == self.session)
+    pub(super) fn owner<'a>(&self, state: &'a DisplayState) -> FsResult<&'a Owner> {
+        state
+            .owner
+            .as_ref()
+            .filter(|owner| owner.session == self.id)
             .ok_or(Errno::EACCES)
     }
 
-    fn release(&self) -> FsResult<()> {
-        if !self.output.native.modeset {
-            return Err(Errno::EOPNOTSUPP);
-        }
-        let result = {
-            let mut state = self.output.state.lock();
-            self.owner(&mut state.owner)?;
-            let result = state.display.release_scanout();
-            state.owner = None;
-            self.released.store(true, Ordering::Relaxed);
-            result
-        };
-        crate::scheduler::wake_io();
+    pub(super) fn owner_mut<'a>(&self, state: &'a mut DisplayState) -> FsResult<&'a mut Owner> {
+        state
+            .owner
+            .as_mut()
+            .filter(|owner| owner.session == self.id)
+            .ok_or(Errno::EACCES)
+    }
+
+    pub(super) fn can_claim(&self, state: &DisplayState) -> bool {
+        state.users == 0 && (state.owner.is_none() || self.owner(state).is_ok())
+    }
+
+    pub(super) fn claim(&self, state: &mut DisplayState) {
+        self.released.store(false, Ordering::Relaxed);
+        state.owner.get_or_insert_with(|| Owner {
+            session: self.id,
+            buffers: Vec::new(),
+            active: None,
+            event: None,
+        });
+    }
+
+    pub(super) fn release_output(
+        &self,
+        backend: &mut Backend,
+        state: &mut DisplayState,
+        head: u32,
+    ) -> FsResult<()> {
+        self.owner(state)?;
+        let result = backend.gpu()?.release_scanout(head);
+        state.owner = None;
+        self.released.store(true, Ordering::Relaxed);
         result
     }
 
-    fn query_output(&self, state: &DisplayState, record: &mut [u8]) {
-        let mut capabilities = 0;
-        if self.output.native.modeset {
-            capabilities |= abi::CAP_MODESET;
-        }
-        if self.output.shares_console {
-            capabilities |= abi::CAP_CONSOLE;
-        }
-        if state.display.render_driver().is_some() {
-            capabilities |= abi::CAP_VIRGL;
-        }
-        if state.display.failed() {
-            capabilities |= abi::CAP_FAILED;
-        }
-        let pci = self.output.address.map_or(abi::PCI_ABSENT, |address| {
-            u32::from_be_bytes([0, address.bus, address.device, address.function])
-        });
-        let name = self.output.name.as_bytes();
-        let name_len = name.len().min(32);
-        abi::set_words(
-            record,
-            &[
-                abi::ABI_VERSION,
-                self.index as u32,
-                capabilities,
-                pci,
-                self.output.native.modes.len() as u32,
-                state.owner.as_ref().map_or(0, Owner::current_mode),
-                name_len as u32,
-                0,
-            ],
-        );
-        record[32..32 + name_len].copy_from_slice(&name[..name_len]);
-    }
-
-    fn allocate(&self, owner: &mut Owner, mode_id: u32) -> FsResult<u64> {
-        let mode = self.output.native.mode(mode_id)?;
-        if owner.buffers.len() == MAX_BUFFERS {
+    pub(super) fn allocate(
+        &self,
+        output: &Output,
+        owner: &mut Owner,
+        mode_id: u32,
+    ) -> FsResult<u64> {
+        let mode = output.mode(mode_id)?;
+        if owner.buffers.len() >= MAX_BUFFERS {
             return Err(Errno::ENOSPC);
         }
         owner.buffers.try_reserve(1).map_err(|_| Errno::ENOMEM)?;
         let handle =
             u32::try_from(self.next_buffer.load(Ordering::Relaxed)).map_err(|_| Errno::ENOSPC)?;
-        let pixels = ScanoutPixels::new(mode.size(), &self.output.native.pinned_bytes)?;
+        let pixels = ScanoutPixels::new(mode.size(), &output.pinned_bytes)?;
         self.next_buffer.fetch_add(1, Ordering::Relaxed);
         owner.buffers.push(Buffer {
             handle,
@@ -247,87 +318,177 @@ impl DisplayFile {
         Ok(u64::from(handle))
     }
 
-    fn execute(&self, state: &mut DisplayState, request: u64, record: &mut [u8]) -> FsResult<u64> {
+    pub(super) fn poll_events(&self, ready: bool, failed: bool) -> i16 {
+        let mut events = if ready { POLLIN } else { 0 };
+        if failed {
+            events |= POLLERR;
+        } else if self.released.load(Ordering::Relaxed) {
+            events |= POLLHUP;
+        }
+        events
+    }
+}
+
+pub(super) fn read_event<const N: usize>(
+    record: &mut [u8],
+    nonblocking: bool,
+    mut take: impl FnMut() -> FsResult<Option<[u8; N]>>,
+) -> FsResult<usize> {
+    if record.is_empty() {
+        return Ok(0);
+    }
+    if record.len() < N {
+        return Err(Errno::EINVAL);
+    }
+    crate::scheduler::wait_io(|| match take() {
+        Ok(Some(event)) => {
+            record[..N].copy_from_slice(&event);
+            ControlFlow::Break(Ok(N))
+        }
+        Err(error) => ControlFlow::Break(Err(error)),
+        Ok(None) if nonblocking => ControlFlow::Break(Err(Errno::EAGAIN)),
+        Ok(None) if crate::scheduler::signal_pending() => ControlFlow::Break(Err(Errno::EINTR)),
+        Ok(None) => ControlFlow::Continue(None),
+    })
+}
+
+pub(super) fn pci_word(address: Option<super::Address>) -> u32 {
+    address.map_or(abi::PCI_ABSENT, |address| {
+        u32::from_be_bytes([0, address.bus, address.device, address.function])
+    })
+}
+
+pub(super) fn encode_info(record: &mut [u8], mut fields: [u32; 8], name: &str) {
+    let name = name.as_bytes();
+    let len = name.len().min(32);
+    fields[6] = len as u32;
+    abi::set_words(record, &fields);
+    record[32..32 + len].copy_from_slice(&name[..len]);
+}
+
+pub(super) fn query_output(
+    output: &Registered,
+    index: usize,
+    state: &ControllerState,
+    record: &mut [u8],
+) {
+    let mut capabilities = 0;
+    if output.native.modeset {
+        capabilities |= abi::CAP_MODESET;
+    }
+    if output.shares_console {
+        capabilities |= abi::CAP_CONSOLE;
+    }
+    if state.backend.render_driver().is_some() {
+        capabilities |= abi::CAP_VIRGL;
+    }
+    if state.backend.failed() {
+        capabilities |= abi::CAP_FAILED;
+    }
+    encode_info(
+        record,
+        [
+            abi::ABI_VERSION,
+            index as u32,
+            capabilities,
+            pci_word(output.address),
+            output.native.modes.len() as u32,
+            state.outputs[output.slot]
+                .owner
+                .as_ref()
+                .map_or(0, Owner::current_mode),
+            0,
+            0,
+        ],
+        output.name,
+    );
+}
+
+pub(super) fn query_mode(output: &Output, record: &mut [u8]) -> FsResult<()> {
+    let id = abi::word(record, 0);
+    let mode = output.mode(id)?;
+    abi::set_words(
+        record,
+        &[id, mode.width, mode.height, mode.stride, mode.format],
+    );
+    Ok(())
+}
+
+struct DisplayFile {
+    stat: Stat,
+    index: usize,
+    session: Session,
+    output: Arc<Registered>,
+}
+
+pub(crate) fn open(index: usize, stat: Stat) -> FsResult<Arc<dyn Inode>> {
+    Ok(Arc::new(DisplayFile {
+        stat,
+        index,
+        session: Session::new(),
+        output: registered(index)?,
+    }))
+}
+
+impl DisplayFile {
+    fn release(&self) -> FsResult<()> {
+        if !self.output.native.modeset {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        let result = {
+            let mut state = self.output.controller.state.lock();
+            let ControllerState { backend, outputs } = &mut *state;
+            self.session
+                .release_output(backend, &mut outputs[self.output.slot], self.output.head)
+        };
+        if result != Err(Errno::EACCES) {
+            crate::scheduler::wake_io();
+        }
+        result
+    }
+
+    fn execute(
+        &self,
+        state: &mut ControllerState,
+        request: u64,
+        record: &mut [u8],
+    ) -> FsResult<u64> {
         let native = &self.output.native;
         match request {
             abi::GET_OUTPUT => {
-                self.query_output(state, record);
+                query_output(&self.output, self.index, state, record);
                 return Ok(0);
             }
-            abi::GET_MODE => {
-                let id = abi::word(record, 0);
-                let mode = native.mode(id)?;
-                abi::set_words(
-                    record,
-                    &[id, mode.width, mode.height, mode.stride, mode.format],
-                );
-                return Ok(0);
-            }
+            abi::GET_MODE => return query_mode(native, record).map(|()| 0),
             _ => {}
         }
-        if state.display.failed() {
+        if state.backend.failed() {
             return Err(Errno::EIO);
         }
         if !native.modeset {
             return Err(Errno::EOPNOTSUPP);
         }
+        let display = &mut state.outputs[self.output.slot];
         if request == abi::ACQUIRE {
-            if state.users != 0 || state.owner.is_some() {
+            if display.owner.is_some() || !self.session.can_claim(display) {
                 return Err(Errno::EBUSY);
             }
-            self.released.store(false, Ordering::Relaxed);
-            state.owner = Some(Owner {
-                session: self.session,
-                buffers: Vec::new(),
-                active: None,
-                event: None,
-            });
+            self.session.claim(display);
             return Ok(0);
         }
 
-        let owner = self.owner(&mut state.owner)?;
+        let owner = self.session.owner_mut(display)?;
         match request {
-            abi::ALLOCATE => return self.allocate(owner, abi::word(record, 0)),
-            abi::GET_BUFFER => {
-                let buffer = owner.buffer(abi::word(record, 0))?;
-                let mode = native.mode(buffer.mode)?;
-                abi::set_words(
-                    record,
-                    &[
-                        buffer.handle,
-                        buffer.mode,
-                        mode.width,
-                        mode.height,
-                        mode.stride,
-                        mode.format,
-                    ],
-                );
-                abi::set_wide(record, 24, mode.size() as u64);
-                abi::set_wide(record, 32, u64::from(buffer.handle) * PAGE_SIZE);
-            }
+            abi::ALLOCATE => return self.session.allocate(native, owner, abi::word(record, 0)),
+            abi::GET_BUFFER => owner.buffer(abi::word(record, 0))?.encode(native, record)?,
             abi::DESTROY => {
-                let handle = abi::word(record, 0);
-                if owner.active == Some(handle) {
-                    return Err(Errno::EBUSY);
-                }
-                let index = owner
-                    .buffers
-                    .iter()
-                    .position(|buffer| buffer.handle == handle)
-                    .ok_or(Errno::ENOENT)?;
-                state.display.destroy_scanout(handle)?;
-                owner.buffers.swap_remove(index);
+                owner.destroy(&mut state.backend, self.output.head, abi::word(record, 0))?
             }
             abi::COMMIT => {
-                let mode_id = abi::word(record, 0);
                 let handle = abi::word(record, 1);
                 let flags = abi::word(record, 2);
-                let mode = native.mode(mode_id)?;
-                let buffer = owner.buffer(handle)?;
-                if buffer.mode != mode_id
-                    || abi::word(record, 3) != 0
-                    || flags & !abi::COMMIT_TEST_ONLY != 0
-                {
+                let update = owner.prepare(&self.output, abi::word(record, 0), handle)?;
+                if abi::word(record, 3) != 0 || flags & !abi::COMMIT_TEST_ONLY != 0 {
                     return Err(Errno::EINVAL);
                 }
                 if flags == abi::COMMIT_TEST_ONLY {
@@ -336,11 +497,11 @@ impl DisplayFile {
                 if owner.event.is_some() {
                     return Err(Errno::EAGAIN);
                 }
-                state.display.commit_scanout(handle, mode, &buffer.pixels)?;
-                let retired = owner.active.replace(handle).filter(|&old| old != handle);
+                state.backend.gpu()?.commit(&[update])?;
+                let retired = owner.activate(handle);
                 let mut event = [0; abi::EVENT_SIZE];
                 abi::set_wide(&mut event, 0, abi::wide(record, 16));
-                abi::set_words(&mut event[8..], &[handle, retired.unwrap_or(0)]);
+                abi::set_words(&mut event[8..], &[handle, retired]);
                 owner.event = Some(event);
             }
             _ => return Err(Errno::ENOTTY),
@@ -367,76 +528,50 @@ impl Inode for DisplayFile {
         if request == abi::RELEASE {
             return self.release().map(|()| 0);
         }
-        let result = self.execute(&mut self.output.state.lock(), request, record);
-        if result == Err(Errno::EIO) || (request == abi::COMMIT && result.is_ok()) {
+        let result = self.execute(&mut self.output.controller.state.lock(), request, record);
+        if result == Err(Errno::EIO)
+            || (request == abi::COMMIT && result.is_ok() && abi::word(record, 2) == 0)
+        {
             crate::scheduler::wake_io();
         }
         result
     }
 
     fn mmap(&self, offset: u64, length: u64) -> FsResult<DeviceMapping> {
-        let mut state = self.output.state.lock();
-        if state.display.failed() {
+        let state = self.output.controller.state.lock();
+        if state.backend.failed() {
             return Err(Errno::EIO);
         }
-        if !offset.is_multiple_of(PAGE_SIZE) {
-            return Err(Errno::EINVAL);
-        }
-        let handle = u32::try_from(offset / PAGE_SIZE).map_err(|_| Errno::EINVAL)?;
-        let buffer = self.owner(&mut state.owner)?.buffer(handle)?;
-        let mapped = (buffer.pixels.memory.len() as u64).next_multiple_of(PAGE_SIZE);
-        if length == 0 || length > mapped {
-            return Err(Errno::EINVAL);
-        }
-        Ok(DeviceMapping {
-            physical: buffer.pixels.memory.device_address().0,
-            write_combining: false,
-            owner: Some(buffer.pixels.clone()),
-        })
+        self.session
+            .owner(&state.outputs[self.output.slot])?
+            .buffer(mapping_handle(offset)?)?
+            .mapping(length)
     }
 
     fn poll_events(&self) -> i16 {
-        let mut state = self.output.state.lock();
-        let failed = state.display.failed();
+        let state = self.output.controller.state.lock();
         let ready = self
-            .owner(&mut state.owner)
+            .session
+            .owner(&state.outputs[self.output.slot])
             .is_ok_and(|owner| owner.event.is_some());
-        let mut events = if ready { POLLIN } else { 0 };
-        if failed {
-            events |= POLLERR;
-        } else if self.released.load(Ordering::Relaxed) {
-            events |= POLLHUP;
-        }
-        events
+        self.session.poll_events(ready, state.backend.failed())
     }
 
     fn read_stream(&self, record: &mut [u8], nonblocking: bool) -> FsResult<usize> {
-        if record.is_empty() {
-            return Ok(0);
-        }
-        if record.len() < abi::EVENT_SIZE {
-            return Err(Errno::EINVAL);
-        }
-        crate::scheduler::wait_io(|| {
-            let mut state = self.output.state.lock();
-            let failed = state.display.failed();
-            if let Ok(owner) = self.owner(&mut state.owner) {
-                if let Some(event) = owner.event.take() {
-                    record[..abi::EVENT_SIZE].copy_from_slice(&event);
-                    return ControlFlow::Break(Ok(abi::EVENT_SIZE));
-                }
-            } else if !failed {
-                return ControlFlow::Break(Err(Errno::EACCES));
+        read_event(record, nonblocking, || {
+            let mut state = self.output.controller.state.lock();
+            let failed = state.backend.failed();
+            let owner = self.session.owner_mut(&mut state.outputs[self.output.slot]);
+            if let Ok(owner) = owner
+                && let Some(event) = owner.event.take()
+            {
+                return Ok(Some(event));
             }
             if failed {
-                ControlFlow::Break(Err(Errno::EIO))
-            } else if nonblocking {
-                ControlFlow::Break(Err(Errno::EAGAIN))
-            } else if crate::scheduler::signal_pending() {
-                ControlFlow::Break(Err(Errno::EINTR))
-            } else {
-                ControlFlow::Continue(None)
+                return Err(Errno::EIO);
             }
+            self.session.owner(&state.outputs[self.output.slot])?;
+            Ok(None)
         })
     }
 }

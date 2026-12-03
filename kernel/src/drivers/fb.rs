@@ -18,6 +18,7 @@
 //! the two fbdev info queries, and explicit presentation. The mode is fixed per
 //! boot. Pixels are 32-bit; [`PixelOrder`] says where each colour is.
 
+mod gpu;
 mod native;
 
 use super::pci::config::Address;
@@ -31,6 +32,7 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
+pub(crate) use gpu::open as open_gpu;
 pub(crate) use native::open as open_native;
 pub(crate) use native::{ScanoutMode, ScanoutPixels};
 
@@ -93,42 +95,82 @@ pub(crate) trait Display: Send {
     fn name(&self) -> &'static str;
     fn mode(&self) -> Mode;
     fn shares_console(&self) -> bool;
-    fn render_driver(&self) -> Option<&'static str> {
-        None
-    }
-    fn additional_modes(&self) -> &'static [(u32, u32)] {
-        &[]
-    }
-    fn failed(&self) -> bool {
-        false
-    }
-    fn commit_scanout(
-        &mut self,
-        _handle: u32,
-        _mode: ScanoutMode,
-        _pixels: &ScanoutPixels,
-    ) -> FsResult<()> {
-        Err(Errno::EOPNOTSUPP)
-    }
-    fn destroy_scanout(&mut self, _handle: u32) -> FsResult<()> {
-        Err(Errno::EOPNOTSUPP)
-    }
-    fn release_scanout(&mut self) -> FsResult<()> {
-        Err(Errno::EOPNOTSUPP)
-    }
-    fn present(&mut self, _rect: Rect) -> FsResult<()> {
-        Ok(())
-    }
     /// The first open: switch the display to `mode()` if it is not.
     fn activate(&mut self) {}
     /// The last close: give the screen back to the text console.
     fn deactivate(&mut self) {}
 }
 
+#[cfg_attr(not(feature = "virtio-gpu"), allow(dead_code))]
+pub(crate) struct ScanoutUpdate<'a> {
+    pub head: u32,
+    pub handle: u32,
+    pub mode: ScanoutMode,
+    pub pixels: &'a ScanoutPixels,
+}
+
+pub(crate) trait GpuDriver: Send {
+    fn render_driver(&self) -> Option<&'static str> {
+        None
+    }
+    fn failed(&self) -> bool;
+    fn present(&mut self, head: u32, rect: Rect) -> FsResult<()>;
+    fn commit(&mut self, updates: &[ScanoutUpdate<'_>]) -> FsResult<()>;
+    fn destroy_scanout(&mut self, head: u32, handle: u32) -> FsResult<()>;
+    fn release_scanout(&mut self, head: u32) -> FsResult<()>;
+}
+
+enum Backend {
+    Fixed(Box<dyn Display>),
+    #[cfg_attr(not(feature = "virtio-gpu"), allow(dead_code))]
+    Gpu(Box<dyn GpuDriver>),
+}
+
+impl Backend {
+    fn gpu(&mut self) -> FsResult<&mut dyn GpuDriver> {
+        match self {
+            Self::Fixed(_) => Err(Errno::EOPNOTSUPP),
+            Self::Gpu(driver) => Ok(driver.as_mut()),
+        }
+    }
+
+    fn failed(&self) -> bool {
+        matches!(self, Self::Gpu(driver) if driver.failed())
+    }
+
+    fn render_driver(&self) -> Option<&'static str> {
+        match self {
+            Self::Gpu(driver) => driver.render_driver(),
+            Self::Fixed(_) => None,
+        }
+    }
+}
+
+#[derive(Default)]
 struct DisplayState {
-    display: Box<dyn Display>,
     users: usize,
     owner: Option<native::Owner>,
+}
+
+struct ControllerState {
+    backend: Backend,
+    outputs: Vec<DisplayState>,
+}
+
+struct Controller {
+    // One lock for ownership, transactions, and the hardware of all heads.
+    state: SpinMutex<ControllerState>,
+}
+
+impl Controller {
+    fn new(backend: Backend, outputs: usize) -> Arc<Self> {
+        Arc::new(Self {
+            state: SpinMutex::new(ControllerState {
+                backend,
+                outputs: (0..outputs).map(|_| DisplayState::default()).collect(),
+            }),
+        })
+    }
 }
 
 struct Registered {
@@ -136,13 +178,15 @@ struct Registered {
     name: &'static str,
     mode: Mode,
     shares_console: bool,
+    head: u32,
+    slot: usize,
     native: native::Output,
-    // Serialize presentation with open and close for this display only.
-    state: SpinMutex<DisplayState>,
+    controller: Arc<Controller>,
 }
 
 struct Registry {
     displays: Vec<Arc<Registered>>,
+    gpus: Vec<(Address, Arc<Controller>)>,
     finalized: bool,
 }
 
@@ -150,6 +194,7 @@ struct Registry {
 // last file closes or a device stops responding.
 static DISPLAYS: SpinMutex<Registry> = SpinMutex::new(Registry {
     displays: Vec::new(),
+    gpus: Vec::new(),
     finalized: false,
 });
 
@@ -174,19 +219,68 @@ pub(crate) fn register(address: Option<Address>, display: Box<dyn Display>) -> b
     {
         return false;
     }
+    let mode = display.mode();
     registry.displays.push(Arc::new(Registered {
         address,
         name: display.name(),
-        mode: display.mode(),
+        mode,
         shares_console,
-        native: native::Output::new(display.mode(), display.additional_modes()),
-        state: SpinMutex::new(DisplayState {
-            display,
-            users: 0,
-            owner: None,
-        }),
+        head: 0,
+        slot: 0,
+        native: native::Output::new(mode, &[]),
+        controller: Controller::new(Backend::Fixed(display), 1),
     }));
     true
+}
+
+#[cfg(feature = "virtio-gpu")]
+pub(crate) fn register_gpu(
+    address: Address,
+    name: &'static str,
+    modes: &[(u32, Mode)],
+    extra: &[(u32, u32)],
+    driver: Box<dyn GpuDriver>,
+) -> bool {
+    use crate::syscall::abi::display::GPU_MAX_OUTPUTS;
+    let mut heads = 0;
+    for &(head, _) in modes {
+        if head as usize >= GPU_MAX_OUTPUTS || heads & (1 << head) != 0 {
+            return false;
+        }
+        heads |= 1 << head;
+    }
+
+    let mut registry = DISPLAYS.lock();
+    if registry.finalized
+        || modes.is_empty()
+        || registry
+            .displays
+            .iter()
+            .any(|display| display.address == Some(address))
+    {
+        return false;
+    }
+    let controller = Controller::new(Backend::Gpu(driver), modes.len());
+    registry.gpus.push((address, controller.clone()));
+    for (slot, &(head, mode)) in modes.iter().enumerate() {
+        registry.displays.push(Arc::new(Registered {
+            address: Some(address),
+            name,
+            mode,
+            shares_console: false,
+            head,
+            slot,
+            native: native::Output::new(mode, extra),
+            controller: controller.clone(),
+        }));
+    }
+    true
+}
+
+pub(crate) fn gpu_count() -> usize {
+    let registry = DISPLAYS.lock();
+    assert!(registry.finalized);
+    registry.gpus.len()
 }
 
 pub(super) fn parse_address(value: &str) -> Option<Address> {
@@ -211,12 +305,14 @@ pub(super) fn parse_address(value: &str) -> Option<Address> {
 pub fn finalize(selection: Option<&str>) {
     let mut registry = DISPLAYS.lock();
     assert!(!registry.finalized);
+    registry.gpus.sort_by_key(|(address, _)| *address);
     let displays = &mut registry.displays;
     displays.sort_by_key(|display| {
         (
             display.shares_console,
             display.address.is_none(),
             display.address,
+            display.head,
         )
     });
     if let Some(selection) = selection {
@@ -308,8 +404,11 @@ pub fn proc_text() -> Vec<u8> {
     for (index, registered) in displays.iter().enumerate() {
         let mode = registered.mode;
         let (users, renderer) = {
-            let state = registered.state.lock();
-            (state.users, state.display.render_driver().unwrap_or("none"))
+            let state = registered.controller.state.lock();
+            (
+                state.outputs[registered.slot].users,
+                state.backend.render_driver().unwrap_or("none"),
+            )
         };
         if index != 0 {
             report.push('\n');
@@ -351,7 +450,9 @@ pub fn open(index: usize, ino: u64, fs_id: u64) -> FsResult<Arc<dyn Inode>> {
     let registered = registered(index)?;
     let mode = registered.mode;
     {
-        let mut state = registered.state.lock();
+        let mut controller = registered.controller.state.lock();
+        let ControllerState { backend, outputs } = &mut *controller;
+        let state = &mut outputs[registered.slot];
         if state.owner.is_some() {
             return Err(Errno::EBUSY);
         }
@@ -359,7 +460,9 @@ pub fn open(index: usize, ino: u64, fs_id: u64) -> FsResult<Arc<dyn Inode>> {
             if registered.shares_console {
                 crate::drivers::console::take_screen();
             }
-            state.display.activate();
+            if let Backend::Fixed(display) = backend {
+                display.activate();
+            }
             unsafe { core::ptr::write_bytes(mode.mapped as *mut u8, 0, mode.size()) };
         }
         state.users += 1;
@@ -469,12 +572,18 @@ impl Inode for FbHandle {
         if width == 0 || height == 0 {
             return Ok(());
         }
-        let result = self.registered.state.lock().display.present(Rect {
-            x,
-            y,
-            width,
-            height,
-        });
+        let result = match &mut self.registered.controller.state.lock().backend {
+            Backend::Fixed(_) => Ok(()),
+            Backend::Gpu(driver) => driver.present(
+                self.registered.head,
+                Rect {
+                    x,
+                    y,
+                    width,
+                    height,
+                },
+            ),
+        };
         if result == Err(Errno::EIO) {
             crate::scheduler::wake_io();
         }
@@ -500,10 +609,14 @@ impl Inode for FbHandle {
 
 impl Drop for FbHandle {
     fn drop(&mut self) {
-        let mut state = self.registered.state.lock();
+        let mut controller = self.registered.controller.state.lock();
+        let ControllerState { backend, outputs } = &mut *controller;
+        let state = &mut outputs[self.registered.slot];
         state.users -= 1;
         if state.users == 0 {
-            state.display.deactivate();
+            if let Backend::Fixed(display) = backend {
+                display.deactivate();
+            }
             if self.registered.shares_console {
                 crate::drivers::console::release_screen();
             }
@@ -515,9 +628,10 @@ impl Drop for FbHandle {
 pub fn reclaim_for_panic() {
     if let Some(registry) = DISPLAYS.try_lock()
         && let Some(console) = registry.displays.iter().find(|entry| entry.shares_console)
-        && let Some(mut state) = console.state.try_lock()
-        && state.users > 0
+        && let Some(mut state) = console.controller.state.try_lock()
+        && state.outputs[console.slot].users > 0
+        && let Backend::Fixed(display) = &mut state.backend
     {
-        state.display.deactivate();
+        display.deactivate();
     }
 }

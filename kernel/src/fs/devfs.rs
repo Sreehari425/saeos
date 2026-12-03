@@ -35,6 +35,8 @@ enum Device {
     Fb(usize),
     #[cfg(not(host_model))]
     Display(usize),
+    #[cfg(not(host_model))]
+    Gpu(usize),
 }
 
 const DEVICES: [(&str, Device); 6] = [
@@ -91,7 +93,7 @@ impl Inode for DeviceNode {
             }
             Device::Urandom => crate::random::fill(buf),
             #[cfg(not(host_model))]
-            Device::Display(_) => Err(Errno::EINVAL),
+            Device::Display(_) | Device::Gpu(_) => Err(Errno::EINVAL),
             Device::Console | Device::Dsp | Device::Fb(_) => Err(Errno::EINVAL),
         }
     }
@@ -126,6 +128,8 @@ impl Inode for DeviceNode {
             Device::Fb(index) => crate::drivers::fb::open(index, self.ino, self.fs_id).map(Some),
             #[cfg(not(host_model))]
             Device::Display(index) => crate::drivers::fb::open_native(index, self.stat()).map(Some),
+            #[cfg(not(host_model))]
+            Device::Gpu(index) => crate::drivers::fb::open_gpu(index, self.stat()).map(Some),
             #[cfg(host_model)]
             Device::Dsp | Device::Fb(_) => Err(Errno::ENODEV),
             _ => Ok(None),
@@ -138,6 +142,7 @@ impl Inode for DeviceNode {
 }
 
 struct DeviceDirectory {
+    ino: u64,
     fs_id: u64,
     nodes: Vec<(String, Arc<dyn Inode>)>,
 }
@@ -145,7 +150,7 @@ struct DeviceDirectory {
 impl Inode for DeviceDirectory {
     fn stat(&self) -> Stat {
         Stat {
-            ino: 1,
+            ino: self.ino,
             fs_id: self.fs_id,
             kind: InodeKind::Directory,
             size: 0,
@@ -228,7 +233,7 @@ impl DevFs {
                     Device::Null | Device::Zero => 0o666,
                     Device::Urandom => 0o444,
                     #[cfg(not(host_model))]
-                    Device::Display(_) => 0o600,
+                    Device::Display(_) | Device::Gpu(_) => 0o600,
                     Device::Console | Device::Dsp | Device::Fb(_) => 0o600,
                 };
                 let permissions = Mutex::new(Permissions::root(mode));
@@ -270,6 +275,39 @@ impl DevFs {
                 }),
             ));
         }
+        #[cfg(not(host_model))]
+        {
+            const GPU_DIRECTORY_INO: u64 = (1 << 33) + 2;
+            let mut cards = Vec::new();
+            for index in 0..crate::drivers::fb::gpu_count() {
+                let ino = GPU_DIRECTORY_INO + 1 + index as u64 * 2;
+                let modeset = Arc::new(DeviceNode {
+                    ino: ino + 1,
+                    fs_id,
+                    device: Device::Gpu(index),
+                    permissions: Mutex::new(Permissions::root(0o600)),
+                    console: None,
+                });
+                cards.push((
+                    alloc::format!("{index}"),
+                    Arc::new(DeviceDirectory {
+                        ino,
+                        fs_id,
+                        nodes: alloc::vec![("modeset".to_string(), modeset)],
+                    }) as Arc<dyn Inode>,
+                ));
+            }
+            if !cards.is_empty() {
+                nodes.push((
+                    "gpu".to_string(),
+                    Arc::new(DeviceDirectory {
+                        ino: GPU_DIRECTORY_INO,
+                        fs_id,
+                        nodes: cards,
+                    }),
+                ));
+            }
+        }
         // Physical terminals have fixed inodes below the dynamic PTY inodes.
         for (name, ino, terminal) in [
             ("tty1", 1u64 << 33, &ttys.display),
@@ -294,7 +332,11 @@ impl DevFs {
         nodes.push(("ptmx".to_string(), Arc::new(PtyMux::new(pts.clone()))));
         nodes.push(("pts".to_string(), pts));
         Arc::new(Self {
-            root: Arc::new(DeviceDirectory { fs_id, nodes }),
+            root: Arc::new(DeviceDirectory {
+                ino: 1,
+                fs_id,
+                nodes,
+            }),
         })
     }
 }

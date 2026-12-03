@@ -224,7 +224,7 @@ mod registers {
             Ok(accepted)
         }
 
-        #[cfg(feature = "virtio-gpu-virgl")]
+        #[cfg(feature = "virtio-gpu")]
         pub(crate) fn read_config_u32(
             self,
             device: &PciDevice,

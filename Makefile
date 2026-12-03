@@ -67,7 +67,7 @@ UEFI_TEST_IMAGE := ./scripts/runner-uefi-x86_64.sh target/$(UEFI_TARGET)/debug/$
 
 .PHONY: check-std-lock userspace initramfs initramfs-test all bios uefi asm asm-bios asm-uefi run run-uefi run-debug run-uefi-debug debug debug-uefi gdb gdb-uefi symbolize check menuconfig defconfig tinyconfig olddefconfig savedefconfig
 .PHONY: net-test net-peer-test tcp-test prep-sshd run-sshd ssh-dev-image ssh-test rng-test
-.PHONY: fb-multi-test modeset-test virtio-gpu-virgl-test
+.PHONY: fb-multi-test modeset-test gpu-modeset-test virtio-gpu-virgl-test
 .PHONY: dev-gpu dev-gpu-bios
 .PHONY: authors
 .PHONY: headers_check headers_install clean distclean mrproper nix-gc fmt-check clippy host-test kani kani-mapping verus-check lean-check verify mm-test miri mm-stress mm-stress-uefi mm-guard-test fault-test panic-lock-test boot-test user-test sound-test fb-test virtio-gpu-test badapple-test badapple-data iso iso-test test help
@@ -507,6 +507,58 @@ modeset-test: initramfs-test
 	cargo build -p $(KERNEL) --target $(UEFI_TARGET) --features $(UEFI_TEST_FEATURES),user-test,virtio-gpu
 	$(call MODESET_RUNS,$(UEFI_TEST_IMAGE),target/modeset-uefi)
 
+GPU_BATCH_A := -vga std -nic none -device '{"driver":"virtio-gpu-pci","id":"saeos-gpu-a","addr":"0x05","disable-legacy":"on","max_outputs":2,"outputs":[{"name":"Head A","xres":1024,"yres":768},{"name":"Head B","xres":800,"yres":600}]}'
+GPU_BATCH_PASS := usertest: gpu modeset PASS
+
+define GPU_BATCH_RUNS
+	CMDLINE='$(MULTI_FB_TEST) -- gpu-modeset' QEMU_TEST_EXPECT='$(GPU_BATCH_PASS)' \
+	QEMU_TEST_SCREENDUMPS="$$(printf '%s\n' \
+		'usertest: gpu modeset baseline|$(abspath $(2))-a-old.ppm|saeos-gpu-a|0' \
+		'usertest: gpu modeset baseline|$(abspath $(2))-b-old.ppm|saeos-gpu-a|1' \
+		'usertest: gpu modeset invalid preserved|$(abspath $(2))-a-invalid.ppm|saeos-gpu-a|0' \
+		'usertest: gpu modeset invalid preserved|$(abspath $(2))-b-invalid.ppm|saeos-gpu-a|1' \
+		'usertest: gpu modeset flipped|$(abspath $(2))-a-wide.ppm|saeos-gpu-a|0' \
+		'usertest: gpu modeset flipped|$(abspath $(2))-b-new.ppm|saeos-gpu-a|1' \
+		'usertest: gpu modeset restored|$(abspath $(2))-a-restored.ppm|saeos-gpu-a|0' \
+		'usertest: gpu modeset restored|$(abspath $(2))-b-restored.ppm|saeos-gpu-a|1' \
+		'usertest: gpu modeset one released|$(abspath $(2))-a-released.ppm|saeos-gpu-a|0' \
+		'usertest: gpu modeset one released|$(abspath $(2))-b-still-drawing.ppm|saeos-gpu-a|1')" \
+	QEMU_TEST_POSTCHECK="./scripts/check-screen.py solid $(2)-a-old.ppm 1024x768 ff0000 && \
+		./scripts/check-screen.py solid $(2)-b-old.ppm 800x600 0000ff && \
+		cmp $(2)-a-old.ppm $(2)-a-invalid.ppm && cmp $(2)-b-old.ppm $(2)-b-invalid.ppm && \
+		./scripts/check-screen.py solid $(2)-a-wide.ppm 1280x720 ffff00 && \
+		./scripts/check-screen.py solid $(2)-b-new.ppm 800x600 00ff00 && \
+		./scripts/check-screen.py solid $(2)-a-restored.ppm 1024x768 ffffff && \
+		./scripts/check-screen.py solid $(2)-b-restored.ppm 800x600 0000ff && \
+		cmp $(2)-a-restored.ppm $(2)-a-released.ppm && \
+		./scripts/check-screen.py solid $(2)-b-still-drawing.ppm 800x600 ff00ff" \
+	$(USER_TEST_RUN) $(1) -m 2G $(GPU_BATCH_A) $(call MULTI_GPU_B)
+	CMDLINE='$(MULTI_FB_TEST) saeos.test.gpu-fail=00:05.0 -- gpu-modeset fault' \
+	QEMU_TEST_EXPECT="$$(printf '%s\n' 'invalid VirtIO GPU completion descriptor or length' '$(GPU_BATCH_PASS)')" \
+	QEMU_TEST_SCREENDUMPS='usertest: gpu modeset fault isolated|$(abspath $(2))-other.ppm|saeos-gpu-b' \
+	QEMU_TEST_POSTCHECK="./scripts/check-screen.py solid $(2)-other.ppm 800x600 9966ff" \
+	$(USER_TEST_RUN) $(1) -m 2G $(GPU_BATCH_A) $(call MULTI_GPU_B)
+	CMDLINE='$(MULTI_FB_TEST) saeos.test.gpu-reserve-fail=00:05.0 -- gpu-modeset reserve' QEMU_TEST_EXPECT='$(GPU_BATCH_PASS)' \
+	QEMU_TEST_SCREENDUMPS="$$(printf '%s\n' \
+		'usertest: gpu modeset reserve preserved|$(abspath $(2))-a-reserve.ppm|saeos-gpu-a|0' \
+		'usertest: gpu modeset reserve preserved|$(abspath $(2))-b-reserve.ppm|saeos-gpu-a|1' \
+		'usertest: gpu modeset reserve retry|$(abspath $(2))-a-retry.ppm|saeos-gpu-a|0' \
+		'usertest: gpu modeset reserve retry|$(abspath $(2))-b-retry.ppm|saeos-gpu-a|1')" \
+	QEMU_TEST_POSTCHECK="cmp $(2)-a-restored.ppm $(2)-a-reserve.ppm && cmp $(2)-b-restored.ppm $(2)-b-reserve.ppm && \
+		cmp $(2)-a-wide.ppm $(2)-a-retry.ppm && cmp $(2)-b-new.ppm $(2)-b-retry.ppm" \
+	$(USER_TEST_RUN) $(1) -m 2G $(GPU_BATCH_A) $(call MULTI_GPU_B)
+	CMDLINE='$(MULTI_FB_TEST) saeos.fb=boot -- gpu-modeset boot' QEMU_TEST_EXPECT='$(GPU_BATCH_PASS)' \
+	$(USER_TEST_RUN) $(1) -m 2G $(GPU_BATCH_A) $(call MULTI_GPU_B)
+	CMDLINE='$(MULTI_FB_TEST) saeos.fb=00:06.0 -- gpu-modeset pci' QEMU_TEST_EXPECT='$(GPU_BATCH_PASS)' \
+	$(USER_TEST_RUN) $(1) -m 2G $(GPU_BATCH_A) $(call MULTI_GPU_B)
+endef
+
+gpu-modeset-test: initramfs-test
+	cargo build -p $(KERNEL) --target $(BIOS_TARGET) --features $(BIOS_TEST_FEATURES),user-test,virtio-gpu
+	$(call GPU_BATCH_RUNS,$(BIOS_TEST_IMAGE),target/gpu-modeset-bios)
+	cargo build -p $(KERNEL) --target $(UEFI_TARGET) --features $(UEFI_TEST_FEATURES),user-test,virtio-gpu
+	$(call GPU_BATCH_RUNS,$(UEFI_TEST_IMAGE),target/gpu-modeset-uefi)
+
 VIRGL_TEST_DISPLAY ?= sdl,gl=core
 # Realize the GL console first for SDL and leave the default NIC slot free.
 VIRGL_GPU := -vga none $(call MULTI_GPU_B,-gl) -device VGA,addr=0x04 $(MULTI_GPU_A_DEVICE)
@@ -653,7 +705,7 @@ help:
 	@echo "SaeOS build targets:"
 	@echo "  all bios uefi asm asm-bios asm-uefi run run-uefi run-debug run-uefi-debug check"
 	@echo "  dev-gpu (UEFI) and dev-gpu-bios start a root shell with 2D, VirGL, and console displays"
-	@echo "    Run modetest --list for modes or fbtest --device /dev/fb1 to draw. Override GPU_DISPLAY to select the host frontend."
+	@echo "    Run modetest --list-gpus to inspect GPU outputs or fbtest --device /dev/fb1 to draw. Override GPU_DISPLAY to select the host frontend."
 	@printf '%s\n' '  UEFI example with VirtIO graphics, DHCP networking, and AC97 audio' \
 	    '    make run-uefi KVM=false RUN_MEM=16G CMDLINE="loglevel=debug" \' \
 	    '      QEMU_ARGS="-cpu max -nic user,model=e1000 -display gtk \' \
@@ -667,7 +719,7 @@ help:
 	@echo "  iso: target/saeos.iso for BIOS and UEFI, CD or USB stick (CMDLINE built in)"
 	@echo "  menuconfig defconfig tinyconfig olddefconfig savedefconfig"
 	@echo "  test boot-test user-test net-test net-peer-test tcp-test ssh-test rng-test sound-test fb-test virtio-gpu-test badapple-test iso-test host-test miri mm-stress mm-stress-uefi mm-guard-test fault-test panic-lock-test"
-	@echo "  fb-multi-test modeset-test virtio-gpu-virgl-test (the VirGL test needs a QEMU OpenGL display backend)"
+	@echo "  fb-multi-test modeset-test gpu-modeset-test virtio-gpu-virgl-test (the VirGL test needs a QEMU OpenGL display backend)"
 	@echo "  kani-mapping (bounded Kani checks of the production mapping planner)"
 	@echo "  verify (kani + verus-check + lean-check); each proof tool is optional"
 	@echo "  fmt-check clippy"
