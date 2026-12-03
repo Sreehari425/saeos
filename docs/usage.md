@@ -83,7 +83,18 @@ Files in [`initramfs/`](../initramfs/) appear at `/` after boot. The
 `/proc/cmdline`. See the [VFS source](../kernel/src/fs/mod.rs) and the
 [command-line parser](../kernel/src/cmdline.rs) for details.
 
-## VirtIO-GPU display in QEMU
+## Framebuffers and VirtIO-GPU in QEMU
+
+Use `make dev-gpu` for UEFI or `make dev-gpu-bios` for BIOS. Both build in
+VirtIO GPU 2D and VirGL and launch the two GPU outputs alongside the boot
+console. They start a root shell on the boot console and serial terminal
+so every framebuffer is accessible. Use `GPU_DISPLAY` to choose a QEMU
+OpenGL frontend. The default is `sdl,gl=core`.
+
+From the shell, `fbinfo` lists the devices. With the default numbering,
+`fbtest --device /dev/fb0` draws on the 2D adapter, `/dev/fb1` is the VirGL
+adapter, and `/dev/fb2` is the boot console. These launches also accept
+`KVM`, `RUN_MEM`, `CMDLINE`, `QEMU_ARGS`, `SOUND`, and `SOUND_CARD`.
 
 Enable **Drivers → VirtIO GPU 2D** through `make menuconfig`, then boot with
 standard VGA and a separate modern VirtIO GPU. Use `run-uefi-debug` for UEFI.
@@ -93,11 +104,21 @@ make run-debug QEMU_ARGS='-vga std -device virtio-gpu-pci,id=saeos-gpu,disable-l
 ```
 
 The QEMU window shows the boot console on VGA (BIOS) or GOP (UEFI). With
-the GTK frontend, use the **View** menu to select the VirtIO output.
-Run `fbinfo` to check the selected display and `fbtest` to draw a test
-picture. The VirtIO output keeps the last presented frame when the app
-closes. When the VirtIO device is absent or cannot initialize, `/dev/fb0`
-uses the boot display.
+the GTK frontend, use the **View** menu to select each VirtIO output.
+Run `fbinfo` or read `/proc/fb` to see the numbered devices, their PCI
+addresses, modes, and rendering support. `fbtest` draws to `/dev/fb0` by
+default. Use `fbtest --device /dev/fb1` to draw to a different display.
+Each VirtIO output keeps its last presented frame when the app closes.
+Only opening the boot display's own framebuffer pauses console drawing.
+
+SaeOS numbers successfully initialized independent displays by PCI address,
+followed by the boot display. When the boot display is the only framebuffer,
+it is `/dev/fb0`. Pass `saeos.fb=00:06.0` or `saeos.fb=boot` in `CMDLINE`
+to make that display `/dev/fb0` for the boot. The remaining displays retain
+their relative order. A bad or unavailable selection uses the default.
+The default device policy grants the `video` group access to `/dev/fb0`.
+Additional nodes start root-only. Grant access with a device rule such as
+`/dev/fb1 video 0660` in `/etc/saeos/devices` for an image that has `/dev/fb1`.
 
 For Bad Apple with both displays and software emulation (`KVM=false`), use
 `SOUND=pipewire SOUND_CARD=ac97`. With QEMU 11.1.3, repeatedly resizing
@@ -110,7 +131,39 @@ after writing pixels through the mapping or the file. The rectangle is in
 pixels, measured from the top left. The mode is fixed at boot.
 
 Run `make virtio-gpu-test` to check both boot paths and the generated
-Bad Apple clip.
+Bad Apple clip. `make fb-multi-test` uses two separate VirtIO devices and
+checks that their scanouts and framebuffer handles are independent.
+
+### VirGL
+
+Enable **Drivers → VirtIO GPU VirGL** in `make menuconfig`. This also
+enables the 2D driver. For example, to boot with a plain 2D adapter, a GL
+adapter, and the standard VGA/GOP console, use a GL-capable QEMU display.
+
+```sh
+make run-uefi-debug CMDLINE='saeos.fb=00:06.0' \
+  QEMU_ARGS="-display sdl,gl=core -vga none -nic none \
+    -device virtio-gpu-gl-pci,id=saeos-gpu-b,addr=0x06,disable-legacy=on,xres=800,yres=600 \
+    -device VGA,addr=0x04 \
+    -device virtio-gpu-pci,id=saeos-gpu-a,addr=0x05,disable-legacy=on,xres=1024,yres=768"
+```
+
+List the GL adapter first so the SDL frontend can create its renderer context.
+`fbinfo` reports `render: VirGL` for the adapter offering the classic
+VirGL capability set. `fbtest` still uses the 2D presentation path. The
+kernel's separate VirGL test verifies rendering by clearing an offscreen
+target twice and comparing every pixel after each readback.
+
+Run `make virtio-gpu-virgl-test` to check this on BIOS and UEFI. The test
+defaults to `VIRGL_TEST_DISPLAY=sdl,gl=core` and also accepts another OpenGL
+backend, for example `VIRGL_TEST_DISPLAY=gtk,gl=on` on a compatible QEMU
+build. The UEFI test used desktop SDL on QEMU 11.1.3. SDL offscreen failed
+during renderer reinitialization after the UEFI firmware handoff.
+A desktop backend may report its window size as the guest's boot
+mode. In the VirGL test, each framebuffer's dimensions are checked
+against the mode reported for that adapter in `/proc/fb`.
+See the [QEMU VirGL documentation](https://www.qemu.org/docs/master/system/devices/virtio/virtio-gpu.html#virtio-gpu-virglrenderer)
+for host requirements.
 
 ## Networking
 

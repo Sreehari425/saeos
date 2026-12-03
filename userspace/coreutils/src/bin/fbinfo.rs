@@ -1,5 +1,4 @@
-//! `fbinfo`: the framebuffer's mode (like Linux's `fbset -i`), from
-//! `/proc/fb`.
+//! `fbinfo`: list framebuffer devices, modes, and renderers from `/proc/fb`.
 
 #![no_std]
 #![no_main]

@@ -1,5 +1,5 @@
 //! Device files: `/dev/null`, `/dev/zero`, `/dev/urandom`, `/dev/console`,
-//! `/dev/dsp`, `/dev/fb0`, and the physical and virtual terminal devices.
+//! `/dev/dsp`, the numbered framebuffers, and the terminal devices.
 //! Devices are ordinary inodes, so they use the same `open` / `write` path
 //! as files; `/dev/dsp` and `/dev/fb0` hand each open its own inode
 //! (`sound/mod.rs`, `drivers/fb.rs`).
@@ -13,7 +13,7 @@ pub use super::physical_tty::ConsoleFile;
 use super::physical_tty::{PhysicalTty, PhysicalTtys};
 use super::pty::{PtyDirectory, PtyMux};
 use super::terminal::Sessions;
-use alloc::string::ToString;
+use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
@@ -32,14 +32,14 @@ enum Device {
     /// `sound::open`; `ENODEV` without a card.
     Dsp,
     /// The framebuffer (`drivers/fb.rs`): `ENODEV` without one.
-    Fb,
+    Fb(usize),
 }
 
 const DEVICES: [(&str, Device); 6] = [
     ("console", Device::Console),
     ("urandom", Device::Urandom),
     ("dsp", Device::Dsp),
-    ("fb0", Device::Fb),
+    ("fb0", Device::Fb(0)),
     ("null", Device::Null),
     ("zero", Device::Zero),
 ];
@@ -88,7 +88,7 @@ impl Inode for DeviceNode {
                 Ok(buf.len())
             }
             Device::Urandom => crate::random::fill(buf),
-            Device::Console | Device::Dsp | Device::Fb => Err(Errno::EINVAL),
+            Device::Console | Device::Dsp | Device::Fb(_) => Err(Errno::EINVAL),
         }
     }
 
@@ -119,9 +119,9 @@ impl Inode for DeviceNode {
             #[cfg(not(host_model))]
             Device::Dsp => crate::sound::open(self.ino, self.fs_id).map(Some),
             #[cfg(not(host_model))]
-            Device::Fb => crate::drivers::fb::open(self.ino, self.fs_id).map(Some),
+            Device::Fb(index) => crate::drivers::fb::open(index, self.ino, self.fs_id).map(Some),
             #[cfg(host_model)]
-            Device::Dsp | Device::Fb => Err(Errno::ENODEV),
+            Device::Dsp | Device::Fb(_) => Err(Errno::ENODEV),
             _ => Ok(None),
         }
     }
@@ -133,7 +133,7 @@ impl Inode for DeviceNode {
 
 struct DeviceDirectory {
     fs_id: u64,
-    nodes: Vec<(&'static str, Arc<dyn Inode>)>,
+    nodes: Vec<(String, Arc<dyn Inode>)>,
 }
 
 impl Inode for DeviceDirectory {
@@ -156,7 +156,7 @@ impl Inode for DeviceDirectory {
     fn lookup(&self, name: &str) -> FsResult<Arc<dyn Inode>> {
         self.nodes
             .iter()
-            .find(|(node_name, _)| *node_name == name)
+            .find(|(node_name, _)| node_name == name)
             .map(|(_, node)| node.clone())
             .ok_or(Errno::ENOENT)
     }
@@ -188,7 +188,7 @@ impl Inode for DeviceDirectory {
             .nodes
             .iter()
             .map(|(name, node)| DirEntry {
-                name: name.to_string(),
+                name: name.clone(),
                 ino: node.stat().ino,
                 kind: node.kind(),
             })
@@ -214,18 +214,18 @@ impl DevFs {
         let fs_id = new_fs_id();
         let sessions = Arc::new(Sessions::new());
         let ttys = PhysicalTtys::new(&sessions, shared, display, serial);
-        let mut nodes: Vec<(&'static str, Arc<dyn Inode>)> = DEVICES
+        let mut nodes: Vec<(String, Arc<dyn Inode>)> = DEVICES
             .iter()
             .zip(2u64..)
             .map(|(&(name, device), ino)| {
                 let mode = match device {
                     Device::Null | Device::Zero => 0o666,
                     Device::Urandom => 0o444,
-                    Device::Console | Device::Dsp | Device::Fb => 0o600,
+                    Device::Console | Device::Dsp | Device::Fb(_) => 0o600,
                 };
                 let permissions = Mutex::new(Permissions::root(mode));
                 (
-                    name,
+                    name.to_string(),
                     Arc::new(DeviceNode {
                         ino,
                         fs_id,
@@ -236,6 +236,19 @@ impl DevFs {
                 )
             })
             .collect();
+        #[cfg(not(host_model))]
+        for index in 1..crate::drivers::fb::count() {
+            nodes.push((
+                alloc::format!("fb{index}"),
+                Arc::new(DeviceNode {
+                    ino: 1 + DEVICES.len() as u64 + index as u64,
+                    fs_id,
+                    device: Device::Fb(index),
+                    permissions: Mutex::new(Permissions::root(0o600)),
+                    console: None,
+                }),
+            ));
+        }
         // Physical terminals have fixed inodes below the dynamic PTY inodes.
         for (name, ino, terminal) in [
             ("tty1", 1u64 << 33, &ttys.display),
@@ -243,7 +256,7 @@ impl DevFs {
         ] {
             if let Some(terminal) = terminal {
                 nodes.push((
-                    name,
+                    name.to_string(),
                     Arc::new(DeviceNode {
                         ino,
                         fs_id,
@@ -257,8 +270,8 @@ impl DevFs {
         #[cfg(not(host_model))]
         ttys.register();
         let pts = PtyDirectory::new(fs_id, sessions);
-        nodes.push(("ptmx", Arc::new(PtyMux::new(pts.clone()))));
-        nodes.push(("pts", pts));
+        nodes.push(("ptmx".to_string(), Arc::new(PtyMux::new(pts.clone()))));
+        nodes.push(("pts".to_string(), pts));
         Arc::new(Self {
             root: Arc::new(DeviceDirectory { fs_id, nodes }),
         })

@@ -225,8 +225,7 @@ pub fn kernel_main_high(handoff: Handoff) -> ! {
 
     // 1. Initialize Adaptive Console (VGA Text Buffer or GOP Truecolor Framebuffer)
     drivers::console::init(boot_info.display);
-    // UEFI: the firmware's framebuffer is /dev/fb0 (BIOS boots get theirs
-    // from a PCI driver, later).
+    // UEFI supplies the boot framebuffer. BIOS gets it from a PCI driver.
     if let boot::boot_info::DisplayMode::GopFramebuffer(info) = boot_info.display {
         drivers::fb::register_gop(info);
     }
@@ -277,6 +276,8 @@ pub fn kernel_main_high(handoff: Handoff) -> ! {
     // Find PCI devices (needs the heap; drivers that need interrupts come
     // after the interrupt controller, which is up now).
     drivers::pci::init();
+    drivers::fb::finalize(cmdline::params().get("saeos.fb"));
+    fs::mount_devices(boot_info);
     drivers::console::set_color(Color::LightGreen, Color::Black);
     println!("[OK] GDT & TSS with IST loaded.");
     println!("[OK] IDT loaded (256 vectors).");

@@ -82,7 +82,10 @@ pub fn init(boot_info: &BootInfo) {
     if released != 0 {
         crate::kinfo!("fs: released {} KiB of initramfs memory", released * 4);
     }
+}
 
+/// Mount devices after PCI probes and boot-time framebuffer numbering.
+pub fn mount_devices(boot_info: &BootInfo) {
     let display = cfg!(feature = "keyboard")
         && match boot_info.display {
             DisplayMode::VgaText { .. } => cfg!(feature = "vga-text"),

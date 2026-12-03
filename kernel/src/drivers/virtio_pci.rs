@@ -27,6 +27,38 @@ pub(super) struct Layout {
     pub(super) multiplier: u32,
 }
 
+fn checked_region(
+    config: &dyn ConfigSpace,
+    device: &PciDevice,
+    offset: u8,
+    min_cap_len: u8,
+    min_region_len: u32,
+    alignment: u64,
+) -> Result<Region, &'static str> {
+    let cap_len = config.read8(device.address, offset + 2);
+    if cap_len < min_cap_len || u16::from(offset) + u16::from(cap_len) > 256 {
+        return Err("truncated VirtIO PCI capability");
+    }
+    let region = Region {
+        bar: usize::from(config.read8(device.address, offset + 4)),
+        offset: config.read32(device.address, offset + 8),
+        length: config.read32(device.address, offset + 12),
+    };
+    let Some(Some(Bar::Memory { address, size, .. })) = device.bars.get(region.bar) else {
+        return Err("VirtIO PCI capability needs a memory BAR");
+    };
+    if region.length < min_region_len
+        || address
+            .checked_add(u64::from(region.offset))
+            .is_none_or(|start| !start.is_multiple_of(alignment))
+        || u64::from(region.offset) + u64::from(region.length) > *size
+        || address.checked_add(*size).is_none()
+    {
+        return Err("invalid VirtIO PCI capability range");
+    }
+    Ok(region)
+}
+
 pub(super) fn layout(config: &dyn ConfigSpace, device: &PciDevice) -> Result<Layout, &'static str> {
     let mut common = None;
     let mut notify = None;
@@ -38,34 +70,11 @@ pub(super) fn layout(config: &dyn ConfigSpace, device: &PciDevice) -> Result<Lay
             return Err("invalid VirtIO PCI capability offset");
         }
         let kind = config.read8(device.address, offset + 3);
-        let minimum = match kind {
-            CAP_COMMON => 16,
-            CAP_NOTIFY => 20,
+        let region = match kind {
+            CAP_COMMON => checked_region(config, device, offset, 16, 56, 4)?,
+            CAP_NOTIFY => checked_region(config, device, offset, 20, 2, 2)?,
             _ => continue,
         };
-        let cap_len = config.read8(device.address, offset + 2);
-        if cap_len < minimum || u16::from(offset) + u16::from(cap_len) > 256 {
-            return Err("truncated VirtIO PCI capability");
-        }
-        let region = Region {
-            bar: usize::from(config.read8(device.address, offset + 4)),
-            offset: config.read32(device.address, offset + 8),
-            length: config.read32(device.address, offset + 12),
-        };
-        let required = if kind == CAP_COMMON { 56 } else { 2 };
-        let alignment = if kind == CAP_COMMON { 4 } else { 2 };
-        let Some(Some(Bar::Memory { address, size, .. })) = device.bars.get(region.bar) else {
-            return Err("VirtIO PCI capability needs a memory BAR");
-        };
-        if region.length < required
-            || address
-                .checked_add(u64::from(region.offset))
-                .is_none_or(|start| !start.is_multiple_of(alignment))
-            || u64::from(region.offset) + u64::from(region.length) > *size
-            || address.checked_add(*size).is_none()
-        {
-            return Err("invalid VirtIO PCI capability range");
-        }
         if kind == CAP_COMMON {
             if common.replace(region).is_some() {
                 return Err("duplicate VirtIO common capability");
@@ -184,7 +193,13 @@ mod registers {
             })
         }
 
+        #[cfg(feature = "virtio-rng")]
         pub(crate) fn negotiate_version_1(self) -> Result<(), &'static str> {
+            self.negotiate_features(0).map(|_| ())
+        }
+
+        /// Require VERSION_1 and accept the offered subset of low-bank features.
+        pub(crate) fn negotiate_features(self, optional: u32) -> Result<u32, &'static str> {
             let common = self.common;
             write(common, 0x14, ACKNOWLEDGE);
             write(common, 0x14, ACKNOWLEDGE | DRIVER);
@@ -192,15 +207,64 @@ mod registers {
             if read::<u32>(common, 0x04) & 1 == 0 {
                 return Err("VirtIO device lacks VERSION_1");
             }
+            let accepted = if optional == 0 {
+                0
+            } else {
+                write(common, 0x00, 0u32);
+                read::<u32>(common, 0x04) & optional
+            };
             write(common, 0x08, 0u32);
-            write(common, 0x0c, 0u32);
+            write(common, 0x0c, accepted);
             write(common, 0x08, 1u32);
             write(common, 0x0c, 1u32);
             write(common, 0x14, ACKNOWLEDGE | DRIVER | FEATURES_OK);
             if read::<u8>(common, 0x14) & FEATURES_OK == 0 {
                 return Err("VirtIO device rejected features");
             }
-            Ok(())
+            Ok(accepted)
+        }
+
+        #[cfg(feature = "virtio-gpu-virgl")]
+        pub(crate) fn read_config_u32(
+            self,
+            device: &PciDevice,
+            field: u32,
+        ) -> Result<u32, &'static str> {
+            use super::{CAP_VENDOR, checked_region};
+            const CAP_DEVICE: u8 = 4;
+
+            let config = pci::config_space();
+            let mut region = None;
+            for &(id, offset) in &device.capabilities {
+                // `open` already validated all vendor capability offsets.
+                if id == CAP_VENDOR
+                    && config.read8(device.address, offset + 3) == CAP_DEVICE
+                    && region
+                        .replace(checked_region(config, device, offset, 16, 4, 4)?)
+                        .is_some()
+                {
+                    return Err("duplicate VirtIO device capability");
+                }
+            }
+            let region = region.ok_or("missing VirtIO device capability")?;
+            if !field.is_multiple_of(4)
+                || field.checked_add(4).is_none_or(|end| end > region.length)
+            {
+                return Err("VirtIO device configuration field outside capability");
+            }
+            let offset = region
+                .offset
+                .checked_add(field)
+                .ok_or("VirtIO device configuration offset overflow")?;
+            let base = map_region(device, region.bar, offset, 4)?;
+            for _ in 0..64 {
+                let before = read::<u8>(self.common, 0x15);
+                let value = read::<u32>(base, 0);
+                if before == read::<u8>(self.common, 0x15) {
+                    return Ok(value);
+                }
+            }
+            Err("VirtIO device configuration did not stabilize")
         }
 
         pub(crate) fn select_queue(

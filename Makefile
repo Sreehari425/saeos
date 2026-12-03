@@ -67,6 +67,8 @@ UEFI_TEST_IMAGE := ./scripts/runner-uefi-x86_64.sh target/$(UEFI_TARGET)/debug/$
 
 .PHONY: check-std-lock userspace initramfs initramfs-test all bios uefi asm asm-bios asm-uefi run run-uefi run-debug run-uefi-debug debug debug-uefi gdb gdb-uefi symbolize check menuconfig defconfig tinyconfig olddefconfig savedefconfig
 .PHONY: net-test net-peer-test tcp-test prep-sshd run-sshd ssh-dev-image ssh-test rng-test
+.PHONY: fb-multi-test virtio-gpu-virgl-test
+.PHONY: dev-gpu dev-gpu-bios
 .PHONY: authors
 .PHONY: headers_check headers_install clean distclean mrproper nix-gc fmt-check clippy host-test kani kani-mapping verus-check lean-check verify mm-test miri mm-stress mm-stress-uefi mm-guard-test fault-test panic-lock-test boot-test user-test sound-test fb-test virtio-gpu-test badapple-test badapple-data iso iso-test test help
 
@@ -145,6 +147,20 @@ run-uefi-debug: olddefconfig $(DEBUG_INITRAMFS)
 	cargo build -p $(KERNEL) --target $(UEFI_TARGET) $(FEATURE_ARGS)
 	$(DEBUG_BOOT_ENV) $(DEBUG_RUNNER) ./scripts/runner-uefi-x86_64.sh target/$(UEFI_TARGET)/debug/$(KERNEL).efi -m $(RUN_MEM) $(ACCEL_ARGS) $(DEBUG_CPU) $(QEMU_ARGS) $(SOUND_ARGS)
 
+# Start a shared root shell so every framebuffer can be opened immediately.
+GPU_DISPLAY ?= sdl,gl=core
+GPU_DEV_FEATURES := virtio-gpu-virgl,bochs-vbe,procfs,serial,keyboard
+GPU_DEV_BOOT_ENV = INITRAMFS=$(INITRAMFS_IMAGE) CMDLINE='saeos.tty=shared init=/bin/sh $(CMDLINE)'
+GPU_DEV_ARGS = -m $(RUN_MEM) $(ACCEL_ARGS) -display '$(GPU_DISPLAY)' $(VIRGL_GPU) $(QEMU_ARGS) $(SOUND_ARGS)
+
+dev-gpu: olddefconfig initramfs
+	cargo build -p $(KERNEL) --target $(UEFI_TARGET) $(FEATURE_ARGS) --features $(GPU_DEV_FEATURES),framebuffer
+	$(GPU_DEV_BOOT_ENV) ./scripts/runner-uefi-x86_64.sh target/$(UEFI_TARGET)/debug/$(KERNEL).efi $(GPU_DEV_ARGS)
+
+dev-gpu-bios: olddefconfig initramfs
+	cargo build -p $(KERNEL) --target $(BIOS_TARGET) $(FEATURE_ARGS) --features $(GPU_DEV_FEATURES),vga-text
+	$(GPU_DEV_BOOT_ENV) ./scripts/runner-bios-x86_64.sh target/$(BIOS_TARGET)/debug/$(KERNEL) $(GPU_DEV_ARGS)
+
 # Start QEMU halted with a GDB stub on :1234, then attach with `make gdb`
 # (or `make gdb-uefi`) from a second terminal.
 debug: olddefconfig initramfs
@@ -219,7 +235,7 @@ miri:
 
 # Host tests plus every QEMU test on both boot paths; each run ends with the
 # kernel's own verdict through isa-debug-exit.
-test: host-test miri boot-test user-test net-peer-test tcp-test ssh-test rng-test sound-test fb-test virtio-gpu-test badapple-test iso-test mm-guard-test fault-test panic-lock-test
+test: host-test miri boot-test user-test net-peer-test tcp-test ssh-test rng-test sound-test fb-test virtio-gpu-test fb-multi-test badapple-test iso-test mm-guard-test fault-test panic-lock-test
 
 # Each target boots twice: on QEMU's default CPU, and with -cpu max, where
 # SMEP/SMAP exist and the user-memory test checks they are enforced.
@@ -416,6 +432,61 @@ virtio-gpu-test: initramfs-test
 	$(call GPU_FB_RUN,$(UEFI_TEST_IMAGE),target/virtio-gpu-uefi)
 	$(call BADAPPLE_RUN,$(UEFI_TEST_IMAGE),target/virtio-badapple-uefi,$(VIRTIO_GPU))
 
+# Fixed PCI slots and distinct modes let the guest verify which node maps to which card.
+MULTI_GPU_A_DEVICE := -device virtio-gpu-pci,id=saeos-gpu-a,addr=0x05,disable-legacy=on,xres=1024,yres=768
+MULTI_GPU_A := -vga std -nic none $(MULTI_GPU_A_DEVICE)
+MULTI_GPU_B = -device virtio-gpu$(1)-pci,id=saeos-gpu-b,addr=0x06,disable-legacy=on,xres=800,yres=600
+MULTI_FB_TEST = saeos.tty=shared init=/test/bin/usertest
+MULTI_FB_PASS := usertest: fb-multi PASS
+MULTI_FB_READY := usertest: fb-multi both open
+MULTI_FB_CLOSED := usertest: fb-multi A closed
+
+define MULTI_FB_RUNS
+	CMDLINE='$(MULTI_FB_TEST) -- fb-multi' QEMU_TEST_EXPECT='$(MULTI_FB_PASS)' \
+	QEMU_TEST_SCREENDUMPS="$$(printf '%s\n' \
+		'usertest: fb-multi console baseline|$(abspath $(2))-console-before.ppm' \
+		'$(MULTI_FB_READY)|$(abspath $(2))-console-during.ppm' \
+		'$(MULTI_FB_READY)|$(abspath $(2))-a.ppm|saeos-gpu-a' \
+		'$(MULTI_FB_READY)|$(abspath $(2))-b.ppm|saeos-gpu-b' \
+		'$(MULTI_FB_CLOSED)|$(abspath $(2))-a-closed.ppm|saeos-gpu-a' \
+		'$(MULTI_FB_CLOSED)|$(abspath $(2))-b-updated.ppm|saeos-gpu-b' \
+		'usertest: fb-multi fbtest B|$(abspath $(2))-fbtest-b.ppm|saeos-gpu-b')" \
+	QEMU_TEST_POSTCHECK="./scripts/check-screen.py solid $(2)-a.ppm 1024x768 ff0000 && \
+		./scripts/check-screen.py solid $(2)-b.ppm 800x600 0000ff && \
+		cmp $(2)-a.ppm $(2)-a-closed.ppm && ./scripts/check-screen.py solid $(2)-b-updated.ppm 800x600 00ff00 && \
+		./scripts/check-screen.py fbtest $(2)-fbtest-b.ppm 800x600 && \
+		./scripts/check-screen.py console-active $(2)-console-during.ppm $(2)-console-before.ppm" \
+	$(USER_TEST_RUN) $(1) -m 2G $(MULTI_GPU_A) $(call MULTI_GPU_B)
+	CMDLINE='$(MULTI_FB_TEST) saeos.fb=00:06.0 -- fb-multi swap' QEMU_TEST_EXPECT='$(MULTI_FB_PASS)' \
+	$(USER_TEST_RUN) $(1) -m 2G $(MULTI_GPU_A) $(call MULTI_GPU_B)
+	CMDLINE='$(MULTI_FB_TEST) saeos.fb=boot -- fb-multi boot' QEMU_TEST_EXPECT='$(MULTI_FB_PASS)' \
+	$(USER_TEST_RUN) $(1) -m 2G $(MULTI_GPU_A) $(call MULTI_GPU_B)
+	CMDLINE='$(MULTI_FB_TEST) saeos.fb=00:1f.7 saeos.test.fb-fail=00:05.0 -- fb-multi fault' \
+	QEMU_TEST_EXPECT="$$(printf '%s\n' 'fb: saeos.fb=00:1f.7 unavailable' 'invalid VirtIO GPU completion descriptor or length' '$(MULTI_FB_PASS)')" \
+	QEMU_TEST_SCREENDUMPS='$(MULTI_FB_CLOSED)|$(abspath $(2))-b-after-fault.ppm|saeos-gpu-b' \
+	QEMU_TEST_POSTCHECK='./scripts/check-screen.py solid $(2)-b-after-fault.ppm 800x600 00ff00' \
+	$(USER_TEST_RUN) $(1) -m 2G $(MULTI_GPU_A) $(call MULTI_GPU_B)
+endef
+
+fb-multi-test: initramfs-test
+	cargo build -p $(KERNEL) --target $(BIOS_TARGET) --features $(BIOS_TEST_FEATURES),user-test,virtio-gpu
+	$(call MULTI_FB_RUNS,$(BIOS_TEST_IMAGE),target/fb-multi-bios)
+	cargo build -p $(KERNEL) --target $(UEFI_TARGET) --features $(UEFI_TEST_FEATURES),user-test,virtio-gpu
+	$(call MULTI_FB_RUNS,$(UEFI_TEST_IMAGE),target/fb-multi-uefi)
+
+VIRGL_TEST_DISPLAY ?= sdl,gl=core
+# Realize the GL console first for SDL and leave the default NIC slot free.
+VIRGL_GPU := -vga none $(call MULTI_GPU_B,-gl) -device VGA,addr=0x04 $(MULTI_GPU_A_DEVICE)
+VIRGL_RUN = CMDLINE='$(MULTI_FB_TEST) saeos.test.virgl -- fb-multi virgl' QEMU_TEST_DISPLAY='$(VIRGL_TEST_DISPLAY)' \
+	QEMU_TEST_EXPECT="$$(printf '%s\n' 'virgl: 00:06.0 red and green readbacks PASS' '$(MULTI_FB_PASS)')" \
+	$(USER_TEST_RUN) $(1) -m 2G -nic none $(VIRGL_GPU)
+
+virtio-gpu-virgl-test: initramfs-test
+	cargo build -p $(KERNEL) --target $(BIOS_TARGET) --features $(BIOS_TEST_FEATURES),user-test,virtio-gpu-virgl
+	$(call VIRGL_RUN,$(BIOS_TEST_IMAGE))
+	cargo build -p $(KERNEL) --target $(UEFI_TARGET) --features $(UEFI_TEST_FEATURES),user-test,virtio-gpu-virgl
+	$(call VIRGL_RUN,$(UEFI_TEST_IMAGE))
+
 # Bad Apple itself, from the original video (ffmpeg; not part of the
 # tests): initramfs/badapple/ (git-ignored), played by `badapple`.
 BAD_APPLE_SRC ?= ../bad-apple-terminal/data
@@ -536,6 +607,8 @@ authors:
 help:
 	@echo "SaeOS build targets:"
 	@echo "  all bios uefi asm asm-bios asm-uefi run run-uefi run-debug run-uefi-debug check"
+	@echo "  dev-gpu (UEFI) and dev-gpu-bios start a root shell with 2D, VirGL, and console displays"
+	@echo "    Run fbinfo, then fbtest --device /dev/fb1. Override the host frontend with GPU_DISPLAY."
 	@printf '%s\n' '  UEFI example with VirtIO graphics, DHCP networking, and AC97 audio' \
 	    '    make run-uefi KVM=false RUN_MEM=16G CMDLINE="loglevel=debug" \' \
 	    '      QEMU_ARGS="-cpu max -nic user,model=e1000 -display gtk \' \
@@ -549,6 +622,7 @@ help:
 	@echo "  iso: target/saeos.iso for BIOS and UEFI, CD or USB stick (CMDLINE built in)"
 	@echo "  menuconfig defconfig tinyconfig olddefconfig savedefconfig"
 	@echo "  test boot-test user-test net-test net-peer-test tcp-test ssh-test rng-test sound-test fb-test virtio-gpu-test badapple-test iso-test host-test miri mm-stress mm-stress-uefi mm-guard-test fault-test panic-lock-test"
+	@echo "  fb-multi-test virtio-gpu-virgl-test (the VirGL test needs a QEMU OpenGL display backend)"
 	@echo "  kani-mapping (bounded Kani checks of the production mapping planner)"
 	@echo "  verify (kani + verus-check + lean-check); each proof tool is optional"
 	@echo "  fmt-check clippy"

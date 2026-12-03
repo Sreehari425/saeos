@@ -20,6 +20,7 @@
 //! | `init=PATH`       | the program PID 1 runs (`kernel/src/init.rs`) |
 //! | `saeos.kshell`    | run the in-kernel debug shell instead of userspace init |
 //! | `saeos.tty=shared` | use one mirrored console for keyboard and serial |
+//! | `saeos.fb=boot` or `saeos.fb=BB:DD.F` | choose the display for `/dev/fb0` |
 //! | `-- ARGS...`      | everything after `--` is passed to init as arguments |
 //!
 //! The parser below is pure and is tested in the host model.
@@ -156,6 +157,9 @@ pub const KNOWN: &[&str] = &[
     "init",
     "saeos.kshell",
     "saeos.tty",
+    "saeos.fb",
+    "saeos.test.fb-fail",
+    "saeos.test.virgl",
     "net",
     "net.addr",
     "net.gateway",

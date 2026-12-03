@@ -190,6 +190,10 @@ impl Display for BochsVbe {
         self.mode
     }
 
+    fn shares_console(&self) -> bool {
+        true
+    }
+
     fn activate(&mut self) {
         if self.text_mode.is_none() {
             self.text_mode = Some(VgaRegisters::save());
@@ -217,7 +221,7 @@ pub fn probe(device: &PciDevice) -> Result<(), &'static str> {
     // Under UEFI the GOP framebuffer is already /dev/fb0, and its mode is
     // this card's: touching the registers (even reading the capabilities,
     // which turns the mode off) would blank the firmware's display.
-    if let Some(name) = fb::registered() {
+    if let Some(name) = fb::boot_display() {
         crate::kinfo!("bochs-vbe: not used, {} is the display", name);
         return Ok(());
     }
@@ -258,19 +262,22 @@ pub fn probe(device: &PciDevice) -> Result<(), &'static str> {
         .ok_or("no mode fits the card")?;
     let stride = width * 4;
     let start = (y_offset * stride) as u64;
-    fb::register(Box::new(BochsVbe {
-        mode: Mode {
-            physical: physical + start,
-            mapped: address + start,
-            width,
-            height,
-            stride,
-            order: PixelOrder::Bgrx,
-            write_combining: true,
-        },
-        y_offset: y_offset as u16,
-        text_mode: None,
-    }));
+    fb::register(
+        Some(device.address),
+        Box::new(BochsVbe {
+            mode: Mode {
+                physical: physical + start,
+                mapped: address + start,
+                width,
+                height,
+                stride,
+                order: PixelOrder::Bgrx,
+                write_combining: true,
+            },
+            y_offset: y_offset as u16,
+            text_mode: None,
+        }),
+    );
     Ok(())
 }
 

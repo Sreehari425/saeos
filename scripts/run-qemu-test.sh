@@ -16,6 +16,7 @@
 #
 # QEMU_TEST_POSTCHECK is a command run after a PASS (e.g. checking a file
 # QEMU wrote); the test fails if it does.
+# QEMU_TEST_DISPLAY selects a QEMU display backend (default: none).
 #
 # usage: run-qemu-test.sh <runner> <image> [qemu options...]
 set -euo pipefail
@@ -31,23 +32,25 @@ FAIL_STATUS=35
 
 LOG_FILE="$(mktemp -t saeos-qemu-test.XXXXXX)"
 WORK_DIR="$(mktemp -d -t saeos-qemu-input.XXXXXX)"
-trap 'rm -rf "$LOG_FILE" "$WORK_DIR"' EXIT
+SCREEN_PID=
+trap 'if [ -n "$SCREEN_PID" ]; then kill "$SCREEN_PID" 2>/dev/null || true; fi; rm -rf "$LOG_FILE" "$WORK_DIR"' EXIT
 
 EXTRA=()
 INPUT_MARKER="${QEMU_TEST_INPUT_AFTER:-}"
 MONITOR="$WORK_DIR/monitor.sock"
-if [ -n "${QEMU_TEST_KEYS:-}${QEMU_TEST_SCREENDUMPS:-}" ]; then
-    EXTRA+=(-monitor "unix:$MONITOR,server,nowait")
-fi
 if [ -n "${QEMU_TEST_KEYS:-}" ]; then
+    EXTRA+=(-monitor "unix:$MONITOR,server,nowait")
     "$(dirname "$0")/qemu-input.py" "$LOG_FILE" "$INPUT_MARKER" keys "$MONITOR" "$QEMU_TEST_KEYS" &
 fi
 if [ -n "${QEMU_TEST_SCREENDUMPS:-}" ]; then
+    SCREEN_SOCKET="$WORK_DIR/screen.sock"
+    EXTRA+=(-qmp "unix:$SCREEN_SOCKET,server,nowait")
     while IFS='|' read -r marker path device; do
         [ -z "$marker" ] && continue
         rm -f "$path"
-        "$(dirname "$0")/qemu-input.py" "$LOG_FILE" "$marker" screendump "$MONITOR" "$path" "${device:-}" &
     done <<< "$QEMU_TEST_SCREENDUMPS"
+    "$(dirname "$0")/qemu-input.py" "$LOG_FILE" '' screendumps "$SCREEN_SOCKET" "$QEMU_TEST_SCREENDUMPS" &
+    SCREEN_PID=$!
 fi
 # The guest's serial input is QEMU's stdin: a FIFO when there is text to
 # send (held open here so QEMU never sees end of file), else nothing.
@@ -62,7 +65,7 @@ fi
 set +e
 timeout "${QEMU_TEST_TIMEOUT:-180}" "$@" \
     -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
-    -display none "${EXTRA[@]}" <&3 2>&1 | tee "$LOG_FILE"
+    -display "${QEMU_TEST_DISPLAY:-none}" "${EXTRA[@]}" <&3 2>&1 | tee "$LOG_FILE"
 STATUS=${PIPESTATUS[0]}
 set -e
 exec 3<&-
@@ -83,6 +86,14 @@ case "$STATUS" in
         exit 1
         ;;
 esac
+
+if [ -n "$SCREEN_PID" ]; then
+    if ! wait "$SCREEN_PID"; then
+        echo "qemu-test: screen capture failed" >&2
+        exit 1
+    fi
+    SCREEN_PID=
+fi
 
 if [ -n "${QEMU_TEST_EXPECT:-}" ]; then
     while IFS= read -r marker; do

@@ -1,4 +1,4 @@
-//! `fbtest [SECONDS]`: draw a test picture on `/dev/fb0` (red, green,
+//! `fbtest [--device PATH] [SECONDS]`: draw a test picture (red, green,
 //! blue and white quadrants in a white border) and keep it up for SECONDS
 //! (default 3), then close the framebuffer.
 
@@ -14,13 +14,22 @@ use libsaeos::{Args, entry, time};
 entry!(main);
 
 fn main(_args: Args) -> i32 {
-    let seconds: u64 = coreutils::arguments()
+    let args = coreutils::arguments();
+    let (device, positional) = match args.as_slice() {
+        ["--device", path, rest @ ..] if rest.len() <= 1 => (*path, rest),
+        ["--device", ..] => {
+            eprintln!("usage: fbtest [--device PATH] [SECONDS]");
+            return 2;
+        }
+        _ => ("/dev/fb0", args.as_slice()),
+    };
+    let seconds: u64 = positional
         .first()
         .and_then(|text| text.parse().ok())
         .unwrap_or(3);
-    let mut screen = match Framebuffer::open() {
+    let mut screen = match Framebuffer::open_path(device) {
         Ok(screen) => screen,
-        Err(error) => return coreutils::report("fbtest", "/dev/fb0", error),
+        Err(error) => return coreutils::report("fbtest", device, error),
     };
     let (width, height) = (screen.width, screen.height);
     let (half_width, half_height) = (width / 2, height / 2);
@@ -40,7 +49,8 @@ fn main(_args: Args) -> i32 {
     screen.fill_rect(0, 0, border, height, 0xffffff);
     screen.fill_rect(width - border, 0, border, height, 0xffffff);
     if let Err(error) = screen.present(0, 0, width, height) {
-        return coreutils::report("fbtest", "present /dev/fb0", error);
+        eprintln!("fbtest: present {device}: {error}");
+        return 1;
     }
     time::sleep(seconds * time::NANOS_PER_SECOND);
     drop(screen);

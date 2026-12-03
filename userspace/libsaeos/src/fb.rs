@@ -39,7 +39,12 @@ fn u32_at(bytes: &[u8], offset: usize) -> u32 {
 
 impl Framebuffer {
     pub fn open() -> Result<Self> {
-        let fd = check(raw::open(b"/dev/fb0\0", raw::O_RDWR))? as u32;
+        Self::open_path("/dev/fb0")
+    }
+
+    /// Open and map a particular framebuffer, such as `/dev/fb1`.
+    pub fn open_path(path: &str) -> Result<Self> {
+        let fd = check(raw::open(&crate::io::c_path(path)?, raw::O_RDWR))? as u32;
         let result = Self::map(fd);
         if result.is_err() {
             raw::close(fd);

@@ -4,6 +4,7 @@
 usage: check-screen.py drawn SCREEN.ppm [WIDTHxHEIGHT]
        check-screen.py console SCREEN.ppm [WIDTHxHEIGHT]
        check-screen.py fbtest SCREEN.ppm WIDTHxHEIGHT
+       check-screen.py solid SCREEN.ppm WIDTHxHEIGHT RRGGBB
        check-screen.py console-active AFTER.ppm BEFORE.ppm
        check-screen.py bav-final SCREEN.ppm
        check-screen.py --self-test
@@ -206,9 +207,16 @@ def main():
     if sys.argv[1:] == ["--self-test"]:
         self_test()
         return
-    if len(sys.argv) < 3 or sys.argv[1] not in ("drawn", "console", "bav-final", "fbtest", "console-active"):
+    if len(sys.argv) < 3 or sys.argv[1] not in ("drawn", "console", "bav-final", "fbtest", "console-active", "solid"):
         raise SystemExit(__doc__)
     image = read_ppm(sys.argv[2])
+    if sys.argv[1] == "solid":
+        width, height = map(int, sys.argv[3].split("x"))
+        expected = width, height, bytes.fromhex(sys.argv[4]) * (width * height)
+        if image != expected:
+            raise SystemExit(f"check-screen: {sys.argv[2]} is not {width}x{height} solid {sys.argv[4]}")
+        print(f"check-screen: {sys.argv[2]}: {width}x{height} solid {sys.argv[4]}: PASS")
+        return
     if sys.argv[1] == "bav-final":
         problems = bav_final_problems(image)
         for problem in problems:

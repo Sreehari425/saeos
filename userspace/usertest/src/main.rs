@@ -65,6 +65,7 @@ fn main(args: Args) -> i32 {
         Some(b"sound") => sound(),
         Some(b"fb") => fb(args.get(2), false),
         Some(b"fb-virtio") => fb(Some(b"1024x768"), true),
+        Some(b"fb-multi") => fb_multi(args.get(2)),
         Some(b"account-devices") => return account_devices(args.get(2) == Some(b"allowed")),
         Some(b"login-refresh") => return login_refresh(),
         Some(b"console-renew") => return console_renew(),
@@ -1147,6 +1148,122 @@ fn sound() -> ! {
     exit(0)
 }
 
+fn fb_multi(test: Option<&[u8]>) -> ! {
+    use libsaeos::fb::Framebuffer;
+    use libsaeos::time;
+
+    let (a_path, b_path, console_path) = match test {
+        Some(b"swap") => ("/dev/fb1", "/dev/fb0", "/dev/fb2"),
+        Some(b"boot") => ("/dev/fb1", "/dev/fb2", "/dev/fb0"),
+        _ => ("/dev/fb0", "/dev/fb1", "/dev/fb2"),
+    };
+    let report = fs::read_to_string("/proc/fb").unwrap_or_default();
+    let a_entry = format!("device: {a_path}\ndisplay: VirtIO GPU\npci: 00:05.0\n");
+    let b_entry = format!("device: {b_path}\ndisplay: VirtIO GPU\npci: 00:06.0\n");
+    let console_entry = format!("device: {console_path}\n");
+    let entry = |prefix: &str| report.split("\n\n").find(|entry| entry.starts_with(prefix));
+    if !entry(&a_entry).is_some_and(|entry| entry.contains("render: none\n"))
+        || !entry(&b_entry).is_some_and(|entry| {
+            let renderer = if test == Some(b"virgl") {
+                "VirGL"
+            } else {
+                "none"
+            };
+            entry.contains(&format!("render: {renderer}\n"))
+        })
+        || !entry(&console_entry).is_some_and(|entry| entry.contains("console: true\n"))
+    {
+        println!("{report}");
+        fail(174, b"framebuffer enumeration or primary selection");
+    }
+
+    say(b"usertest: fb-multi console baseline\n");
+    time::sleep(400 * time::NANOS_PER_MILLISECOND);
+    let mut a = Framebuffer::open_path(a_path).unwrap_or_else(|_| fail(175, b"open GPU A"));
+    let mut b = Framebuffer::open_path(b_path).unwrap_or_else(|_| fail(175, b"open GPU B"));
+    let matches_mode = |screen: &Framebuffer, prefix| {
+        let mode = format!("mode: {}x{} ", screen.width, screen.height);
+        entry(prefix).is_some_and(|entry| entry.lines().any(|line| line.starts_with(&mode)))
+    };
+    // Desktop QEMU frontends can report the window size at boot as the mode.
+    if !matches_mode(&a, &a_entry)
+        || !matches_mode(&b, &b_entry)
+        || (test != Some(b"virgl")
+            && ((a.width, a.height) != (1024, 768) || (b.width, b.height) != (800, 600)))
+    {
+        fail(176, b"mode tied to framebuffer device");
+    }
+    a.fill_rect(0, 0, a.width, a.height, 0xff0000);
+    b.fill_rect(0, 0, b.width, b.height, 0x0000ff);
+    let expected_a = if test == Some(b"fault") {
+        Err(Errno::EIO)
+    } else {
+        Ok(())
+    };
+    if a.present(0, 0, a.width, a.height) != expected_a
+        || b.present(0, 0, b.width, b.height).is_err()
+        || a.get(0, 0) != 0xff0000
+        || b.get(0, 0) != 0x0000ff
+    {
+        fail(177, b"independent framebuffer presentation");
+    }
+    let mut reopened =
+        Framebuffer::open_path(a_path).unwrap_or_else(|_| fail(175, b"reopen GPU A"));
+    if reopened.get(0, 0) != 0xff0000 {
+        fail(177, b"opening another handle cleared an active framebuffer");
+    }
+    drop(reopened);
+    say(b"usertest: fb-multi both open\n");
+    time::sleep(400 * time::NANOS_PER_MILLISECOND);
+
+    if test == Some(b"fault") {
+        if a.present(0, 0, 1, 1) != Err(Errno::EIO) || a.get(0, 0) != 0xff0000 {
+            fail(
+                178,
+                b"failed adapter changed the existing mapping or accepted more work",
+            );
+        }
+    }
+    drop(a);
+    b.fill_rect(0, 0, b.width, b.height, 0x00ff00);
+    if b.present(0, 0, b.width, b.height).is_err() {
+        fail(178, b"the other adapter stopped presenting");
+    }
+    say(b"usertest: fb-multi A closed\n");
+    time::sleep(400 * time::NANOS_PER_MILLISECOND);
+
+    if test == Some(b"boot") {
+        let console = Framebuffer::open_path(console_path)
+            .unwrap_or_else(|_| fail(175, b"open boot framebuffer"));
+        say(b"usertest: fb-multi boot framebuffer open\n");
+        drop(console);
+        say(b"usertest: fb-multi boot console released\n");
+    }
+    drop(b);
+    if test.is_none() {
+        run_fbtest(&["fbtest", "--device", b_path, "0"]);
+        say(b"usertest: fb-multi fbtest B\n");
+        time::sleep(400 * time::NANOS_PER_MILLISECOND);
+    }
+    say(b"usertest: fb-multi PASS\n");
+    exit(0)
+}
+
+fn run_fbtest(args: &[&str]) {
+    match process::fork() {
+        Ok(process::Fork::Child) => {
+            process::exec("/bin/fbtest", args, &[]);
+            exit(1)
+        }
+        Ok(process::Fork::Parent(pid)) => {
+            if process::wait(Some(pid)).map(|(_, status)| status.success()) != Ok(true) {
+                fail(164, b"fbtest application");
+            }
+        }
+        Err(_) => fail(164, b"fork fbtest application"),
+    }
+}
+
 /// `usertest fb [WIDTHxHEIGHT]`: draws on /dev/fb0 for the host to check
 /// in QEMU screendumps (`scripts/check-screen.py`): red, green, blue and
 /// white quadrants; a yellow square drawn by a forked child through the
@@ -1187,7 +1304,11 @@ fn fb(expected: Option<&[u8]>, virtio: bool) -> ! {
 
     if virtio {
         let report = fs::read_to_string("/proc/fb").unwrap_or_default();
-        if !report.contains("display: VirtIO GPU\n") {
+        if !report
+            .split("\n\n")
+            .next()
+            .is_some_and(|primary| primary.contains("display: VirtIO GPU\n"))
+        {
             println!("{report}");
             fail(159, b"wrong framebuffer backend");
         }
@@ -1267,25 +1388,18 @@ fn fb(expected: Option<&[u8]>, virtio: bool) -> ! {
     drop(screen);
     // The last descriptor is gone, including the child's copy.
     let report = fs::read_to_string("/proc/fb").unwrap_or_default();
-    if !report.contains("open: 0\n") {
+    if !report
+        .split("\n\n")
+        .next()
+        .is_some_and(|primary| primary.lines().any(|line| line == "open: 0"))
+    {
         println!("{report}");
         fail(158, b"/dev/fb0 still open after the last close");
     }
     println!("usertest: fb released");
     time::sleep(1500 * time::NANOS_PER_MILLISECOND);
     if virtio {
-        match process::fork() {
-            Ok(process::Fork::Child) => {
-                process::exec("/bin/fbtest", &["fbtest", "0"], &[]);
-                exit(1)
-            }
-            Ok(process::Fork::Parent(pid)) => {
-                if process::wait(Some(pid)).map(|(_, status)| status.success()) != Ok(true) {
-                    fail(164, b"fbtest application");
-                }
-            }
-            Err(_) => fail(164, b"fork fbtest application"),
-        }
+        run_fbtest(&["fbtest", "0"]);
         println!("usertest: fbtest picture");
         time::sleep(1500 * time::NANOS_PER_MILLISECOND);
     }

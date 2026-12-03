@@ -3,44 +3,62 @@
 
 usage: qemu-input.py LOG MARKER keys MONITOR_SOCKET "h e l l o ret ..."
        qemu-input.py LOG MARKER serial FIFO "text with \\r and \\x7f escapes"
-       qemu-input.py LOG MARKER screendump MONITOR_SOCKET /path/to/screen.ppm [DEVICE]
+       qemu-input.py LOG '' screendumps QMP_SOCKET 'MARKER|/path/to/screen.ppm[|DEVICE]...'
 
 `keys` sends QEMU key names (`sendkey`, so the guest sees PS/2 scancodes)
 through the monitor socket; `serial` writes bytes to the FIFO that feeds
-the guest's serial port; `screendump` saves what the screen shows (a
-PPM image) once the marker appears. Waiting for the marker keeps the input
+the guest's serial port; `screendumps` saves each requested screen as a
+PPM image once its marker appears. Waiting for the marker keeps the input
 from arriving before the program reads it (UEFI firmware reads serial too).
 """
-import os
+import json
 import socket
 import sys
 import time
 
 log_path, marker, mode, target, payload = sys.argv[1:6]
-deadline = time.time() + 120
-while time.time() < deadline:
-    try:
+
+
+def wait_for_marker(marker):
+    deadline = time.monotonic() + 120
+    while time.monotonic() < deadline:
         with open(log_path, "rb") as log:
-            if marker.encode() in log.read():
-                break
-    except FileNotFoundError:
-        pass
-    time.sleep(0.1)
-else:
+            contents = log.read()
+        if marker.encode() in contents:
+            return
+        if b"qemu-exit: " in contents:
+            break
+        time.sleep(0.05)
     sys.exit(f"qemu-input: marker {marker!r} never appeared")
-time.sleep(0.3)
+
 
 def connect(path):
-    monitor = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     for _ in range(100):
+        monitor = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
             monitor.connect(path)
             return monitor
         except OSError:
-            # Another helper may hold the monitor for a moment.
+            monitor.close()
             time.sleep(0.1)
     sys.exit(f"qemu-input: cannot reach the monitor at {path}")
 
+
+def qmp(stream, command, **arguments):
+    stream.write(json.dumps({"execute": command, "arguments": arguments}).encode() + b"\n")
+    stream.flush()
+    for line in stream:
+        reply = json.loads(line)
+        if "error" in reply:
+            sys.exit(f"qemu-input: {command}: {reply['error']['desc']}")
+        if "return" in reply:
+            return
+    sys.exit(f"qemu-input: QEMU disconnected during {command}")
+
+
+if mode in ("keys", "serial"):
+    wait_for_marker(marker)
+    time.sleep(0.3)
 
 if mode == "keys":
     monitor = connect(target)
@@ -59,25 +77,21 @@ elif mode == "serial":
         for byte in data:
             fifo.write(bytes([byte]))
             time.sleep(0.01)
-elif mode == "screendump":
-    monitor = connect(target)
-    monitor.settimeout(0.5)
-    device = sys.argv[6] if len(sys.argv) > 6 else ""
-    output = '"' + payload.replace("\\", "\\\\").replace('"', '\\"') + '"'
-    selector = f" {device} 0" if device else ""
-    monitor.sendall(f"screendump {output}{selector}\n".encode())
-    # Done once the file stops growing.
-    size = -1
-    for _ in range(100):
-        time.sleep(0.1)
-        try:
-            monitor.recv(65536)
-        except socket.timeout:
-            pass
-        current = os.path.getsize(payload) if os.path.exists(payload) else -1
-        if current > 0 and current == size:
-            break
-        size = current
-    monitor.close()
+elif mode == "screendumps":
+    with connect(target) as monitor, monitor.makefile("rwb") as stream:
+        monitor.settimeout(5)
+        qmp(stream, "qmp_capabilities")
+        previous_marker = None
+        for line in payload.splitlines():
+            if not line:
+                continue
+            marker, filename, *device = line.split("|")
+            if marker != previous_marker:
+                wait_for_marker(marker)
+                previous_marker = marker
+            arguments = {"filename": filename}
+            if device and device[0]:
+                arguments.update(device=device[0], head=0)
+            qmp(stream, "screendump", **arguments)
 else:
     sys.exit(f"qemu-input: unknown mode {mode}")

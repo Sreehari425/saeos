@@ -66,3 +66,11 @@ type = "bool"
 default = false
 feature = "virtio-gpu"
 help = "Use a modern non-VGA VirtIO GPU PCI device for /dev/fb0 on a separate QEMU output."
+
+[[option]]
+id = "virtio_gpu_virgl"
+name = "VirtIO GPU VirGL"
+type = "bool"
+default = false
+feature = "virtio-gpu-virgl"
+help = "Enable classic VirGL capability discovery on VirtIO GPU devices with a host OpenGL renderer. Includes the VirtIO GPU 2D driver."
