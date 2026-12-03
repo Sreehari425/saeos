@@ -7,9 +7,9 @@
 //! way through (out of frames) puts the map and the pages back to a
 //! consistent state instead of leaving half a mapping behind.
 //!
-//! Device memory (`mmap` of `/dev/fb0`) is mapped, not allocated: its
-//! pages are borrowed (unmapping never frees them), use the same cache type
-//! as the kernel mapping, and are shared with forked children.
+//! Device memory uses the same cache type as the kernel mapping and is
+//! shared with forked children. Reclaimable backing stays pinned by the
+//! page-table entries until the mapped pages are removed.
 
 use crate::fs::{Errno, inode::DeviceMapping};
 use crate::mm::address_space::{self, OwnedSpace};
@@ -175,25 +175,21 @@ pub fn mmap_device(
         let mut result = Ok(());
         for page in pages(&change.new) {
             let frame = crate::mm::PhysFrame(physical + (page - change.new.start));
-            let step = owned
+            if owned
                 .space
-                .map_device(VirtAddr(page), frame, flags)
-                .map_err(|_| Errno::ENOMEM)
-                .and_then(|()| {
-                    if protection == Protection::NONE {
-                        owned
-                            .space
-                            .protect_inaccessible(VirtAddr(page))
-                            .map_err(|_| Errno::ENOMEM)
-                    } else {
-                        Ok(())
-                    }
-                });
-            if let Err(error) = step {
-                result = Err(error);
+                .map_device(VirtAddr(page), frame, flags, mapping.owner.clone())
+                .is_err()
+            {
+                result = Err(Errno::ENOMEM);
                 break;
             }
             mapped = page + PAGE_SIZE;
+            if protection == Protection::NONE
+                && owned.space.protect_inaccessible(VirtAddr(page)).is_err()
+            {
+                result = Err(Errno::ENOMEM);
+                break;
+            }
         }
         if let Err(error) = result {
             unmap_span(

@@ -3,6 +3,7 @@ use super::frame::{self, PAGE_SIZE, PhysAddr, PhysFrame, VirtAddr};
 use super::layout::{self, static_phys};
 use crate::boot::boot_info::KernelSections;
 use crate::sync::IrqSpinMutex;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -267,11 +268,18 @@ struct OwnedMapping {
     frame: PhysFrame,
 }
 
+#[derive(Clone)]
+struct DevicePage {
+    virtual_address: VirtAddr,
+    frame: PhysFrame,
+    // Dropped only after the translation is removed (or the root is torn down).
+    _owner: Option<Arc<dyn Send + Sync>>,
+}
+
 struct AddressSpaceState {
     owned: Vec<OwnedMapping>,
-    /// Device memory mapped into the process (a framebuffer): borrowed,
-    /// never freed here, and shared as-is with a forked child.
-    devices: Vec<OwnedMapping>,
+    /// Shared as-is with a forked child, retaining any backing owner.
+    devices: Vec<DevicePage>,
 }
 
 /// A page-table root for a future process. Kernel higher-half entries are
@@ -387,13 +395,13 @@ impl AddressSpace {
         Ok(())
     }
 
-    /// Map a page of device memory (borrowed: unmapping never frees it),
-    /// and remember it so `fork_cow` shares it with the child.
+    /// Map a shared device page, retaining reclaimable backing until unmap.
     pub fn map_device(
         &self,
         virtual_address: VirtAddr,
         physical_frame: PhysFrame,
         flags: PageFlags,
+        owner: Option<Arc<dyn Send + Sync>>,
     ) -> Result<(), AddressSpaceError> {
         self.state
             .lock()
@@ -401,9 +409,10 @@ impl AddressSpace {
             .try_reserve(1)
             .map_err(|_| AddressSpaceError::OutOfFrames)?;
         self.map(virtual_address, physical_frame, flags)?;
-        self.state.lock().devices.push(OwnedMapping {
+        self.state.lock().devices.push(DevicePage {
             virtual_address,
             frame: physical_frame,
+            _owner: owner,
         });
         Ok(())
     }
@@ -571,65 +580,55 @@ impl AddressSpace {
     pub fn fork_cow(&self) -> Result<AddressSpace, AddressSpaceError> {
         let child = AddressSpace::new()?;
         let state = self.state.lock();
-        let mut child_owned = Vec::new();
-        child_owned
+        let mut child_state = child.state.lock();
+        child_state
+            .owned
             .try_reserve(state.owned.len())
             .map_err(|_| AddressSpaceError::OutOfFrames)?;
-        for mapping in &state.owned {
-            let slot = self.leaf_slot(mapping.virtual_address)?;
-            let entry = unsafe { *slot };
-            let mut flags = entry & !ADDRESS_MASK;
-            if flags & WRITABLE != 0 {
-                flags = (flags & !WRITABLE) | COPY_ON_WRITE;
-                unsafe { *slot = (entry & ADDRESS_MASK) | flags };
-            }
-            frame::frame_get(mapping.frame).map_err(|_| AddressSpaceError::OutOfFrames)?;
-            let mapped = unsafe {
-                map_page_in_root(child.root, mapping.virtual_address, mapping.frame, flags)
-            };
-            if let Err(error) = mapped {
-                frame::free_frame(mapping.frame);
-                // `child` drops with what it has so far, releasing them.
-                drop(state);
-                child.state.lock().owned = child_owned;
-                return Err(error);
-            }
-            child_owned.push(*mapping);
-        }
-        let mut child_devices = Vec::new();
-        child_devices
+        child_state
+            .devices
             .try_reserve(state.devices.len())
             .map_err(|_| AddressSpaceError::OutOfFrames)?;
-        for mapping in &state.devices {
-            let entry = unsafe { *self.leaf_slot(mapping.virtual_address)? };
-            let mapped = unsafe {
-                map_page_in_root(
-                    child.root,
-                    mapping.virtual_address,
-                    mapping.frame,
-                    entry & !ADDRESS_MASK,
-                )
-            };
-            if let Err(error) = mapped {
-                drop(state);
-                let mut child_state = child.state.lock();
-                child_state.owned = child_owned;
-                child_state.devices = child_devices;
-                drop(child_state);
-                return Err(error);
+        let mapped = (|| {
+            for mapping in &state.owned {
+                let slot = self.leaf_slot(mapping.virtual_address)?;
+                let entry = unsafe { *slot };
+                let mut flags = entry & !ADDRESS_MASK;
+                if flags & WRITABLE != 0 {
+                    flags = (flags & !WRITABLE) | COPY_ON_WRITE;
+                    unsafe { *slot = (entry & ADDRESS_MASK) | flags };
+                }
+                frame::frame_get(mapping.frame).map_err(|_| AddressSpaceError::OutOfFrames)?;
+                let result = unsafe {
+                    map_page_in_root(child.root, mapping.virtual_address, mapping.frame, flags)
+                };
+                if let Err(error) = result {
+                    frame::free_frame(mapping.frame);
+                    return Err(error);
+                }
+                child_state.owned.push(*mapping);
             }
-            child_devices.push(*mapping);
-        }
+            for mapping in &state.devices {
+                let entry = unsafe { *self.leaf_slot(mapping.virtual_address)? };
+                unsafe {
+                    map_page_in_root(
+                        child.root,
+                        mapping.virtual_address,
+                        mapping.frame,
+                        entry & !ADDRESS_MASK,
+                    )?;
+                }
+                child_state.devices.push(mapping.clone());
+            }
+            Ok(())
+        })();
+        drop(child_state);
         drop(state);
-        {
-            let mut child_state = child.state.lock();
-            child_state.owned = child_owned;
-            child_state.devices = child_devices;
-        }
         // Writable entries changed under live translations.
         if current_root() == self.root {
             flush_current();
         }
+        mapped?;
         Ok(child)
     }
 

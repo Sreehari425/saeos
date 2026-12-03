@@ -18,6 +18,8 @@
 //! the two fbdev info queries, and explicit presentation. The mode is fixed per
 //! boot. Pixels are 32-bit; [`PixelOrder`] says where each colour is.
 
+mod native;
+
 use super::pci::config::Address;
 use crate::fs::{Errno, FsResult, Inode, InodeKind, Stat, inode::DeviceMapping};
 use crate::sync::SpinMutex;
@@ -29,6 +31,8 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
+pub(crate) use native::open as open_native;
+pub(crate) use native::{ScanoutMode, ScanoutPixels};
 
 /// Where the colours are in a pixel's little-endian `u32`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,6 +80,7 @@ impl Mode {
     }
 }
 
+#[derive(Clone, Copy)]
 pub struct Rect {
     pub x: usize,
     pub y: usize,
@@ -84,12 +89,32 @@ pub struct Rect {
 }
 
 /// A display a driver found.
-pub trait Display: Send {
+pub(crate) trait Display: Send {
     fn name(&self) -> &'static str;
     fn mode(&self) -> Mode;
     fn shares_console(&self) -> bool;
     fn render_driver(&self) -> Option<&'static str> {
         None
+    }
+    fn additional_modes(&self) -> &'static [(u32, u32)] {
+        &[]
+    }
+    fn failed(&self) -> bool {
+        false
+    }
+    fn commit_scanout(
+        &mut self,
+        _handle: u32,
+        _mode: ScanoutMode,
+        _pixels: &ScanoutPixels,
+    ) -> FsResult<()> {
+        Err(Errno::EOPNOTSUPP)
+    }
+    fn destroy_scanout(&mut self, _handle: u32) -> FsResult<()> {
+        Err(Errno::EOPNOTSUPP)
+    }
+    fn release_scanout(&mut self) -> FsResult<()> {
+        Err(Errno::EOPNOTSUPP)
     }
     fn present(&mut self, _rect: Rect) -> FsResult<()> {
         Ok(())
@@ -103,6 +128,7 @@ pub trait Display: Send {
 struct DisplayState {
     display: Box<dyn Display>,
     users: usize,
+    owner: Option<native::Owner>,
 }
 
 struct Registered {
@@ -110,6 +136,7 @@ struct Registered {
     name: &'static str,
     mode: Mode,
     shares_console: bool,
+    native: native::Output,
     // Serialize presentation with open and close for this display only.
     state: SpinMutex<DisplayState>,
 }
@@ -136,7 +163,7 @@ pub fn boot_display() -> Option<&'static str> {
         .find_map(|registered| registered.shares_console.then_some(registered.name))
 }
 
-pub fn register(address: Option<Address>, display: Box<dyn Display>) -> bool {
+pub(crate) fn register(address: Option<Address>, display: Box<dyn Display>) -> bool {
     let mut registry = DISPLAYS.lock();
     let shares_console = display.shares_console();
     if registry.finalized
@@ -152,7 +179,12 @@ pub fn register(address: Option<Address>, display: Box<dyn Display>) -> bool {
         name: display.name(),
         mode: display.mode(),
         shares_console,
-        state: SpinMutex::new(DisplayState { display, users: 0 }),
+        native: native::Output::new(display.mode(), display.additional_modes()),
+        state: SpinMutex::new(DisplayState {
+            display,
+            users: 0,
+            owner: None,
+        }),
     }));
     true
 }
@@ -305,17 +337,24 @@ pub fn proc_text() -> Vec<u8> {
     report.into_bytes()
 }
 
-/// The first opener takes this display and clears its framebuffer.
-pub fn open(index: usize, ino: u64, fs_id: u64) -> FsResult<Arc<dyn Inode>> {
-    let registered = DISPLAYS
+fn registered(index: usize) -> FsResult<Arc<Registered>> {
+    DISPLAYS
         .lock()
         .displays
         .get(index)
         .cloned()
-        .ok_or(Errno::ENODEV)?;
+        .ok_or(Errno::ENODEV)
+}
+
+/// The first opener takes this display and clears its framebuffer.
+pub fn open(index: usize, ino: u64, fs_id: u64) -> FsResult<Arc<dyn Inode>> {
+    let registered = registered(index)?;
     let mode = registered.mode;
     {
         let mut state = registered.state.lock();
+        if state.owner.is_some() {
+            return Err(Errno::EBUSY);
+        }
         if state.users == 0 {
             if registered.shares_console {
                 crate::drivers::console::take_screen();
@@ -430,12 +469,16 @@ impl Inode for FbHandle {
         if width == 0 || height == 0 {
             return Ok(());
         }
-        self.registered.state.lock().display.present(Rect {
+        let result = self.registered.state.lock().display.present(Rect {
             x,
             y,
             width,
             height,
-        })
+        });
+        if result == Err(Errno::EIO) {
+            crate::scheduler::wake_io();
+        }
+        result
     }
 
     fn mmap(&self, offset: u64, length: u64) -> FsResult<DeviceMapping> {
@@ -446,6 +489,7 @@ impl Inode for FbHandle {
         Ok(DeviceMapping {
             physical: self.mode.physical + offset,
             write_combining: self.mode.write_combining,
+            owner: None,
         })
     }
 

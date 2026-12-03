@@ -440,6 +440,35 @@ fn ioctl<M: UserMemory>(
         file.inode.ioctl_in(request, &bytes)?;
         return Ok(0);
     }
+    use abi::display;
+    let (input, output, writable) = match request {
+        display::GET_OUTPUT => (0, display::OUTPUT_SIZE, false),
+        display::GET_MODE => (4, display::MODE_SIZE, false),
+        display::GET_BUFFER => (4, display::BUFFER_SIZE, false),
+        display::ACQUIRE | display::RELEASE => (0, 0, true),
+        display::ALLOCATE | display::DESTROY => (4, 0, true),
+        display::COMMIT => (display::COMMIT_SIZE, 0, true),
+        _ => (0, 0, false),
+    };
+    if input != 0 || output != 0 || writable {
+        if writable && !file.flags.contains(crate::fs::OpenFlags::READ_WRITE) {
+            return Err(Errno::EBADF);
+        }
+        if !writable && !file.flags.contains(crate::fs::OpenFlags::READ) {
+            return Err(Errno::EBADF);
+        }
+        let mut record = [0; display::OUTPUT_SIZE];
+        if input != 0 {
+            context.memory.read(argument, &mut record[..input])?;
+        }
+        let result = file
+            .inode
+            .ioctl_record(request, &mut record[..input.max(output)])?;
+        if output != 0 {
+            context.memory.write(argument, &record[..output])?;
+        }
+        return Ok(result);
+    }
     // Requests that fill in a struct (the fbdev queries).
     if let Some(bytes) = file.inode.ioctl_out(request)? {
         context.memory.write(argument, &bytes)?;

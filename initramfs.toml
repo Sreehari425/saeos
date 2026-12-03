@@ -128,6 +128,11 @@ target = "/bin/fbtest"
 mode = 0o755
 
 [[file]]
+source = "target/x86_64-saeos/release/modetest"
+target = "/bin/modetest"
+mode = 0o755
+
+[[file]]
 source = "target/x86_64-saeos/release/badapple"
 target = "/bin/badapple"
 mode = 0o755

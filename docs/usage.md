@@ -128,7 +128,12 @@ check an HDA run, add `-trace hda_audio_overrun` to `QEMU_ARGS`.
 
 For framebuffer apps, use `libsaeos::fb::Framebuffer::present(x, y, width, height)`
 after writing pixels through the mapping or the file. The rectangle is in
-pixels, measured from the top left. The mode is fixed at boot.
+pixels, measured from the top left. The legacy framebuffer geometry is fixed at boot.
+
+Use `modetest --list` to see the native display nodes and their modes, then
+try `modetest --device /dev/display0 --mode 1280x720 --frames 24` on the
+plain VirtIO output. See the [native display API](display-api.md) for
+permissions, buffer lifetime, and the complete userspace interface.
 
 Run `make virtio-gpu-test` to check both boot paths and the generated
 Bad Apple clip. `make fb-multi-test` uses two separate VirtIO devices and

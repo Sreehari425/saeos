@@ -10,6 +10,7 @@
 
 extern crate alloc;
 
+mod modeset;
 mod pty;
 mod ssh;
 mod tcp_pty;
@@ -66,6 +67,7 @@ fn main(args: Args) -> i32 {
         Some(b"fb") => fb(args.get(2), false),
         Some(b"fb-virtio") => fb(Some(b"1024x768"), true),
         Some(b"fb-multi") => fb_multi(args.get(2)),
+        Some(b"modeset") => return modeset::run(args.get(2)),
         Some(b"account-devices") => return account_devices(args.get(2) == Some(b"allowed")),
         Some(b"login-refresh") => return login_refresh(),
         Some(b"console-renew") => return console_renew(),

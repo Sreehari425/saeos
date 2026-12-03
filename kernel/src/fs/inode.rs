@@ -15,10 +15,12 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
 
-/// Borrowed, page-aligned physical memory mapped into userspace.
+/// Page-aligned physical memory mapped into userspace.
 pub struct DeviceMapping {
     pub physical: u64,
     pub write_combining: bool,
+    /// Keeps reclaimable backing alive while the page tables reference it.
+    pub owner: Option<Arc<dyn Send + Sync>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -179,6 +181,11 @@ pub trait Inode: Send + Sync + Any {
 
     /// An ioctl with a fixed-size input copied by the syscall.
     fn ioctl_in(&self, _request: u64, _bytes: &[u8]) -> FsResult<()> {
+        Err(Errno::ENOTTY)
+    }
+
+    /// A native ioctl with a bounded record copied by the syscall layer.
+    fn ioctl_record(&self, _request: u64, _record: &mut [u8]) -> FsResult<u64> {
         Err(Errno::ENOTTY)
     }
 

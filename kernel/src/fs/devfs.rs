@@ -33,6 +33,8 @@ enum Device {
     Dsp,
     /// The framebuffer (`drivers/fb.rs`): `ENODEV` without one.
     Fb(usize),
+    #[cfg(not(host_model))]
+    Display(usize),
 }
 
 const DEVICES: [(&str, Device); 6] = [
@@ -88,6 +90,8 @@ impl Inode for DeviceNode {
                 Ok(buf.len())
             }
             Device::Urandom => crate::random::fill(buf),
+            #[cfg(not(host_model))]
+            Device::Display(_) => Err(Errno::EINVAL),
             Device::Console | Device::Dsp | Device::Fb(_) => Err(Errno::EINVAL),
         }
     }
@@ -120,6 +124,8 @@ impl Inode for DeviceNode {
             Device::Dsp => crate::sound::open(self.ino, self.fs_id).map(Some),
             #[cfg(not(host_model))]
             Device::Fb(index) => crate::drivers::fb::open(index, self.ino, self.fs_id).map(Some),
+            #[cfg(not(host_model))]
+            Device::Display(index) => crate::drivers::fb::open_native(index, self.stat()).map(Some),
             #[cfg(host_model)]
             Device::Dsp | Device::Fb(_) => Err(Errno::ENODEV),
             _ => Ok(None),
@@ -221,6 +227,8 @@ impl DevFs {
                 let mode = match device {
                     Device::Null | Device::Zero => 0o666,
                     Device::Urandom => 0o444,
+                    #[cfg(not(host_model))]
+                    Device::Display(_) => 0o600,
                     Device::Console | Device::Dsp | Device::Fb(_) => 0o600,
                 };
                 let permissions = Mutex::new(Permissions::root(mode));
@@ -244,6 +252,19 @@ impl DevFs {
                     ino: 1 + DEVICES.len() as u64 + index as u64,
                     fs_id,
                     device: Device::Fb(index),
+                    permissions: Mutex::new(Permissions::root(0o600)),
+                    console: None,
+                }),
+            ));
+        }
+        #[cfg(not(host_model))]
+        for index in 0..crate::drivers::fb::count() {
+            nodes.push((
+                alloc::format!("display{index}"),
+                Arc::new(DeviceNode {
+                    ino: (1u64 << 32) + index as u64,
+                    fs_id,
+                    device: Device::Display(index),
                     permissions: Mutex::new(Permissions::root(0o600)),
                     console: None,
                 }),

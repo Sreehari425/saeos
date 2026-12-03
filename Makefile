@@ -67,7 +67,7 @@ UEFI_TEST_IMAGE := ./scripts/runner-uefi-x86_64.sh target/$(UEFI_TARGET)/debug/$
 
 .PHONY: check-std-lock userspace initramfs initramfs-test all bios uefi asm asm-bios asm-uefi run run-uefi run-debug run-uefi-debug debug debug-uefi gdb gdb-uefi symbolize check menuconfig defconfig tinyconfig olddefconfig savedefconfig
 .PHONY: net-test net-peer-test tcp-test prep-sshd run-sshd ssh-dev-image ssh-test rng-test
-.PHONY: fb-multi-test virtio-gpu-virgl-test
+.PHONY: fb-multi-test modeset-test virtio-gpu-virgl-test
 .PHONY: dev-gpu dev-gpu-bios
 .PHONY: authors
 .PHONY: headers_check headers_install clean distclean mrproper nix-gc fmt-check clippy host-test kani kani-mapping verus-check lean-check verify mm-test miri mm-stress mm-stress-uefi mm-guard-test fault-test panic-lock-test boot-test user-test sound-test fb-test virtio-gpu-test badapple-test badapple-data iso iso-test test help
@@ -80,7 +80,7 @@ all: bios
 # whose entry point is in its executable segment.
 USER_PROGRAMS := hello usertest init getty login sh sshd coreutils
 # The executables they produce (checked, and installed by initramfs.toml).
-USER_BINARIES := hello usertest init getty login sh sshd ls cat echo mkdir rm mv stat id true false lspci sleep play fbinfo fbtest badapple ping ip curl
+USER_BINARIES := hello usertest init getty login sh sshd ls cat echo mkdir rm mv stat id true false lspci sleep play fbinfo fbtest modetest badapple ping ip curl
 USER_TARGET := userspace/x86_64-saeos.json
 USER_BUILD = cargo build --release -Zjson-target-spec \
 	-Zbuild-std=core,alloc -Zbuild-std-features=compiler-builtins-mem \
@@ -235,7 +235,7 @@ miri:
 
 # Host tests plus every QEMU test on both boot paths; each run ends with the
 # kernel's own verdict through isa-debug-exit.
-test: host-test miri boot-test user-test net-peer-test tcp-test ssh-test rng-test sound-test fb-test virtio-gpu-test fb-multi-test badapple-test iso-test mm-guard-test fault-test panic-lock-test
+test: host-test miri boot-test user-test net-peer-test tcp-test ssh-test rng-test sound-test fb-test virtio-gpu-test fb-multi-test modeset-test badapple-test iso-test mm-guard-test fault-test panic-lock-test
 
 # Each target boots twice: on QEMU's default CPU, and with -cpu max, where
 # SMEP/SMAP exist and the user-memory test checks they are enforced.
@@ -474,6 +474,39 @@ fb-multi-test: initramfs-test
 	cargo build -p $(KERNEL) --target $(UEFI_TARGET) --features $(UEFI_TEST_FEATURES),user-test,virtio-gpu
 	$(call MULTI_FB_RUNS,$(UEFI_TEST_IMAGE),target/fb-multi-uefi)
 
+MODESET_PASS := usertest: modeset PASS
+
+define MODESET_RUNS
+	CMDLINE='$(MULTI_FB_TEST) -- modeset' QEMU_TEST_EXPECT='$(MODESET_PASS)' \
+	QEMU_TEST_SCREENDUMPS="$$(printf '%s\n' \
+		'usertest: modeset wide red|$(abspath $(2))-red.ppm|saeos-gpu-a' \
+		'usertest: modeset wide red|$(abspath $(2))-other-blue.ppm|saeos-gpu-b' \
+		'usertest: modeset invalid preserved|$(abspath $(2))-invalid.ppm|saeos-gpu-a' \
+		'usertest: modeset wide green|$(abspath $(2))-green.ppm|saeos-gpu-a' \
+		'usertest: modeset wide green|$(abspath $(2))-other-green.ppm|saeos-gpu-b' \
+		'usertest: modeset small yellow|$(abspath $(2))-yellow.ppm|saeos-gpu-a' \
+		'usertest: modeset legacy restored|$(abspath $(2))-restored.ppm|saeos-gpu-a')" \
+	QEMU_TEST_POSTCHECK="./scripts/check-screen.py solid $(2)-red.ppm 1280x720 ff0000 && \
+		./scripts/check-screen.py solid $(2)-other-blue.ppm 800x600 0000ff && \
+		cmp $(2)-red.ppm $(2)-invalid.ppm && \
+		./scripts/check-screen.py solid $(2)-green.ppm 1280x720 00ff00 && \
+		./scripts/check-screen.py solid $(2)-other-green.ppm 800x600 00ff00 && \
+		./scripts/check-screen.py solid $(2)-yellow.ppm 1024x768 ffff00 && \
+		./scripts/check-screen.py solid $(2)-restored.ppm 1024x768 ffffff" \
+	$(USER_TEST_RUN) $(1) -m 2G $(MULTI_GPU_A) $(call MULTI_GPU_B)
+	CMDLINE='$(MULTI_FB_TEST) saeos.test.fb-fail=00:05.0 -- modeset fault' \
+	QEMU_TEST_EXPECT="$$(printf '%s\n' 'invalid VirtIO GPU completion descriptor or length' '$(MODESET_PASS)')" \
+	QEMU_TEST_SCREENDUMPS='usertest: modeset fault isolated|$(abspath $(2))-fault.ppm|saeos-gpu-b' \
+	QEMU_TEST_POSTCHECK="./scripts/check-screen.py solid $(2)-fault.ppm 800x600 00ff00" \
+	$(USER_TEST_RUN) $(1) -m 2G $(MULTI_GPU_A) $(call MULTI_GPU_B)
+endef
+
+modeset-test: initramfs-test
+	cargo build -p $(KERNEL) --target $(BIOS_TARGET) --features $(BIOS_TEST_FEATURES),user-test,virtio-gpu
+	$(call MODESET_RUNS,$(BIOS_TEST_IMAGE),target/modeset-bios)
+	cargo build -p $(KERNEL) --target $(UEFI_TARGET) --features $(UEFI_TEST_FEATURES),user-test,virtio-gpu
+	$(call MODESET_RUNS,$(UEFI_TEST_IMAGE),target/modeset-uefi)
+
 VIRGL_TEST_DISPLAY ?= sdl,gl=core
 # Realize the GL console first for SDL and leave the default NIC slot free.
 VIRGL_GPU := -vga none $(call MULTI_GPU_B,-gl) -device VGA,addr=0x04 $(MULTI_GPU_A_DEVICE)
@@ -481,11 +514,23 @@ VIRGL_RUN = CMDLINE='$(MULTI_FB_TEST) saeos.test.virgl -- fb-multi virgl' QEMU_T
 	QEMU_TEST_EXPECT="$$(printf '%s\n' 'virgl: 00:06.0 red and green readbacks PASS' '$(MULTI_FB_PASS)')" \
 	$(USER_TEST_RUN) $(1) -m 2G -nic none $(VIRGL_GPU)
 
+# QMP screendump can read the 2D surfaces. The GL scanout is a texture,
+# so check the host's SET_SCANOUT trace alongside the guest's fenced commits.
+define VIRGL_MODESET_RUN
+	CMDLINE='$(MULTI_FB_TEST) saeos.test.virgl -- modeset virgl' QEMU_TEST_DISPLAY='$(VIRGL_TEST_DISPLAY)' \
+	QEMU_TEST_EXPECT="$$(printf '%s\n' 'virgl: 00:06.0 red and green readbacks PASS' '$(MODESET_PASS)' \
+		'virtio_gpu_cmd_set_scanout id 0, res 0x[3-9a-f][0-9a-f]*, w 1280, h 720' \
+		'virtio_gpu_cmd_set_scanout id 0, res 0x[3-9a-f][0-9a-f]*, w 1024, h 768')" \
+	$(USER_TEST_RUN) $(1) -m 2G -nic none $(VIRGL_GPU) -trace enable=virtio_gpu_cmd_set_scanout
+endef
+
 virtio-gpu-virgl-test: initramfs-test
 	cargo build -p $(KERNEL) --target $(BIOS_TARGET) --features $(BIOS_TEST_FEATURES),user-test,virtio-gpu-virgl
 	$(call VIRGL_RUN,$(BIOS_TEST_IMAGE))
+	$(call VIRGL_MODESET_RUN,$(BIOS_TEST_IMAGE))
 	cargo build -p $(KERNEL) --target $(UEFI_TARGET) --features $(UEFI_TEST_FEATURES),user-test,virtio-gpu-virgl
 	$(call VIRGL_RUN,$(UEFI_TEST_IMAGE))
+	$(call VIRGL_MODESET_RUN,$(UEFI_TEST_IMAGE))
 
 # Bad Apple itself, from the original video (ffmpeg; not part of the
 # tests): initramfs/badapple/ (git-ignored), played by `badapple`.
@@ -608,7 +653,7 @@ help:
 	@echo "SaeOS build targets:"
 	@echo "  all bios uefi asm asm-bios asm-uefi run run-uefi run-debug run-uefi-debug check"
 	@echo "  dev-gpu (UEFI) and dev-gpu-bios start a root shell with 2D, VirGL, and console displays"
-	@echo "    Run fbinfo, then fbtest --device /dev/fb1. Override the host frontend with GPU_DISPLAY."
+	@echo "    Run modetest --list for modes or fbtest --device /dev/fb1 to draw. Override GPU_DISPLAY to select the host frontend."
 	@printf '%s\n' '  UEFI example with VirtIO graphics, DHCP networking, and AC97 audio' \
 	    '    make run-uefi KVM=false RUN_MEM=16G CMDLINE="loglevel=debug" \' \
 	    '      QEMU_ARGS="-cpu max -nic user,model=e1000 -display gtk \' \
@@ -622,7 +667,7 @@ help:
 	@echo "  iso: target/saeos.iso for BIOS and UEFI, CD or USB stick (CMDLINE built in)"
 	@echo "  menuconfig defconfig tinyconfig olddefconfig savedefconfig"
 	@echo "  test boot-test user-test net-test net-peer-test tcp-test ssh-test rng-test sound-test fb-test virtio-gpu-test badapple-test iso-test host-test miri mm-stress mm-stress-uefi mm-guard-test fault-test panic-lock-test"
-	@echo "  fb-multi-test virtio-gpu-virgl-test (the VirGL test needs a QEMU OpenGL display backend)"
+	@echo "  fb-multi-test modeset-test virtio-gpu-virgl-test (the VirGL test needs a QEMU OpenGL display backend)"
 	@echo "  kani-mapping (bounded Kani checks of the production mapping planner)"
 	@echo "  verify (kani + verus-check + lean-check); each proof tool is optional"
 	@echo "  fmt-check clippy"

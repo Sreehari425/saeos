@@ -696,6 +696,7 @@ impl crate::fs::Inode for FakeDevice {
         Ok(crate::fs::inode::DeviceMapping {
             physical: DEVICE_MEMORY + offset,
             write_combining: true,
+            owner: None,
         })
     }
 

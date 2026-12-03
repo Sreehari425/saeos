@@ -283,3 +283,6 @@ pub fn encode_fix_screeninfo(info: &ScreenInfo) -> [u8; FB_FIX_SCREENINFO_SIZE] 
     bytes[48..52].copy_from_slice(&info.stride.to_le_bytes()); // line_length
     bytes
 }
+
+#[path = "../../../shared/graphics/display_abi.rs"]
+pub mod display;

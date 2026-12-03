@@ -23,6 +23,7 @@ pub mod accounts;
 mod allocator;
 pub mod c;
 pub mod descriptor;
+pub mod display;
 pub mod env;
 pub mod errno;
 pub mod fb;
