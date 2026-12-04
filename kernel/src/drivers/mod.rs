@@ -12,6 +12,7 @@ pub mod framebuffer;
 #[cfg(feature = "hda")]
 pub mod hda;
 pub mod keyboard;
+mod keymap;
 pub mod pci;
 pub mod serial;
 pub mod tty;
@@ -22,6 +23,9 @@ pub mod virtio_gpu;
 mod virtio_pci;
 #[cfg(feature = "virtio-rng")]
 pub mod virtio_rng;
+
+#[cfg(feature = "usb-keyboard")]
+pub mod xhci;
 
 pub use console::{backspace, clear_screen, set_color};
 pub use vga::{Color, ColorCode};

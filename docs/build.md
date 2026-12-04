@@ -88,6 +88,21 @@ UEFI from a CD, the initramfs must stay under about 30 MiB (El Torito's
 limit); from a USB stick any size boots. `make iso-test` boots an ISO in
 QEMU all four ways.
 
+## USB keyboard validation
+
+Enable **USB keyboard input** in `make menuconfig` to use a directly
+connected low- or full-speed USB boot keyboard on an xHCI root port. Attach
+it before boot. The graphical console uses a US layout. To try it in QEMU,
+use `-device qemu-xhci,id=xhci -device usb-kbd,bus=xhci.0,usb_version=1`.
+`make usb-keyboard-test` exercises BIOS and UEFI with PS/2 input disabled.
+
+`make usb-keyboard-iso` builds `target/saeos-usb-keyboard.iso` with USB input
+enabled and PS/2 input disabled. Use the USB media instructions above, then
+cold-boot in UEFI mode with the keyboard plugged directly into a port on
+the PC. Log in on the graphical console, run `echo USBKey`, and check that
+Ctrl-C interrupts `sleep 30` and that `echo $?` prints `130`. Record the PC
+model, firmware version, keyboard model, and physical port used.
+
 ## Configuration
 
 SaeOS uses a small, declarative kernel configuration system.

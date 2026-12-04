@@ -14,14 +14,14 @@ import time
 
 
 class Guest:
-    def __init__(self, runner, image, cmdline="", monitor=None, shared=True):
+    def __init__(self, runner, image, cmdline="", monitor=None, shared=True, qemu_args=()):
         self.monitor = monitor
         if shared:
             cmdline = f"saeos.tty=shared {cmdline}".strip()
         self.process = subprocess.Popen(
             [*runner, "-m", "2G", "-display", "none", "-monitor",
              f"unix:{monitor},server,nowait" if monitor else "none",
-             "-audiodev", "none,id=snd", "-device", "AC97,audiodev=snd"],
+             "-audiodev", "none,id=snd", "-device", "AC97,audiodev=snd", *qemu_args],
             env={**os.environ, "INITRAMFS": str(image), "CMDLINE": cmdline},
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         )
@@ -329,5 +329,70 @@ def main(base, runner):
     print(f"account-test: PASS ({runner[0]})")
 
 
+def usb_keyboard(base, runner):
+    controller = ("-device", "qemu-xhci,id=xhci")
+    prompt = b"saeos:/home/sae$ "
+    with tempfile.TemporaryDirectory(prefix="saeos-usb-keyboard-") as temporary:
+        monitor = Path(temporary) / "qemu.sock"
+        login_image = overlay(Path(temporary), base, "usb-password", {
+            "/etc/saeos/console-mode": "password\n",
+            "/etc/shadow": Path("userspace/tests/shadow.fixture").read_text(),
+        }, modes={"/etc/shadow": 0o600})
+        for extra in ((), ("-device", "usb-mouse,bus=xhci.0,usb_version=1")):
+            with Guest(runner, login_image, qemu_args=controller + extra) as guest:
+                guest.expect(b"login: ")
+                if b"no supported USB keyboard found" not in guest.log:
+                    guest.expect(b"no supported USB keyboard found")
+                assert b"USB keyboard ready" not in guest.log
+
+        keyboard = ("-device", "usb-kbd,bus=xhci.0,usb_version=1,id=keyboard")
+        with Guest(runner, login_image, monitor=monitor, qemu_args=controller + keyboard) as guest:
+            guest.expect(b"login: ")
+            if b"USB keyboard ready" not in guest.log:
+                guest.expect(b"USB keyboard ready")
+            guest.type_keyboard("sae\n")
+            guest.expect(b"Password: ")
+            guest.type_keyboard("1234\n")
+            assert b"1234" not in guest.expect(prompt)
+
+            guest.type_keyboard("echo x")
+            guest.keyboard(["backspace"])
+            guest.type_keyboard("USBKey\n")
+            line(guest.expect(prompt).replace(b"\r", b""), b"USBKey")
+
+            guest.type_keyboard("/test/bin/usertest foreground sleep\n")
+            guest.expect(b"foreground ready")
+            guest.keyboard_interrupt()
+            assert b"killed by SIGINT" in guest.expect(prompt, timeout=5)
+            guest.type_keyboard("echo $?\n")
+            line(guest.expect(prompt).replace(b"\r", b""), b"130")
+
+            # Every key press and release completes a transfer. Cross the
+            # producer and event ring boundaries, then verify another command.
+            payload = "a" * 130
+            guest.type_keyboard(f"echo {payload}\n")
+            line(guest.expect(prompt).replace(b"\r", b""), payload.encode())
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as hmp:
+                hmp.connect(str(monitor))
+                hmp.sendall(b"device_del keyboard\n")
+            guest.expect(b"USB keyboard disconnected")
+
+        # With split terminals the USB-only kernel must create tty1 and route
+        # keyboard input there, while the serial shell remains independent.
+        with Guest(runner, base, monitor=monitor, shared=False,
+                   qemu_args=controller + keyboard) as guest:
+            guest.expect(prompt)
+            if b"USB keyboard ready" not in guest.log:
+                guest.expect(b"USB keyboard ready")
+            keyboard_sign_in(guest)
+            guest.type_keyboard('echo "$TERM" > usb-keyboard-term\n')
+            expect_file(guest, prompt, "usb-keyboard-term", b"linux")
+
+    print(f"usb-keyboard-test: PASS ({runner[0]})")
+
+
 if __name__ == "__main__":
-    main(Path(sys.argv[1]), sys.argv[2:])
+    if sys.argv[1] == "--usb-keyboard":
+        usb_keyboard(Path(sys.argv[2]), sys.argv[3:])
+    else:
+        main(Path(sys.argv[1]), sys.argv[2:])

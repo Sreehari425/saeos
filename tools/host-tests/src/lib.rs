@@ -164,3 +164,9 @@ fn ssh_user_signature_cannot_replay_across_sessions() {
         assert!(!ssh_crypto::verify(&signing.public, &request, &signed));
     }
 }
+
+#[cfg(test)]
+#[path = "../../../kernel/src/drivers/keymap.rs"]
+mod keymap;
+#[cfg(test)]
+mod usb_keyboard_tests;

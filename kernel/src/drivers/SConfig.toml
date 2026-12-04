@@ -36,6 +36,14 @@ feature = "keyboard"
 help = "Enable PS/2 keyboard input for the interactive shell."
 
 [[option]]
+id = "usb_keyboard"
+name = "USB keyboard input"
+type = "bool"
+default = false
+feature = "usb-keyboard"
+help = "Use a directly attached USB boot keyboard on an xHCI controller."
+
+[[option]]
 id = "bochs_vbe"
 name = "Bochs VBE display"
 type = "bool"

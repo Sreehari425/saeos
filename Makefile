@@ -56,6 +56,12 @@ TEST_FEATURES := serial,apic,apic-timer,pit,tsc,keyboard,ac97,hda,bochs-vbe,proc
 TINY_FEATURES := serial,vga-text
 BIOS_TEST_FEATURES := $(TEST_FEATURES),vga-text
 UEFI_TEST_FEATURES := $(TEST_FEATURES),framebuffer
+# Keep PS/2 out of these builds so monitor keystrokes must travel through USB.
+USB_KEYBOARD_FEATURES := $(subst $(COMMA)keyboard,,$(TEST_FEATURES)),usb-keyboard
+USB_KEYBOARD_TARGET := target/usb-keyboard
+USB_KEYBOARD_BIOS := $(USB_KEYBOARD_TARGET)/$(BIOS_TARGET)/debug/$(KERNEL)
+USB_KEYBOARD_UEFI := $(USB_KEYBOARD_TARGET)/$(UEFI_TARGET)/debug/$(KERNEL).efi
+USB_KEYBOARD_BUILD := cargo build -p $(KERNEL) --target-dir $(USB_KEYBOARD_TARGET)
 # Enough RAM to exercise frames above 4 GiB.
 TEST_MEM ?= 6G
 # The tests boot the image with /test fixtures and check this marker.
@@ -66,7 +72,7 @@ BIOS_TEST_IMAGE := ./scripts/runner-bios-x86_64.sh target/$(BIOS_TARGET)/debug/$
 UEFI_TEST_IMAGE := ./scripts/runner-uefi-x86_64.sh target/$(UEFI_TARGET)/debug/$(KERNEL).efi $(ACCEL_ARGS)
 
 .PHONY: check-std-lock userspace initramfs initramfs-test all bios uefi asm asm-bios asm-uefi run run-uefi run-debug run-uefi-debug debug debug-uefi gdb gdb-uefi symbolize check menuconfig defconfig tinyconfig olddefconfig savedefconfig
-.PHONY: net-test net-peer-test tcp-test prep-sshd run-sshd ssh-dev-image ssh-test rng-test
+.PHONY: net-test net-peer-test tcp-test prep-sshd run-sshd ssh-dev-image ssh-test rng-test usb-keyboard-test usb-keyboard-iso
 .PHONY: fb-multi-test modeset-test gpu-modeset-test virtio-gpu-virgl-test
 .PHONY: dev-gpu dev-gpu-bios
 .PHONY: authors
@@ -235,7 +241,7 @@ miri:
 
 # Host tests plus every QEMU test on both boot paths; each run ends with the
 # kernel's own verdict through isa-debug-exit.
-test: host-test miri boot-test user-test net-peer-test tcp-test ssh-test rng-test sound-test fb-test virtio-gpu-test fb-multi-test modeset-test badapple-test iso-test mm-guard-test fault-test panic-lock-test
+test: host-test miri boot-test user-test net-peer-test tcp-test ssh-test rng-test usb-keyboard-test sound-test fb-test virtio-gpu-test fb-multi-test modeset-test badapple-test iso-test mm-guard-test fault-test panic-lock-test
 
 # Each target boots twice: on QEMU's default CPU, and with -cpu max, where
 # SMEP/SMAP exist and the user-memory test checks they are enforced.
@@ -292,6 +298,12 @@ define user_tests
 	CMDLINE='saeos.tty=shared init=/bin/sh saeos.test.exit=5' QEMU_TEST_INPUT_AFTER='saeos:/$$ ' QEMU_TEST_KEYS='$(SHELL_KEYS)' QEMU_TEST_EXPECT="$$(printf '^typed-ok$$\n^/etc$$')" $(USER_TEST_RUN) $(1) -m 2G
 	python3 ./scripts/account-test.py $(INITRAMFS_TEST_IMAGE) $(1)
 endef
+
+usb-keyboard-test: initramfs-test
+	$(USB_KEYBOARD_BUILD) --target $(BIOS_TARGET) --features $(USB_KEYBOARD_FEATURES),vga-text
+	python3 ./scripts/account-test.py --usb-keyboard $(INITRAMFS_TEST_IMAGE) ./scripts/runner-bios-x86_64.sh $(USB_KEYBOARD_BIOS) $(ACCEL_ARGS)
+	$(USB_KEYBOARD_BUILD) --target $(UEFI_TARGET) --features $(USB_KEYBOARD_FEATURES),framebuffer
+	python3 ./scripts/account-test.py --usb-keyboard $(INITRAMFS_TEST_IMAGE) ./scripts/runner-uefi-x86_64.sh $(USB_KEYBOARD_UEFI) $(ACCEL_ARGS)
 
 # IPv4 client regressions use the emulated 82540EM and an isolated user network.
 NET_NIC := -device e1000,netdev=saenet,mac=52:54:00:12:34:56
@@ -599,6 +611,12 @@ iso: olddefconfig initramfs
 	cargo build -p $(KERNEL) --target $(UEFI_TARGET) $(FEATURE_ARGS)
 	CMDLINE='$(CMDLINE)' ./scripts/make-iso.sh target/$(BIOS_TARGET)/debug/$(KERNEL) target/$(UEFI_TARGET)/debug/$(KERNEL).efi $(INITRAMFS_IMAGE) $(ISO_IMAGE)
 
+# Physical USB keyboard validation image, independent of the saved configuration.
+usb-keyboard-iso: initramfs
+	$(USB_KEYBOARD_BUILD) --target $(BIOS_TARGET) --features $(USB_KEYBOARD_FEATURES),vga-text
+	$(USB_KEYBOARD_BUILD) --target $(UEFI_TARGET) --features $(USB_KEYBOARD_FEATURES),framebuffer
+	CMDLINE='$(CMDLINE)' ./scripts/make-iso.sh $(USB_KEYBOARD_BIOS) $(USB_KEYBOARD_UEFI) $(INITRAMFS_IMAGE) target/saeos-usb-keyboard.iso
+
 # The ISO booted four ways: BIOS and UEFI, each from a CD and a USB stick.
 # Its initramfs holds only hello (scripts/iso-test-initramfs.toml), which
 # runs as init only if the kernel got both the initramfs and the command
@@ -718,7 +736,7 @@ help:
 	@echo "  prep-sshd sets the SaeOS development password; run-sshd starts QEMU with host SSH"
 	@echo "  iso: target/saeos.iso for BIOS and UEFI, CD or USB stick (CMDLINE built in)"
 	@echo "  menuconfig defconfig tinyconfig olddefconfig savedefconfig"
-	@echo "  test boot-test user-test net-test net-peer-test tcp-test ssh-test rng-test sound-test fb-test virtio-gpu-test badapple-test iso-test host-test miri mm-stress mm-stress-uefi mm-guard-test fault-test panic-lock-test"
+	@echo "  test boot-test user-test net-test net-peer-test tcp-test ssh-test rng-test usb-keyboard-test sound-test fb-test virtio-gpu-test badapple-test iso-test usb-keyboard-iso host-test miri mm-stress mm-stress-uefi mm-guard-test fault-test panic-lock-test"
 	@echo "  fb-multi-test modeset-test gpu-modeset-test virtio-gpu-virgl-test (the VirGL test needs a QEMU OpenGL display backend)"
 	@echo "  kani-mapping (bounded Kani checks of the production mapping planner)"
 	@echo "  verify (kani + verus-check + lean-check); each proof tool is optional"

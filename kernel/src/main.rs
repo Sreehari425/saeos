@@ -345,6 +345,8 @@ pub fn kernel_main_high(handoff: Handoff) -> ! {
     drivers::serial::enable_receive_interrupts();
     scheduler::init();
     random::start();
+    #[cfg(feature = "usb-keyboard")]
+    drivers::xhci::start();
     #[cfg(feature = "net")]
     net::start();
     println!("[OK] Scheduler initialized; starting the first task.\n");

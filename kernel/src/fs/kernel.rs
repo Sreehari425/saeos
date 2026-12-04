@@ -87,7 +87,7 @@ pub fn init(boot_info: &BootInfo) {
 
 /// Mount device and kernel filesystems after PCI probes and framebuffer numbering.
 pub fn mount_devices(boot_info: &BootInfo) {
-    let display = cfg!(feature = "keyboard")
+    let display = cfg!(any(feature = "keyboard", feature = "usb-keyboard"))
         && match boot_info.display {
             DisplayMode::VgaText { .. } => cfg!(feature = "vga-text"),
             DisplayMode::GopFramebuffer(_) => cfg!(feature = "framebuffer"),

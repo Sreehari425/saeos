@@ -49,6 +49,12 @@ mod kernel {
 
     /// Drivers, tried in order; the first that matches claims a device.
     static DRIVERS: &[PciDriver] = &[
+        #[cfg(feature = "usb-keyboard")]
+        PciDriver {
+            name: "xhci",
+            matches: crate::drivers::xhci::matches,
+            probe: crate::drivers::xhci::probe,
+        },
         #[cfg(feature = "virtio-gpu")]
         PciDriver {
             name: "virtio-gpu",
