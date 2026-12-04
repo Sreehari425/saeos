@@ -91,12 +91,18 @@ impl Vfs {
         Ok(())
     }
 
-    /// `(mount path, filesystem name)` for every mount.
-    pub fn mounts(&self) -> Vec<(String, &'static str)> {
+    /// `(mount path, filesystem name, read-only)` for every mount.
+    pub fn mounts(&self) -> Vec<(String, &'static str, bool)> {
         self.mounts
             .lock()
             .iter()
-            .map(|mount| (mount.path.clone(), mount.filesystem.name()))
+            .map(|mount| {
+                (
+                    mount.path.clone(),
+                    mount.filesystem.name(),
+                    mount.filesystem.is_read_only(),
+                )
+            })
             .collect()
     }
 

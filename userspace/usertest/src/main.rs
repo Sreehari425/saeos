@@ -1152,6 +1152,28 @@ fn sound() -> ! {
     exit(0)
 }
 
+fn check_fb_sysfs(screen: &libsaeos::fb::Framebuffer, path: &str) {
+    let mut var = [0u8; 160];
+    if ioctl(screen.fd(), 0x4600, var.as_mut_ptr() as u64) != 0 {
+        fail(151, b"FBIOGET_VSCREENINFO for /sys comparison");
+    }
+    let width = u32::from_le_bytes(var[8..12].try_into().unwrap());
+    let height = u32::from_le_bytes(var[12..16].try_into().unwrap());
+    let name = path.strip_prefix("/dev/").unwrap();
+    let directory = format!("/sys/class/graphics/{name}");
+    // Framebuffer::open_path obtains stride from FBIOGET_FSCREENINFO.
+    for (attribute, expected) in [
+        ("virtual_size", format!("{width},{height}\n")),
+        ("stride", format!("{}\n", screen.stride)),
+    ] {
+        let path = format!("{directory}/{attribute}");
+        if fs::read_to_string(&path).as_deref() != Ok(expected.as_str()) {
+            println!("usertest: {path} disagrees with framebuffer ioctl");
+            fail(151, b"framebuffer /sys parity");
+        }
+    }
+}
+
 fn fb_multi(test: Option<&[u8]>) -> ! {
     use libsaeos::fb::Framebuffer;
     use libsaeos::time;
@@ -1199,6 +1221,8 @@ fn fb_multi(test: Option<&[u8]>) -> ! {
     }
     a.fill_rect(0, 0, a.width, a.height, 0xff0000);
     b.fill_rect(0, 0, b.width, b.height, 0x0000ff);
+    check_fb_sysfs(&a, a_path);
+    check_fb_sysfs(&b, b_path);
     let expected_a = if test == Some(b"fault") {
         Err(Errno::EIO)
     } else {
@@ -1284,6 +1308,7 @@ fn fb(expected: Option<&[u8]>, virtio: bool) -> ! {
         Ok(screen) => screen,
         Err(_) => fail(150, b"open and map /dev/fb0"),
     };
+    check_fb_sysfs(&screen, "/dev/fb0");
     let (width, height, stride) = (screen.width, screen.height, screen.stride);
     let mode = format!("{width}x{height}");
     if stride < width * 4

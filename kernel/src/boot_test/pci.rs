@@ -53,6 +53,22 @@ pub fn pci_test() -> bool {
     });
     let proc_text = alloc::string::String::from_utf8(pci::proc_text()).unwrap_or_default();
     let proc_ok = proc_text.contains("8086:2415") && proc_text.contains("    bar0 io ");
+    let sys_ok = pci::devices().iter().all(|device| {
+        let class = u32::from_be_bytes([0, device.class, device.subclass, device.prog_if]);
+        [
+            ("vendor", alloc::format!("0x{:04x}\n", device.vendor)),
+            ("device", alloc::format!("0x{:04x}\n", device.device_id)),
+            ("class", alloc::format!("0x{class:06x}\n")),
+        ]
+        .into_iter()
+        .all(|(attribute, expected)| {
+            let path = alloc::format!("/sys/bus/pci/devices/0000:{}/{attribute}", device.address);
+            check(
+                &path,
+                super::read_file(&path).as_deref() == Ok(expected.as_bytes()),
+            )
+        })
+    });
     if !(host_ok && audio_ok) {
         serial_println!("boot-test: pci devices:\n{}", proc_text);
     }
@@ -61,4 +77,5 @@ pub fn pci_test() -> bool {
         & check("AC'97 audio", audio_ok)
         & check("enable + map_bar", enable_ok)
         & check("/proc/pci", proc_ok)
+        & check("/sys PCI inventory", sys_ok)
 }

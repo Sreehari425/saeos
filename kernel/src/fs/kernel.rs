@@ -9,12 +9,14 @@ use super::inode::{DirEntry, FileSystem, Stat};
 #[cfg(feature = "procfs")]
 use super::procfs::{Generator, ProcFs};
 use super::ramfs::RamFs;
+use super::sysfs::{Entry, SysFs};
 use super::vfs::Vfs;
 use crate::boot::boot_info::{BootInfo, DisplayMode, PhysicalRange};
+use crate::drivers::{fb, pci};
 use crate::mm::PhysAddr;
 use crate::mm::paging::phys_to_virt;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
+use alloc::{format, sync::Arc, vec};
 
 pub static VFS: Vfs = Vfs::new();
 
@@ -29,8 +31,7 @@ pub fn initramfs_loaded() -> bool {
 
 /// Mount ramfs at `/` and unpack every initramfs archive the bootloader
 /// loaded into it (later archives override earlier files), then hand their
-/// memory back. Then mount devfs at `/dev` and (with `procfs`) procfs at
-/// `/proc`. Needs the page heap: initramfs files are each one allocation,
+/// memory back. Needs the page heap: initramfs files are each one allocation,
 /// and the static heap (10 MiB) could not hold a large one.
 pub fn init(boot_info: &BootInfo) {
     assert!(
@@ -84,7 +85,7 @@ pub fn init(boot_info: &BootInfo) {
     }
 }
 
-/// Mount devices after PCI probes and boot-time framebuffer numbering.
+/// Mount device and kernel filesystems after PCI probes and framebuffer numbering.
 pub fn mount_devices(boot_info: &BootInfo) {
     let display = cfg!(feature = "keyboard")
         && match boot_info.display {
@@ -107,6 +108,7 @@ pub fn mount_devices(boot_info: &BootInfo) {
         "/dev",
         DevFs::with_terminals(shared, display, cfg!(feature = "serial")),
     );
+    mount_pseudo("/sys", sysfs());
     #[cfg(feature = "procfs")]
     mount_pseudo(
         "/proc",
@@ -125,6 +127,81 @@ pub fn mount_devices(boot_info: &BootInfo) {
             ("netcfg", generator(crate::net::status)),
         ]),
     );
+}
+
+fn sysfs() -> Arc<SysFs> {
+    let framebuffers = (0..fb::count())
+        .map(|index| {
+            let size = Entry::file(move || {
+                let info = fb::screen_info(index)?;
+                Ok(format!("{},{}\n", info.width, info.height).into_bytes())
+            });
+            let stride = Entry::file(move || {
+                let info = fb::screen_info(index)?;
+                Ok(format!("{}\n", info.stride).into_bytes())
+            });
+            (
+                format!("fb{index}"),
+                Entry::Directory(vec![
+                    ("virtual_size".into(), size),
+                    ("stride".into(), stride),
+                ]),
+            )
+        })
+        .collect();
+
+    let mut devices = pci::devices();
+    devices.sort_unstable_by_key(|device| device.address);
+    let pci_devices = devices
+        .into_iter()
+        .map(|device| {
+            let address = device.address;
+            let attribute = |show: fn(&pci::device::PciDevice) -> Vec<u8>| {
+                Entry::file(move || {
+                    let device =
+                        pci::find(|device| device.address == address).ok_or(Errno::ENODEV)?;
+                    Ok(show(&device))
+                })
+            };
+            (
+                format!("0000:{address}"),
+                Entry::Directory(vec![
+                    (
+                        "vendor".into(),
+                        attribute(|device| format!("0x{:04x}\n", device.vendor).into_bytes()),
+                    ),
+                    (
+                        "device".into(),
+                        attribute(|device| format!("0x{:04x}\n", device.device_id).into_bytes()),
+                    ),
+                    (
+                        "class".into(),
+                        attribute(|device| {
+                            format!(
+                                "0x{:02x}{:02x}{:02x}\n",
+                                device.class, device.subclass, device.prog_if
+                            )
+                            .into_bytes()
+                        }),
+                    ),
+                ]),
+            )
+        })
+        .collect();
+
+    SysFs::new(vec![
+        (
+            "class".into(),
+            Entry::Directory(vec![("graphics".into(), Entry::Directory(framebuffers))]),
+        ),
+        (
+            "bus".into(),
+            Entry::Directory(vec![(
+                "pci".into(),
+                Entry::Directory(vec![("devices".into(), Entry::Directory(pci_devices))]),
+            )]),
+        ),
+    ])
 }
 
 #[cfg(feature = "procfs")]
@@ -169,8 +246,9 @@ fn proc_meminfo() -> Vec<u8> {
 #[cfg(feature = "procfs")]
 fn proc_mounts() -> Vec<u8> {
     let mut contents = alloc::string::String::new();
-    for (path, name) in VFS.mounts() {
-        contents.push_str(&alloc::format!("{name} {path} {name} rw 0 0\n"));
+    for (path, name, read_only) in VFS.mounts() {
+        let mode = if read_only { "ro" } else { "rw" };
+        contents.push_str(&format!("{name} {path} {name} {mode} 0 0\n"));
     }
     contents.into_bytes()
 }

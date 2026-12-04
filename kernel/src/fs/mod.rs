@@ -45,6 +45,7 @@ pub mod procfs;
 pub(crate) mod pty;
 pub mod ramfs;
 pub mod readiness;
+pub mod sysfs;
 pub(crate) mod terminal;
 pub mod vfs;
 

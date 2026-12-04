@@ -272,6 +272,7 @@ fn procfs_test() -> bool {
     let mounts_ok = [
         "ramfs / ramfs rw 0 0",
         "devfs /dev devfs rw 0 0",
+        "sysfs /sys sysfs ro 0 0",
         "proc /proc proc rw 0 0",
     ]
     .iter()

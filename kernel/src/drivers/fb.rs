@@ -184,6 +184,12 @@ struct Registered {
     controller: Arc<Controller>,
 }
 
+impl Registered {
+    fn screen_info(&self) -> ScreenInfo {
+        self.mode.screen_info()
+    }
+}
+
 struct Registry {
     displays: Vec<Arc<Registered>>,
     gpus: Vec<(Address, Arc<Controller>)>,
@@ -445,6 +451,11 @@ fn registered(index: usize) -> FsResult<Arc<Registered>> {
         .ok_or(Errno::ENODEV)
 }
 
+/// Describes the numbered legacy framebuffer without opening it.
+pub(crate) fn screen_info(index: usize) -> FsResult<ScreenInfo> {
+    Ok(registered(index)?.screen_info())
+}
+
 /// The first opener takes this display and clears its framebuffer.
 pub fn open(index: usize, ino: u64, fs_id: u64) -> FsResult<Arc<dyn Inode>> {
     let registered = registered(index)?;
@@ -546,7 +557,7 @@ impl Inode for FbHandle {
     }
 
     fn ioctl_out(&self, request: u64) -> FsResult<Option<Vec<u8>>> {
-        let info = self.mode.screen_info();
+        let info = self.registered.screen_info();
         Ok(match request {
             FBIOGET_VSCREENINFO => Some(encode_var_screeninfo(&info).to_vec()),
             FBIOGET_FSCREENINFO => Some(encode_fix_screeninfo(&info).to_vec()),

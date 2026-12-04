@@ -1,10 +1,12 @@
 //! Unit tests for the VFS, ramfs, devfs, the cpio parser, and RamDisk.
 
 use crate::fs::block::{BlockDevice, RamDisk};
+use crate::fs::credentials::{Credentials, Permissions};
 use crate::fs::devfs::{ConsoleFile, DevFs};
 use crate::fs::initramfs::{self, CpioError, EntryKind};
 use crate::fs::procfs::{Generator, ProcFs};
 use crate::fs::ramfs::RamFs;
+use crate::fs::sysfs::{Entry, SysFs};
 use crate::fs::vfs::Vfs;
 use crate::fs::{Errno, FileSystem, FileTable, InodeKind, OpenFlags, Whence};
 use std::sync::Arc;
@@ -42,6 +44,111 @@ fn read_file(vfs: &Vfs, files: &FileTable, path: &str) -> Result<Vec<u8>, Errno>
     }
     vfs.close(files, fd)?;
     Ok(contents)
+}
+
+#[test]
+fn sysfs_is_a_read_only_tree() {
+    let (vfs, files) = setup();
+    vfs.mkdir("/sys").unwrap();
+    vfs.mount(
+        "/sys",
+        SysFs::new(vec![(
+            "class".into(),
+            Entry::Directory(vec![
+                (
+                    "graphics".into(),
+                    Entry::Directory(vec![(
+                        "stride".into(),
+                        Entry::file(|| Ok(b"4096\n".to_vec())),
+                    )]),
+                ),
+                ("empty".into(), Entry::Directory(vec![])),
+            ]),
+        )]),
+    )
+    .unwrap();
+
+    assert!(vfs.mounts().contains(&("/sys".into(), "sysfs", true)));
+    let directory = "/sys/class";
+    let path = "/sys/class/graphics/stride";
+    let user = Credentials {
+        uid: 1000,
+        gid: 1000,
+        groups: vec![],
+    };
+    for (path, mode) in [(directory, 0o555), (path, 0o444)] {
+        assert_eq!(
+            vfs.stat_as(path, &user).unwrap().permissions,
+            Permissions::root(mode)
+        );
+    }
+    let list = || {
+        let fd = vfs.open(&files, directory, OpenFlags::READ).unwrap();
+        let entries = vfs.readdir(&files, fd).unwrap();
+        assert!(vfs.readdir(&files, fd).unwrap().is_empty());
+        vfs.close(&files, fd).unwrap();
+        entries
+    };
+    let entries = list();
+    assert_eq!(entries, list());
+    assert_eq!(
+        entries
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect::<Vec<_>>(),
+        ["graphics", "empty"]
+    );
+    assert_eq!(entries[0].ino, vfs.stat("/sys/class/graphics").unwrap().ino);
+    assert_ne!(entries[0].ino, entries[1].ino);
+    assert!(
+        vfs.lookup("/sys/class/empty")
+            .unwrap()
+            .entries()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(vfs.stat("/sys/class/missing"), Err(Errno::ENOENT));
+
+    let fd = vfs
+        .open_as(&files, path, OpenFlags::READ, 0, &user)
+        .unwrap();
+    assert_eq!(vfs.lseek(&files, fd, 2, Whence::Set), Ok(2));
+    let mut buf = [0; 2];
+    assert_eq!(vfs.read(&files, fd, &mut buf), Ok(2));
+    assert_eq!(&buf, b"96");
+    assert_eq!(vfs.read(&files, fd, &mut buf), Ok(1));
+    assert_eq!(buf[0], b'\n');
+    assert_eq!(vfs.read(&files, fd, &mut buf), Ok(0));
+    assert_eq!(vfs.write(&files, fd, b"x"), Err(Errno::EBADF));
+    vfs.close(&files, fd).unwrap();
+
+    assert_eq!(vfs.open(&files, path, OpenFlags::WRITE), Err(Errno::EROFS));
+    assert_eq!(
+        vfs.open(&files, path, RW | OpenFlags::TRUNC),
+        Err(Errno::EROFS)
+    );
+    assert_eq!(
+        vfs.open_as(&files, path, OpenFlags::WRITE, 0, &user),
+        Err(Errno::EACCES)
+    );
+    assert_eq!(vfs.open(&files, "/sys/new", RW | CREATE), Err(Errno::EROFS));
+    assert_eq!(vfs.mkdir("/sys/new"), Err(Errno::EROFS));
+    assert_eq!(vfs.mkdir_as("/sys/new", 0o755, &user), Err(Errno::EACCES));
+    assert_eq!(vfs.unlink(path), Err(Errno::EROFS));
+    assert_eq!(
+        vfs.rename(path, "/sys/class/graphics/width"),
+        Err(Errno::EROFS)
+    );
+    assert_eq!(vfs.rmdir("/sys/class/empty"), Err(Errno::EROFS));
+    assert_eq!(
+        vfs.chmod(path, 0o644, &Credentials::ROOT),
+        Err(Errno::EROFS)
+    );
+    assert_eq!(
+        vfs.chown(path, Some(1000), None, &Credentials::ROOT),
+        Err(Errno::EROFS)
+    );
+    assert_eq!(read_file(&vfs, &files, path), Ok(b"4096\n".to_vec()));
 }
 
 #[test]

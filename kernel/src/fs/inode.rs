@@ -201,6 +201,11 @@ pub trait Inode: Send + Sync + Any {
 pub trait FileSystem: Send + Sync {
     fn root(&self) -> Arc<dyn Inode>;
     fn name(&self) -> &'static str;
+
+    /// Whether to report this filesystem as a read-only mount.
+    fn is_read_only(&self) -> bool {
+        false
+    }
 }
 
 /// Longest name a directory entry may have.
