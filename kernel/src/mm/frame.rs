@@ -16,7 +16,7 @@ use core::sync::atomic::{AtomicPtr, AtomicU16, AtomicUsize, Ordering};
 
 pub use crate::mm::buddy::MAX_ORDER;
 
-pub const PAGE_SIZE: u64 = 4096;
+pub use super::mapping_model::PAGE_SIZE;
 
 /// Physical memory tracked by the allocator. RAM above this is ignored with
 /// a warning; the bitmap needs `MAX_TRACKED_PHYS / PAGE_SIZE / 4` bytes.
@@ -432,14 +432,14 @@ pub fn init(map: PhysicalMemoryMap) -> Result<(), FrameError> {
     };
     allocator.metadata.clear();
     for region in map.usable() {
-        let start = region.start.max(PAGE_SIZE).div_ceil(PAGE_SIZE);
-        let end = region.end() / PAGE_SIZE;
-        for frame in start..end {
-            if let Ok(frame) = usize::try_from(frame)
-                && frame < allocator.metadata.frame_count
-            {
-                allocator.set_state(frame, State::Free);
-            }
+        let frames = super::mapping_model::boot_usable_frames(
+            region.start,
+            region.end(),
+            frame_count as u64,
+        );
+        for frame in frames {
+            // The range was clipped to frame_count, which fits in usize.
+            allocator.set_state(frame as usize, State::Free);
         }
     }
     let metadata_first =

@@ -117,33 +117,50 @@
           hash = "sha256-MuK0hNc+3gu/ZKLPCHnEJZQiSX2K7E7mfUSN6a54Q9M=";
         };
         kaniRustToolchain = pkgs.rust-bin.nightly."2026-08-21".default;
-        kaniHome = pkgs.runCommand "kani-home-${kaniVersion}" { nativeBuildInputs = [ pkgs.autoPatchelfHook ]; buildInputs = [ pkgs.stdenv.cc.cc.lib pkgs.zlib ]; } ''
-          mkdir -p "$out/kani-${kaniVersion}"
-          tar -xzf ${kaniBundle} --strip-components=1 -C "$out/kani-${kaniVersion}"
-          chmod -R u+w "$out/kani-${kaniVersion}"
-          ln -s ${kaniRustToolchain} "$out/kani-${kaniVersion}/toolchain"
-        '';
+        kaniHome =
+          pkgs.runCommand "kani-home-${kaniVersion}"
+            {
+              nativeBuildInputs = [ pkgs.autoPatchelfHook ];
+              buildInputs = [
+                pkgs.stdenv.cc.cc.lib
+                pkgs.zlib
+              ];
+            }
+            ''
+              mkdir -p "$out/kani-${kaniVersion}"
+              tar -xzf ${kaniBundle} --strip-components=1 -C "$out/kani-${kaniVersion}"
+              chmod -R u+w "$out/kani-${kaniVersion}"
+              ln -s ${kaniRustToolchain} "$out/kani-${kaniVersion}/toolchain"
+            '';
         kaniCrate = pkgs.fetchCrate {
           pname = "kani-verifier";
           version = kaniVersion;
           hash = "sha256-Sw3+vYRXIQu2vMu54t2j/z0Ig17wePWnt2sAGDpybIw=";
         };
-        kaniVerifier = (pkgs.makeRustPlatform {
-          cargo = kaniRustToolchain;
-          rustc = kaniRustToolchain;
-        }).buildRustPackage {
-          pname = "kani-verifier";
-          version = kaniVersion;
-          src = kaniCrate;
-          cargoLock.lockFile = "${kaniCrate}/Cargo.lock";
-          nativeBuildInputs = [ pkgs.autoPatchelfHook pkgs.makeWrapper ];
-          buildInputs = [ pkgs.stdenv.cc.cc.lib pkgs.zlib ];
-          doCheck = false;
-          postInstall = ''
-            wrapProgram "$out/bin/cargo-kani" --set KANI_HOME "${kaniHome}"
-            wrapProgram "$out/bin/kani" --set KANI_HOME "${kaniHome}"
-          '';
-        };
+        kaniVerifier =
+          (pkgs.makeRustPlatform {
+            cargo = kaniRustToolchain;
+            rustc = kaniRustToolchain;
+          }).buildRustPackage
+            {
+              pname = "kani-verifier";
+              version = kaniVersion;
+              src = kaniCrate;
+              cargoLock.lockFile = "${kaniCrate}/Cargo.lock";
+              nativeBuildInputs = [
+                pkgs.autoPatchelfHook
+                pkgs.makeWrapper
+              ];
+              buildInputs = [
+                pkgs.stdenv.cc.cc.lib
+                pkgs.zlib
+              ];
+              doCheck = false;
+              postInstall = ''
+                wrapProgram "$out/bin/cargo-kani" --set KANI_HOME "${kaniHome}"
+                wrapProgram "$out/bin/kani" --set KANI_HOME "${kaniHome}"
+              '';
+            };
 
         verusVersion = pkgs.lib.removeSuffix "\n" (builtins.readFile ./verification/verus/VERUS_VERSION);
         verusArchive = pkgs.fetchurl {
@@ -151,14 +168,26 @@
           hash = "sha256-86ARkpLfiFXkQ12oEwvuGHOw5qYMMGrM+BoI6mh7ujw=";
         };
         verusRustToolchain = pkgs.rust-bin.stable."1.99.1".default.override {
-          extensions = [ "rustc-dev" "rust-src" ];
+          extensions = [
+            "rustc-dev"
+            "rust-src"
+          ];
         };
         verus = pkgs.stdenvNoCC.mkDerivation {
           pname = "verus";
           version = verusVersion;
           src = verusArchive;
-          nativeBuildInputs = [ pkgs.unzip pkgs.autoPatchelfHook pkgs.makeWrapper ];
-          buildInputs = [ pkgs.stdenv.cc.cc.lib pkgs.zlib verusRustToolchain pkgs.rustup ];
+          nativeBuildInputs = [
+            pkgs.unzip
+            pkgs.autoPatchelfHook
+            pkgs.makeWrapper
+          ];
+          buildInputs = [
+            pkgs.stdenv.cc.cc.lib
+            pkgs.zlib
+            verusRustToolchain
+            pkgs.rustup
+          ];
           dontBuild = true;
           installPhase = ''
             mkdir -p "$out/libexec/verus" "$out/bin"
@@ -281,12 +310,22 @@
               # make badapple-data.
               python3
               openssh
-              argon2
+              libargon2
               lean4
               ffmpeg
             ]
             # Upstream verifier release assets are currently packaged for Linux x86_64.
-            ++ (if system == "x86_64-linux" then [ kaniVerifier kaniRustToolchain verus verusRustToolchain ] else [ ])
+            ++ (
+              if system == "x86_64-linux" then
+                [
+                  kaniVerifier
+                  kaniRustToolchain
+                  verus
+                  verusRustToolchain
+                ]
+              else
+                [ ]
+            )
             ++ isoTools;
 
           shellHook = ''

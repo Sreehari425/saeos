@@ -76,7 +76,7 @@ UEFI_TEST_IMAGE := ./scripts/runner-uefi-x86_64.sh target/$(UEFI_TARGET)/debug/$
 .PHONY: fb-multi-test modeset-test gpu-modeset-test virtio-gpu-virgl-test
 .PHONY: dev-gpu dev-gpu-bios
 .PHONY: authors
-.PHONY: headers_check headers_install clean distclean mrproper nix-gc fmt-check clippy host-test kani kani-mapping verus-check lean-check verify mm-test miri mm-stress mm-stress-uefi mm-guard-test fault-test panic-lock-test boot-test user-test sound-test fb-test virtio-gpu-test badapple-test badapple-data iso iso-test test help
+.PHONY: headers_check headers_install clean distclean mrproper nix-gc fmt-check clippy host-test kani kani-mapping kani-buddy verus-check lean-check verify mm-test miri mm-stress mm-stress-uefi mm-guard-test fault-test panic-lock-test boot-test user-test sound-test fb-test virtio-gpu-test badapple-test badapple-data iso iso-test test help
 
 all: bios
 
@@ -221,6 +221,11 @@ kani-mapping:
 		echo "Kani is not installed. See docs/verification/README.md" >&2; exit 127; }
 	cargo kani -p kani-mapping
 
+kani-buddy:
+	@command -v cargo-kani >/dev/null 2>&1 || { \
+		echo "Kani is not installed. See docs/verification/README.md" >&2; exit 127; }
+	cargo kani -p kani-buddy
+
 # Independent formal-verification checks; Kani and Verus are in nix develop.
 lean-check:
 	@command -v lake >/dev/null 2>&1 || { \
@@ -231,8 +236,9 @@ verus-check:
 	@command -v verus >/dev/null 2>&1 || { \
 		echo "Verus is not installed (or not on PATH). See docs/verification/README.md" >&2; exit 127; }
 	verus --crate-type lib verification/verus/Allocator.rs
+	verus --crate-type lib verification/verus/Mapping.rs
 
-verify: kani lean-check verus-check
+verify: kani kani-mapping kani-buddy lean-check verus-check
 
 # The host tests under Miri, which checks for undefined behaviour the
 # normal tests cannot see.
@@ -738,8 +744,8 @@ help:
 	@echo "  menuconfig defconfig tinyconfig olddefconfig savedefconfig"
 	@echo "  test boot-test user-test net-test net-peer-test tcp-test ssh-test rng-test usb-keyboard-test sound-test fb-test virtio-gpu-test badapple-test iso-test usb-keyboard-iso host-test miri mm-stress mm-stress-uefi mm-guard-test fault-test panic-lock-test"
 	@echo "  fb-multi-test modeset-test gpu-modeset-test virtio-gpu-virgl-test (the VirGL test needs a QEMU OpenGL display backend)"
-	@echo "  kani-mapping (bounded Kani checks of the production mapping planner)"
-	@echo "  verify (kani + verus-check + lean-check); each proof tool is optional"
+	@echo "  kani-mapping kani-buddy (bounded Kani checks of production MM code)"
+	@echo "  verify (Kani + Lean + Verus); each proof tool is optional"
 	@echo "  fmt-check clippy"
 	@echo "  authors (regenerate AUTHORS from Git history)"
 	@echo "  debug debug-uefi gdb gdb-uefi symbolize LOG=<file>"

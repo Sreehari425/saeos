@@ -25,6 +25,8 @@
 //! in the ordinary write-back direct map (uncached would be slower and
 //! would hide ordering bugs rather than fix them). [`DmaBuffer::sync_for_device`]
 //! and [`DmaBuffer::sync_for_cpu`] are fences that mark who owns the buffer.
+//! Before dropping a buffer, its driver must stop the device or wait for
+//! completion so the device cannot access frames returned to the allocator.
 //! The rule: the CPU leaves a buffer alone while the device owns it, and a
 //! buffer is only dropped once the device has stopped using it.
 

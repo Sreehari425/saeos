@@ -33,6 +33,7 @@ pub mod kvm;
 pub mod layout;
 pub mod mapping_model;
 pub mod multiboot;
+mod page_update;
 pub mod paging;
 pub mod selftest;
 pub mod uaccess;

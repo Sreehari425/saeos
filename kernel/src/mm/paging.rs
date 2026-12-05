@@ -1,19 +1,18 @@
 //! Kernel-owned page tables. Table pages are ordinary physical frames.
 use super::frame::{self, PAGE_SIZE, PhysAddr, PhysFrame, VirtAddr};
 use super::layout::{self, static_phys};
+use super::mapping_model::{self, FOUR_LEVEL_LIMIT};
 use crate::boot::boot_info::KernelSections;
 use crate::sync::IrqSpinMutex;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-pub const KERNEL_VIRT_BASE: u64 = 0xffff_8000_0000_0000;
+pub use super::mapping_model::{GIGABYTE, KERNEL_VIRT_BASE, TWO_MIB};
 pub const PRESENT: u64 = 1;
 pub const WRITABLE: u64 = 1 << 1;
 pub const USER: u64 = 1 << 2;
 pub const HUGE: u64 = 1 << 7;
-pub const GIGABYTE: u64 = 1 << 30;
-pub const TWO_MIB: u64 = 1 << 21;
 pub const NO_EXECUTE: u64 = 1 << 63;
 pub const PWT: u64 = 1 << 3;
 pub const PCD: u64 = 1 << 4;
@@ -24,9 +23,6 @@ const PAT: u64 = 1 << 12;
 const PAT_4K: u64 = 1 << 7;
 const LEAF_ATTRIBUTES: u64 = PRESENT | WRITABLE | USER | PWT | PCD | NO_EXECUTE;
 const ADDRESS_MASK: u64 = PHYS_MASK_4K;
-// PML4 slots 256..511 occupy the canonical upper-half window: 128 TiB.
-const DIRECT_MAP_LIMIT: u64 = 1 << 47;
-const IDENTITY_MAP_LIMIT: u64 = 1 << 47;
 
 /// TLB invalidation hooks used by address-space mutation. Inactive roots use
 /// the no-op path; the scheduler can later install shootdown behavior here.
@@ -508,6 +504,34 @@ impl AddressSpace {
         self.set_leaf_flags(virtual_address, PRESENT | NO_EXECUTE)
     }
 
+    /// Check every backing leaf before changing any permissions.
+    pub(super) fn protect_pages(
+        &mut self,
+        pages: impl Iterator<Item = (VirtAddr, Option<PageFlags>)> + Clone,
+    ) -> Result<(), AddressSpaceError> {
+        let _guard = self.state.lock();
+        super::page_update::validate_then_update(
+            pages,
+            |(address, flags)| {
+                validate_user_mapping(
+                    address,
+                    PhysFrame(0),
+                    flags.unwrap_or(PageFlags::USER_READ),
+                )?;
+                self.leaf_slot(address)?;
+                Ok(())
+            },
+            |(address, flags)| {
+                // The same state lock protects both passes. Hardware may update
+                // the accessed and dirty bits without changing the leaf's presence.
+                let slot = self
+                    .leaf_slot(address)
+                    .expect("checked user page disappeared");
+                self.update_leaf_flags(slot, address, flags.map_or(PRESENT | NO_EXECUTE, |f| f.0));
+            },
+        )
+    }
+
     /// The leaf PTE for a 4 KiB user page. The caller holds `self.state`.
     fn leaf_slot(&self, virtual_address: VirtAddr) -> Result<*mut u64, AddressSpaceError> {
         unsafe {
@@ -554,6 +578,12 @@ impl AddressSpace {
     ) -> Result<(), AddressSpaceError> {
         let _guard = self.state.lock();
         let slot = self.leaf_slot(virtual_address)?;
+        self.update_leaf_flags(slot, virtual_address, flags);
+        Ok(())
+    }
+
+    // The caller holds self.state and obtained slot from leaf_slot.
+    fn update_leaf_flags(&self, slot: *mut u64, virtual_address: VirtAddr, flags: u64) {
         unsafe {
             let frame = PhysFrame(*slot & ADDRESS_MASK);
             let shared = frame::frame_refcount(frame).unwrap_or(1) > 1;
@@ -568,7 +598,6 @@ impl AddressSpace {
             *slot = frame.0 | flags | cache;
         }
         self.flush_if_active(virtual_address);
-        Ok(())
     }
 
     /// The child's address space for `fork`: every user page refers to the
@@ -687,7 +716,7 @@ impl AddressSpace {
         if virtual_address.0 & (PAGE_SIZE - 1) != 0 {
             return Err(AddressSpaceError::Unaligned);
         }
-        if virtual_address.0 >= (1 << 47) {
+        if virtual_address.0 >= FOUR_LEVEL_LIMIT {
             return if virtual_address.0 >= KERNEL_VIRT_BASE {
                 Err(AddressSpaceError::KernelAddress)
             } else {
@@ -717,7 +746,7 @@ fn validate_user_mapping(
     if virtual_address.0 & (PAGE_SIZE - 1) != 0 || physical.0 & (PAGE_SIZE - 1) != 0 {
         return Err(AddressSpaceError::Unaligned);
     }
-    if virtual_address.0 >= (1 << 47) {
+    if virtual_address.0 >= FOUR_LEVEL_LIMIT {
         return if virtual_address.0 >= KERNEL_VIRT_BASE {
             Err(AddressSpaceError::KernelAddress)
         } else {
@@ -1340,16 +1369,8 @@ fn map_range(
     if start >= end {
         return Ok(());
     }
-    if end
-        > if direct {
-            DIRECT_MAP_LIMIT
-        } else {
-            IDENTITY_MAP_LIMIT
-        }
-    {
-        return Err("physical range exceeds four-level canonical coverage");
-    }
-    let mut physical = start;
+    let chunks = mapping_model::range_chunks(start, end, direct, kind, gigabyte_pages)
+        .map_err(|_| "physical range exceeds four-level canonical coverage")?;
     let flags = if kind == crate::boot::PhysicalMemoryKind::Reserved {
         PageFlags::KERNEL_TEXT
     } else if kind == crate::boot::PhysicalMemoryKind::Mmio {
@@ -1357,45 +1378,19 @@ fn map_range(
     } else {
         PageFlags::WRITABLE
     };
-    while physical < end {
-        let remaining = end - physical;
-        let size = if kind != crate::boot::PhysicalMemoryKind::Mmio
-            && gigabyte_pages
-            && physical.is_multiple_of(GIGABYTE)
-            && remaining >= GIGABYTE
-        {
-            GIGABYTE
-        } else if kind != crate::boot::PhysicalMemoryKind::Mmio
-            && physical.is_multiple_of(TWO_MIB)
-            && remaining >= TWO_MIB
-        {
-            TWO_MIB
-        } else {
-            PAGE_SIZE
-        };
+    for chunk in chunks {
         map_leaf(
-            VirtAddr(if direct {
-                KERNEL_VIRT_BASE + physical
-            } else {
-                physical
-            }),
-            PhysAddr(physical),
-            size,
+            VirtAddr(chunk.virtual_start),
+            PhysAddr(chunk.physical_start),
+            chunk.size,
             flags,
         )?;
-        physical += size;
     }
     Ok(())
 }
 
 fn map_pages(start: u64, end: u64, direct: bool, flags: PageFlags) -> Result<(), &'static str> {
-    if end
-        > if direct {
-            DIRECT_MAP_LIMIT
-        } else {
-            IDENTITY_MAP_LIMIT
-        }
-    {
+    if end > FOUR_LEVEL_LIMIT {
         return Err("section range exceeds four-level canonical coverage");
     }
     map_pages_at(start, end, if direct { KERNEL_VIRT_BASE } else { 0 }, flags)
@@ -1498,9 +1493,9 @@ pub fn phys_to_virt(p: PhysAddr) -> VirtAddr {
 }
 #[inline]
 pub fn virt_to_phys(v: VirtAddr) -> Option<PhysAddr> {
-    if v.0 >= KERNEL_VIRT_BASE && v.0 - KERNEL_VIRT_BASE < DIRECT_MAP_LIMIT {
+    if v.0 >= KERNEL_VIRT_BASE && v.0 - KERNEL_VIRT_BASE < FOUR_LEVEL_LIMIT {
         Some(PhysAddr(v.0 - KERNEL_VIRT_BASE))
-    } else if v.0 < IDENTITY_MAP_LIMIT {
+    } else if v.0 < FOUR_LEVEL_LIMIT {
         Some(PhysAddr(v.0))
     } else {
         None

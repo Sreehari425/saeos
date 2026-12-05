@@ -1,10 +1,10 @@
-//! Pure mapping policy used to validate the runtime memory-map decisions.
+//! Shared range planner for boot validation and page-table installation.
 //!
-//! This module deliberately does not touch page tables or CPU state.  It is
-//! also useful to boot code as a compact description of what the hardware
-//! mapper is expected to do.
+//! This module does not touch page tables or CPU state.
 
 use crate::boot::boot_info::{PhysicalMemoryKind, PhysicalMemoryMap};
+
+include!("mapping_step.rs");
 
 pub const PAGE_SIZE: u64 = 4096;
 pub const TWO_MIB: u64 = 1 << 21;
@@ -59,76 +59,58 @@ impl MappingPlan {
     }
 }
 
+// The caller has established that physical < FOUR_LEVEL_LIMIT.
+fn virtual_start(physical: u64, direct: bool) -> u64 {
+    mapping_address!(physical, direct)
+}
+
 pub fn direct_virtual_address(physical: u64) -> Option<u64> {
-    if physical < FOUR_LEVEL_LIMIT {
-        Some(KERNEL_VIRT_BASE + physical)
-    } else {
-        None
-    }
+    (physical < FOUR_LEVEL_LIMIT).then(|| virtual_start(physical, true))
 }
 
 pub fn identity_virtual_address(physical: u64) -> Option<u64> {
-    if physical < FOUR_LEVEL_LIMIT {
-        Some(physical)
-    } else {
-        None
-    }
+    (physical < FOUR_LEVEL_LIMIT).then(|| virtual_start(physical, false))
 }
 
-fn leaf_page(
-    physical: u64,
-    remaining: u64,
-    kind: PhysicalMemoryKind,
-    gigabyte_pages: bool,
-) -> (u64, PageSize) {
-    if kind != PhysicalMemoryKind::Mmio
-        && gigabyte_pages
-        && physical.is_multiple_of(GIGABYTE)
-        && remaining >= GIGABYTE
-    {
-        (GIGABYTE, PageSize::OneGiB)
-    } else if kind != PhysicalMemoryKind::Mmio
-        && physical.is_multiple_of(TWO_MIB)
-        && remaining >= TWO_MIB
-    {
-        (TWO_MIB, PageSize::TwoMiB)
-    } else {
-        (PAGE_SIZE, PageSize::FourKiB)
-    }
-}
-
-fn walk_range(
+/// Stream chunks without allocating or applying the diagnostic plan's size cap.
+pub(crate) fn range_chunks(
     start: u64,
     end: u64,
     direct: bool,
     kind: PhysicalMemoryKind,
     gigabyte_pages: bool,
-    mut visit: impl FnMut(MappingChunk) -> Result<(), MappingError>,
-) -> Result<(), MappingError> {
+) -> Result<impl Iterator<Item = MappingChunk>, MappingError> {
     if start >= end {
         return Err(MappingError::EmptyRange);
     }
     if end > FOUR_LEVEL_LIMIT {
         return Err(MappingError::NonCanonicalRange);
     }
+
     let mut physical = start;
-    while physical < end {
-        let remaining = end - physical;
-        let (size, page_size) = leaf_page(physical, remaining, kind, gigabyte_pages);
-        let virtual_start = if direct {
-            direct_virtual_address(physical).ok_or(MappingError::NonCanonicalRange)?
-        } else {
-            identity_virtual_address(physical).ok_or(MappingError::NonCanonicalRange)?
-        };
-        visit(MappingChunk {
+    Ok(core::iter::from_fn(move || {
+        if physical >= end {
+            return None;
+        }
+        let (next, virtual_start, size, page_size) = mapping_step!(
+            physical,
+            end,
+            direct,
+            (kind == PhysicalMemoryKind::Mmio),
+            gigabyte_pages,
+            PageSize::OneGiB,
+            PageSize::TwoMiB,
+            PageSize::FourKiB
+        );
+        let chunk = MappingChunk {
             physical_start: physical,
             virtual_start,
             size,
             page_size,
-        })?;
-        physical += size;
-    }
-    Ok(())
+        };
+        physical = next;
+        Some(chunk)
+    }))
 }
 
 pub fn plan_range(
@@ -139,14 +121,13 @@ pub fn plan_range(
     gigabyte_pages: bool,
 ) -> Result<MappingPlan, MappingError> {
     let mut plan = MappingPlan::empty();
-    walk_range(start, end, direct, kind, gigabyte_pages, |chunk| {
+    for chunk in range_chunks(start, end, direct, kind, gigabyte_pages)? {
         if plan.count == MAX_CHUNKS {
             return Err(MappingError::TooManyChunks);
         }
         plan.chunks[plan.count] = chunk;
         plan.count += 1;
-        Ok(())
-    })?;
+    }
     Ok(plan)
 }
 
@@ -167,21 +148,18 @@ pub fn check_memory_map(
                 | PhysicalMemoryKind::Mmio
         )
     }) {
-        walk_range(
+        for _ in range_chunks(
             region.start,
             region.end(),
             direct,
             region.kind,
             gigabyte_pages,
-            |_| {
-                count += 1;
-                if count > MAX_CHUNKS {
-                    Err(MappingError::TooManyChunks)
-                } else {
-                    Ok(())
-                }
-            },
-        )?;
+        )? {
+            count += 1;
+            if count > MAX_CHUNKS {
+                return Err(MappingError::TooManyChunks);
+            }
+        }
     }
     Ok(())
 }
@@ -202,23 +180,26 @@ pub fn plan_memory_map(
                 | PhysicalMemoryKind::Mmio
         )
     }) {
-        walk_range(
+        for chunk in range_chunks(
             region.start,
             region.end(),
             direct,
             region.kind,
             gigabyte_pages,
-            |chunk| {
-                if combined.count == MAX_CHUNKS {
-                    return Err(MappingError::TooManyChunks);
-                }
-                combined.chunks[combined.count] = chunk;
-                combined.count += 1;
-                Ok(())
-            },
-        )?;
+        )? {
+            if combined.count == MAX_CHUNKS {
+                return Err(MappingError::TooManyChunks);
+            }
+            combined.chunks[combined.count] = chunk;
+            combined.count += 1;
+        }
     }
     Ok(combined)
+}
+
+/// Complete, nonzero frames in a usable boot descriptor, clipped to tracked RAM.
+pub(crate) fn boot_usable_frames(start: u64, end: u64, frame_count: u64) -> core::ops::Range<u64> {
+    start.max(PAGE_SIZE).div_ceil(PAGE_SIZE)..(end / PAGE_SIZE).min(frame_count)
 }
 
 pub fn usable_region_contains(map: &PhysicalMemoryMap, frame: u64) -> bool {
@@ -237,6 +218,18 @@ mod tests {
             length,
             kind,
         }
+    }
+
+    #[test]
+    fn streaming_mmio_ranges_have_no_diagnostic_chunk_cap() {
+        let end = (MAX_CHUNKS as u64 + 1) * PAGE_SIZE;
+        let kind = PhysicalMemoryKind::Mmio;
+        let chunks = range_chunks(0, end, true, kind, true).unwrap();
+        assert_eq!(chunks.count(), MAX_CHUNKS + 1);
+        assert!(matches!(
+            plan_range(0, end, true, kind, true),
+            Err(MappingError::TooManyChunks)
+        ));
     }
 
     #[test]

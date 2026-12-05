@@ -28,7 +28,7 @@ fn page_flags(protection: Protection) -> PageFlags {
     }
 }
 
-fn pages(span: &Span) -> impl Iterator<Item = u64> {
+fn pages(span: &Span) -> impl Iterator<Item = u64> + Clone {
     (span.start..span.end).step_by(PAGE_SIZE as usize)
 }
 
@@ -77,18 +77,6 @@ fn map_span(space: &mut AddressSpace, span: &Span) -> Result<(), Errno> {
             );
             return Err(error);
         }
-    }
-    Ok(())
-}
-
-fn protect_span(space: &mut AddressSpace, span: &Span) -> Result<(), Errno> {
-    for page in pages(span) {
-        let result = if span.protection == Protection::NONE {
-            space.protect_inaccessible(VirtAddr(page))
-        } else {
-            space.protect(VirtAddr(page), page_flags(span.protection))
-        };
-        result.map_err(|_| Errno::ENOMEM)?;
     }
     Ok(())
 }
@@ -226,11 +214,13 @@ pub fn mprotect(
     with_space(id, |owned| {
         let saved = owned.map.clone();
         let changed = owned.map.mprotect(start, length, protection)?;
-        for span in &changed {
-            if let Err(error) = protect_span(&mut owned.space, span) {
-                owned.map = saved;
-                return Err(error);
-            }
+        let updates = changed.iter().flat_map(|span| {
+            let flags = (span.protection != Protection::NONE).then(|| page_flags(span.protection));
+            pages(span).map(move |page| (VirtAddr(page), flags))
+        });
+        if owned.space.protect_pages(updates).is_err() {
+            owned.map = saved;
+            return Err(Errno::ENOMEM);
         }
         Ok(())
     })

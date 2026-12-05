@@ -6,6 +6,7 @@ members = [
     "tools/host-tests",
     "tools/kani-ring",
     "tools/kani-mapping",
+    "tools/kani-buddy",
     "tools/ratconf",
     "userspace/coreutils",
     "userspace/getty",

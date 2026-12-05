@@ -85,49 +85,118 @@ def ExactCoverage (chunks : List MappingChunk) (start rangeEnd : Nat) : Prop :=
       start + chunk.size ≤ rangeEnd ∧
       ExactCoverage rest (start + chunk.size) rangeEnd
 
-/-- Under a caller-supplied proof that every cursor has a positive chunk which
-fits in the remaining range, the fuel-bounded walker exactly covers that range.
-The precondition also makes explicit that address conversion never fails. -/
+/-- The canonical address window and alignment of a planned leaf. -/
+def ValidLeaf (mode : MappingMode) (kind : MemoryKind) (chunk : MappingChunk) : Prop :=
+  chunk.size = pageBytes chunk.pageSize ∧
+  chunk.physicalStart % chunk.size = 0 ∧
+  chunk.virtualStart % chunk.size = 0 ∧
+  (match mode with
+    | .identity =>
+        chunk.virtualStart = chunk.physicalStart ∧
+          chunk.virtualStart + chunk.size ≤ fourLevelLimit
+    | .direct =>
+        chunk.virtualStart = kernelVirtualBase + chunk.physicalStart ∧
+          chunk.virtualStart + chunk.size ≤ 2 ^ 64) ∧
+  (kind = .mmio → chunk.pageSize = .base)
+
+private theorem choosePage_fits
+    (kind : MemoryKind) (cursor remaining : Nat) (gigabytePages : Bool)
+    (hCursor : cursor % 4096 = 0) (hRemaining : 4096 ≤ remaining) :
+    let size := pageBytes (choosePage kind cursor remaining gigabytePages)
+    0 < size ∧ size ≤ remaining ∧ cursor % size = 0 ∧ size % 4096 = 0 ∧
+      (kernelVirtualBase + cursor) % size = 0 := by
+  unfold choosePage
+  dsimp only
+  split
+  · simp [pageBytes, kernelVirtualBase]
+    <;> omega
+  · split
+    · rename_i hHuge
+      obtain ⟨_, hAlign, hEnough⟩ := hHuge
+      simp [pageBytes, kernelVirtualBase] at hAlign hEnough ⊢
+      <;> omega
+    · split
+      · rename_i hLarge
+        obtain ⟨hAlign, hEnough⟩ := hLarge
+        simp [pageBytes, kernelVirtualBase] at hAlign hEnough ⊢
+        <;> omega
+      · simp [pageBytes, kernelVirtualBase]
+        <;> omega
+
+private theorem mappingChunk_aligned_step
+    (mode : MappingMode) (kind : MemoryKind) (cursor rangeEnd : Nat)
+    (gigabytePages : Bool)
+    (hCursor : cursor % 4096 = 0) (hEnd : rangeEnd % 4096 = 0)
+    (hLess : cursor < rangeEnd) (hLimit : rangeEnd ≤ fourLevelLimit) :
+    ∃ chunk, mappingChunk mode kind cursor (rangeEnd - cursor) gigabytePages = some chunk ∧
+      0 < chunk.size ∧ cursor + chunk.size ≤ rangeEnd ∧
+      (cursor + chunk.size) % 4096 = 0 ∧ ValidLeaf mode kind chunk := by
+  have hRemaining : 4096 ≤ rangeEnd - cursor := by omega
+  have hCanonical : cursor < fourLevelLimit := by omega
+  let page := choosePage kind cursor (rangeEnd - cursor) gigabytePages
+  have hPage := choosePage_fits kind cursor (rangeEnd - cursor) gigabytePages hCursor hRemaining
+  change 0 < pageBytes page ∧ pageBytes page ≤ rangeEnd - cursor ∧
+    cursor % pageBytes page = 0 ∧ pageBytes page % 4096 = 0 ∧
+    (kernelVirtualBase + cursor) % pageBytes page = 0 at hPage
+  obtain ⟨hSize, hFits, hAligned, hMultiple, hDirectAligned⟩ := hPage
+  have hNext : (cursor + pageBytes page) % 4096 = 0 := by
+    simp [Nat.add_mod, hCursor, hMultiple]
+  have hInside : cursor + pageBytes page ≤ rangeEnd := by omega
+  have hMmio : kind = .mmio → page = .base := by
+    intro hKind
+    simp [page, hKind, mmio_uses_base_pages]
+  cases mode with
+  | identity =>
+    refine ⟨⟨cursor, cursor, pageBytes page, page⟩, ?_, hSize, hInside, hNext, ?_⟩
+    · simp [mappingChunk, virtualAddress, hCanonical, page]
+    · exact ⟨rfl, hAligned, hAligned, ⟨rfl, Nat.le_trans hInside hLimit⟩, hMmio⟩
+  | direct =>
+    refine ⟨⟨cursor, kernelVirtualBase + cursor, pageBytes page, page⟩,
+      ?_, hSize, hInside, hNext, ?_⟩
+    · simp [mappingChunk, virtualAddress, hCanonical, page]
+    · refine ⟨rfl, hAligned, hDirectAligned, ⟨rfl, ?_⟩, hMmio⟩
+      change kernelVirtualBase + cursor + pageBytes page ≤ 2 ^ 64
+      simp only [kernelVirtualBase, fourLevelLimit] at hLimit ⊢
+      omega
+
 theorem walkRange_exactCoverage
     (fuel start rangeEnd : Nat) (mode : MappingMode)
     (kind : MemoryKind) (gigabytePages : Bool)
     (hFuel : rangeEnd - start ≤ fuel)
     (hBounds : start ≤ rangeEnd)
-    (hSafe : ∀ cursor, start ≤ cursor → cursor < rangeEnd →
-      ∃ chunk, mappingChunk mode kind cursor (rangeEnd - cursor) gigabytePages = some chunk ∧
-        0 < chunk.size ∧ cursor + chunk.size ≤ rangeEnd) :
-    ExactCoverage
-      (walkRange fuel start rangeEnd mode kind gigabytePages) start rangeEnd := by
+    (hStart : start % 4096 = 0) (hEnd : rangeEnd % 4096 = 0)
+    (hLimit : rangeEnd ≤ fourLevelLimit) :
+    let chunks := walkRange fuel start rangeEnd mode kind gigabytePages
+    ExactCoverage chunks start rangeEnd ∧ ∀ chunk ∈ chunks, ValidLeaf mode kind chunk := by
   induction fuel generalizing start with
   | zero =>
       have hEqual : start = rangeEnd := by omega
       simp [walkRange, ExactCoverage, hEqual]
   | succ fuel ih =>
       by_cases hLess : start < rangeEnd
-      · obtain ⟨chunk, hChunk, hPositive, hFits⟩ := hSafe start (by omega) hLess
-        simp only [walkRange, if_pos hLess, hChunk]
-        simp only [ExactCoverage]
-        refine ⟨mappingChunk_starts_at mode kind start (rangeEnd - start) gigabytePages chunk hChunk,
-          hPositive, hFits, ?_⟩
-        apply ih (start := start + chunk.size)
-        · omega
-        · omega
-        · intro cursor hStart hCursor
-          exact hSafe cursor (by omega) hCursor
+      · obtain ⟨chunk, hChunk, hPositive, hFits, hAligned, hValid⟩ :=
+          mappingChunk_aligned_step mode kind start rangeEnd gigabytePages hStart hEnd hLess hLimit
+        obtain ⟨hCoverage, hLeaves⟩ :=
+          ih (start + chunk.size) (by omega) hFits hAligned
+        simp only [walkRange, hLess, ↓reduceIte, hChunk, ExactCoverage]
+        refine ⟨⟨mappingChunk_starts_at mode kind start (rangeEnd - start) gigabytePages chunk
+          hChunk, hPositive, hFits, hCoverage⟩, ?_⟩
+        intro leaf hLeaf
+        rcases List.mem_cons.mp hLeaf with hHead | hTail
+        · simpa [hHead] using hValid
+        · exact hLeaves leaf hTail
       · have hEqual : start = rangeEnd := by omega
         simp [walkRange, ExactCoverage, hEqual]
 
 theorem planRange_exactCoverage
     (start rangeEnd : Nat) (mode : MappingMode)
     (kind : MemoryKind) (gigabytePages : Bool)
-    (hStart : start ≤ rangeEnd)
-    (hSafe : ∀ cursor, start ≤ cursor → cursor < rangeEnd →
-      ∃ chunk, mappingChunk mode kind cursor (rangeEnd - cursor) gigabytePages = some chunk ∧
-        0 < chunk.size ∧ cursor + chunk.size ≤ rangeEnd) :
-    ExactCoverage (planRange start rangeEnd mode kind gigabytePages) start rangeEnd := by
-  apply walkRange_exactCoverage (fuel := rangeEnd - start)
-  · omega
-  · exact hStart
-  · exact hSafe
+    (hBounds : start ≤ rangeEnd)
+    (hStart : start % 4096 = 0) (hEnd : rangeEnd % 4096 = 0)
+    (hLimit : rangeEnd ≤ fourLevelLimit) :
+    let chunks := planRange start rangeEnd mode kind gigabytePages
+    ExactCoverage chunks start rangeEnd ∧ ∀ chunk ∈ chunks, ValidLeaf mode kind chunk :=
+  walkRange_exactCoverage (rangeEnd - start) start rangeEnd mode kind gigabytePages
+    (Nat.le_refl _) hBounds hStart hEnd hLimit
 
 end SaeosVerification

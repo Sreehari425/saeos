@@ -17,6 +17,11 @@ pub mod bav;
 mod bav_tests;
 #[path = "../../../kernel/src/boot/boot_info.rs"]
 pub mod boot_info;
+
+#[cfg(test)]
+mod boot {
+    pub use crate::boot_info;
+}
 #[path = "../../../kernel/src/mm/buddy.rs"]
 pub mod buddy;
 #[cfg(test)]
@@ -60,7 +65,13 @@ pub mod klog_ring;
 #[cfg(test)]
 mod libsaeos_tests;
 #[cfg(test)]
+#[path = "../../../kernel/src/mm/mapping_model.rs"]
+mod mapping_model;
+#[cfg(test)]
 mod msi_tests;
+#[cfg(test)]
+#[path = "../../../kernel/src/mm/page_update.rs"]
+mod page_update;
 #[cfg(test)]
 #[path = "../../../userspace/libsaeos/src/password.rs"]
 mod password;
