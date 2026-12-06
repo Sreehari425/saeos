@@ -610,3 +610,122 @@ fn timed_waits_unlink_on_deadline_or_readiness() {
     assert_eq!(scheduler.expire_waiters(&mut queue, 100 * MS), 0);
     assert!(queue.is_empty());
 }
+
+fn dummy_idle() -> ! {
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
+fn idle_storage() -> StackStorage {
+    alloc::vec![0u8; 4096].into_boxed_slice()
+}
+
+#[test]
+fn smp_dispatches_distinct_tasks_across_four_cpus() {
+    let mut scheduler = Scheduler::new_smp(4);
+    for cpu in 0..4 {
+        scheduler.spawn_idle_task_for_cpu(cpu, dummy_idle, "idle", idle_storage());
+    }
+    let workers = [
+        scheduler.spawn(stack(), "w0"),
+        scheduler.spawn(stack(), "w1"),
+        scheduler.spawn(stack(), "w2"),
+        scheduler.spawn(stack(), "w3"),
+    ];
+    let mut picked = [TaskId(0); 4];
+    for (cpu, slot) in picked.iter_mut().enumerate() {
+        let task = scheduler.schedule_on_cpu(cpu, 0).unwrap().unwrap();
+        assert!(workers.contains(&task));
+        assert!(
+            scheduler
+                .task(task)
+                .unwrap()
+                .on_cpu
+                .load(core::sync::atomic::Ordering::Acquire)
+        );
+        assert_eq!(scheduler.task(task).unwrap().last_cpu, cpu);
+        *slot = task;
+    }
+    // All four CPUs must be executing four distinct tasks concurrently.
+    for i in 0..4 {
+        for j in (i + 1)..4 {
+            assert_ne!(picked[i], picked[j]);
+        }
+    }
+    assert_eq!(scheduler.runnable_count(), 4);
+}
+
+#[test]
+fn smp_on_cpu_prevents_double_dispatch_and_premature_reap() {
+    let mut scheduler = Scheduler::new_smp(2);
+    let _idle0 = scheduler.spawn_idle_task_for_cpu(0, dummy_idle, "idle-0", idle_storage());
+    let idle1 = scheduler.spawn_idle_task_for_cpu(1, dummy_idle, "idle-1", idle_storage());
+    let t1 = scheduler.spawn(stack(), "t1");
+    let t2 = scheduler.spawn(stack(), "t2");
+
+    // CPU 0 starts running t1.
+    assert_eq!(scheduler.schedule_on_cpu(0, 0).unwrap(), Some(t1));
+    // CPU 0 switches from t1 to t2 (t1 returns to run_queue, still on_cpu=true).
+    assert_eq!(scheduler.schedule_on_cpu(0, MS).unwrap(), Some(t2));
+    assert!(
+        scheduler
+            .task(t1)
+            .unwrap()
+            .on_cpu
+            .load(core::sync::atomic::Ordering::Acquire)
+    );
+
+    // CPU 1 MUST NOT pick t1 while CPU 0 has not finished switching off t1's stack.
+    assert_eq!(scheduler.schedule_on_cpu(1, MS).unwrap(), Some(idle1));
+
+    // Once assembly `finish_task_switch` clears t1.on_cpu, CPU 1 picks t1.
+    scheduler.finish_switch(t1);
+    assert_eq!(scheduler.schedule_on_cpu(1, 2 * MS).unwrap(), Some(t1));
+
+    // CPU 1 exits t1: t1 moves to exit_queue with on_cpu still true until switch.
+    assert_eq!(
+        scheduler
+            .exit_current_on_cpu(1, ExitStatus(0), 3 * MS)
+            .unwrap(),
+        Some(idle1)
+    );
+    assert!(scheduler.has_exited_tasks());
+    assert!(
+        scheduler.reap_one().unwrap().is_none(),
+        "reaper must not free a task while on_cpu is still true"
+    );
+
+    // Once CPU 1 finishes switching off t1's stack, reap_one succeeds.
+    scheduler.finish_switch(t1);
+    let reaped = scheduler.reap_one().unwrap().unwrap();
+    assert_eq!(reaped.task_id, t1);
+}
+
+#[test]
+fn smp_join_kicks_idle_cpus_via_pending_ipi_mask() {
+    let mut scheduler = Scheduler::new_smp(4);
+    for cpu in 0..4 {
+        let idle = scheduler.spawn_idle_task_for_cpu(cpu, dummy_idle, "idle", idle_storage());
+        assert_eq!(scheduler.schedule_on_cpu(cpu, 0).unwrap(), Some(idle));
+    }
+    let _ = scheduler.take_pending_ipi_mask(0);
+
+    // Spawning 3 tasks while CPUs 1, 2, 3 are idle should mark remote idle CPUs.
+    let _a = scheduler.spawn(stack(), "a");
+    let _b = scheduler.spawn(stack(), "b");
+    let _c = scheduler.spawn(stack(), "c");
+    let mask = scheduler.take_pending_ipi_mask(0);
+    assert_ne!(mask & 0b1110, 0, "at least one idle AP must be kicked");
+    // Draining clears the remote pending bits.
+    assert_eq!(scheduler.take_pending_ipi_mask(0), 0);
+}
+
+#[test]
+fn wait_queue_wake_seq_detects_concurrent_wake_when_empty() {
+    let mut queue = WaitQueue::new(42);
+    let seq = queue.wake_seq();
+    assert!(queue.is_empty());
+    queue.note_wake();
+    assert_ne!(queue.wake_seq(), seq);
+}

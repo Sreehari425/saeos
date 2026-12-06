@@ -74,7 +74,29 @@ pub fn init_boot_memory(boot_info: &crate::boot::BootInfo) -> bool {
     );
     let heap_phys = heap_phys_start();
     frame::reserve_range(PhysAddr(heap_phys), PhysAddr(heap_phys + HEAP_SIZE as u64));
+    // Reserve one < 0xA0000 frame for the SMP real-mode SIPI trampoline before
+    // early page-table allocations consume conventional low memory.
+    #[cfg(feature = "smp")]
+    if let Ok(tramp) = frame::alloc_contiguous_in_range(
+        frame::AllocationOrder::ZERO,
+        frame::AllocationConstraints {
+            minimum: Some(PhysAddr(0x1000)),
+            maximum: Some(PhysAddr(0xA0000)),
+        },
+    ) {
+        SMP_TRAMPOLINE_FRAME.store(tramp.0, core::sync::atomic::Ordering::Release);
+    }
     true
+}
+
+#[cfg(feature = "smp")]
+static SMP_TRAMPOLINE_FRAME: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Take the early-reserved `< 0xA0000` trampoline frame for SMP bring-up, if any.
+#[cfg(feature = "smp")]
+pub fn take_smp_trampoline_frame() -> Option<PhysFrame> {
+    let addr = SMP_TRAMPOLINE_FRAME.swap(0, core::sync::atomic::Ordering::AcqRel);
+    (addr != 0).then_some(PhysFrame(addr))
 }
 
 static INITRAMFS_HOLDS: crate::sync::IrqSpinMutex<

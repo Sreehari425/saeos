@@ -1,15 +1,47 @@
 use crate::arch::x86_64::apic::lapic::SPURIOUS_INTERRUPT_VECTOR;
 use crate::arch::x86_64::context;
-#[cfg(all(feature = "keyboard", not(feature = "gpm")))]
 use crate::arch::x86_64::cpu;
 use crate::arch::x86_64::gdt;
-#[cfg(feature = "keyboard")]
 use crate::arch::x86_64::interrupt_controller;
 use crate::arch::x86_64::pic;
+use crate::arch::x86_64::vectors;
 #[cfg(all(feature = "keyboard", not(feature = "gpm")))]
 use crate::drivers::keyboard;
 use crate::mm::kvm;
 use crate::serial_println;
+
+unsafe extern "sysv64" {
+    fn saeos_exc_stub_0();
+    fn saeos_exc_stub_1();
+    fn saeos_exc_stub_2();
+    fn saeos_exc_stub_3();
+    fn saeos_exc_stub_4();
+    fn saeos_exc_stub_5();
+    fn saeos_exc_stub_6();
+    fn saeos_exc_stub_7();
+    fn saeos_exc_stub_8();
+    fn saeos_exc_stub_9();
+    fn saeos_exc_stub_10();
+    fn saeos_exc_stub_11();
+    fn saeos_exc_stub_12();
+    fn saeos_exc_stub_13();
+    fn saeos_exc_stub_16();
+    fn saeos_exc_stub_17();
+    fn saeos_exc_stub_18();
+    fn saeos_exc_stub_19();
+    fn saeos_exc_stub_20();
+    fn saeos_exc_stub_21();
+    fn saeos_exc_stub_28();
+    fn saeos_exc_stub_29();
+    fn saeos_exc_stub_30();
+    #[cfg(feature = "keyboard")]
+    fn saeos_irq_stub_33();
+    #[cfg(feature = "serial")]
+    fn saeos_irq_stub_36();
+    fn saeos_irq_stub_241();
+    fn saeos_irq_stub_254();
+    fn saeos_irq_stub_255();
+}
 
 #[derive(Debug, Clone, Copy)]
 #[repr(C)]
@@ -89,75 +121,88 @@ static mut IDT: InterruptDescriptorTable = InterruptDescriptorTable::new();
 
 pub fn init() {
     unsafe {
-        // 1. CPU Exceptions (vectors 15, 22..=27 and 31 are reserved)
+        // 1. CPU Exceptions (vectors 15, 22..=27 and 31 are reserved).
+        // Every entry uses a uniform NASM stub in `interrupt.asm` with `swapgs`.
         let exceptions: [(usize, u64); 20] = [
-            (0, divide_error_handler as *const () as u64),
-            (1, debug_handler as *const () as u64),
-            (3, breakpoint_handler as *const () as u64),
-            (4, overflow_handler as *const () as u64),
-            (5, bound_range_handler as *const () as u64),
-            (6, invalid_opcode_handler as *const () as u64),
-            (7, device_not_available_handler as *const () as u64),
-            (9, coprocessor_overrun_handler as *const () as u64),
-            (10, invalid_tss_handler as *const () as u64),
-            (11, segment_not_present_handler as *const () as u64),
-            (12, stack_segment_handler as *const () as u64),
-            (13, general_protection_fault_handler as *const () as u64),
+            (0, saeos_exc_stub_0 as *const () as u64),
+            (1, saeos_exc_stub_1 as *const () as u64),
+            (3, saeos_exc_stub_3 as *const () as u64),
+            (4, saeos_exc_stub_4 as *const () as u64),
+            (5, saeos_exc_stub_5 as *const () as u64),
+            (6, saeos_exc_stub_6 as *const () as u64),
+            (7, saeos_exc_stub_7 as *const () as u64),
+            (9, saeos_exc_stub_9 as *const () as u64),
+            (10, saeos_exc_stub_10 as *const () as u64),
+            (11, saeos_exc_stub_11 as *const () as u64),
+            (12, saeos_exc_stub_12 as *const () as u64),
+            (13, saeos_exc_stub_13 as *const () as u64),
             (14, context::PAGE_FAULT_ENTRY as *const () as u64),
-            (16, x87_floating_point_handler as *const () as u64),
-            (17, alignment_check_handler as *const () as u64),
-            (19, simd_floating_point_handler as *const () as u64),
-            (20, virtualization_handler as *const () as u64),
-            (21, control_protection_handler as *const () as u64),
-            (28, hypervisor_injection_handler as *const () as u64),
-            (29, vmm_communication_handler as *const () as u64),
+            (16, saeos_exc_stub_16 as *const () as u64),
+            (17, saeos_exc_stub_17 as *const () as u64),
+            (19, saeos_exc_stub_19 as *const () as u64),
+            (20, saeos_exc_stub_20 as *const () as u64),
+            (21, saeos_exc_stub_21 as *const () as u64),
+            (28, saeos_exc_stub_28 as *const () as u64),
+            (29, saeos_exc_stub_29 as *const () as u64),
         ];
         for (vector, handler) in exceptions {
             IDT.entries[vector].set_handler_addr(handler);
         }
-        IDT.entries[30].set_handler_addr(security_handler as *const () as u64);
-        // #DF, NMI, and #MC can arrive with the current stack unusable (an
-        // overflow, or at any instruction), so each has its own IST stack.
+        IDT.entries[30].set_handler_addr(saeos_exc_stub_30 as *const () as u64);
+        // #DF, NMI, and #MC can arrive with the current stack unusable (or
+        // inside the syscall/iretq swapgs window), so each uses a per-CPU IST
+        // stack and checks IA32_GS_BASE directly.
         IDT.entries[8]
-            .set_handler_addr(double_fault_handler as *const () as u64)
+            .set_handler_addr(saeos_exc_stub_8 as *const () as u64)
             .set_stack_index(gdt::DOUBLE_FAULT_IST_INDEX);
         IDT.entries[2]
-            .set_handler_addr(nmi_handler as *const () as u64)
+            .set_handler_addr(saeos_exc_stub_2 as *const () as u64)
             .set_stack_index(gdt::NMI_IST_INDEX);
         IDT.entries[18]
-            .set_handler_addr(machine_check_handler as *const () as u64)
+            .set_handler_addr(saeos_exc_stub_18 as *const () as u64)
             .set_stack_index(gdt::MACHINE_CHECK_IST_INDEX);
-        // #GP and #PF run on the current stack. Sharing the #DF IST would let
-        // a nested fault overwrite the outer frame, and a page-fault handler
-        // that may one day block cannot live on a per-CPU IST stack. A fault
-        // that cannot push its frame (a kernel stack overflow into a guard
-        // page) escalates to #DF, which keeps its own IST stack.
 
-        // 2. Hardware Interrupts (Vectors 0x20 = 32, 0x21 = 33)
+        // 2. Hardware Interrupts (timer 0x20, keyboard 0x21, COM1 0x24)
         IDT.entries[pic::PIC_1_OFFSET as usize]
             .set_handler_addr(context::TIMER_INTERRUPT_ENTRY as *const () as u64);
         #[cfg(feature = "keyboard")]
         IDT.entries[(pic::PIC_1_OFFSET + 1) as usize]
-            .set_handler_addr(keyboard_interrupt_handler as *const () as u64);
+            .set_handler_addr(saeos_irq_stub_33 as *const () as u64);
         #[cfg(feature = "serial")]
         IDT.entries[crate::drivers::serial::RECEIVE_VECTOR as usize]
-            .set_handler_addr(serial_interrupt_handler as *const () as u64);
+            .set_handler_addr(saeos_irq_stub_36 as *const () as u64);
 
-        // Vectors for MSI, handed out by `vectors::allocate`.
-        for (index, stub) in super::vectors::STUBS.iter().enumerate() {
-            IDT.entries[usize::from(super::vectors::FIRST) + index]
-                .set_handler_addr(*stub as *const () as u64);
+        // 3. Dynamically allocated MSI vectors (`0x40..0x60`)
+        for index in 0..vectors::COUNT {
+            IDT.entries[usize::from(vectors::FIRST) + index]
+                .set_handler_addr(vectors::STUBS[index]);
         }
 
-        // 3. APIC Spurious Interrupt Handler (Vector 0xFF = 255)
+        // 4. Dedicated SMP IPI vectors & APIC spurious vector (`0xFF`)
+        IDT.entries[vectors::IPI_RESCHEDULE as usize]
+            .set_handler_addr(context::RESCHEDULE_IPI_ENTRY as *const () as u64);
+        IDT.entries[vectors::IPI_TLB_SHOOTDOWN as usize]
+            .set_handler_addr(saeos_irq_stub_241 as *const () as u64);
+        IDT.entries[vectors::IPI_PANIC_HALT as usize]
+            .set_handler_addr(saeos_irq_stub_254 as *const () as u64);
         IDT.entries[SPURIOUS_INTERRUPT_VECTOR as usize]
-            .set_handler_addr(spurious_interrupt_handler as *const () as u64);
+            .set_handler_addr(saeos_irq_stub_255 as *const () as u64);
 
-        let idt_descriptor = IdtDescriptor {
-            limit: (core::mem::size_of::<InterruptDescriptorTable>() - 1) as u16,
-            base: (&raw const IDT) as u64,
-        };
+        load_current();
+    }
+}
 
+/// Load the shared read-only IDT on the current CPU (used by BSP and APs).
+pub fn load_on_ap() {
+    unsafe { load_current() };
+}
+
+unsafe fn load_current() {
+    let idt_descriptor = IdtDescriptor {
+        limit: (core::mem::size_of::<InterruptDescriptorTable>() - 1) as u16,
+        base: (&raw const IDT) as u64,
+    };
+    unsafe {
         core::arch::asm!(
             "lidt [{ptr}]",
             ptr = in(reg) &idt_descriptor,
@@ -280,103 +325,67 @@ const fn signal_for(vector: u8) -> i32 {
     }
 }
 
-macro_rules! fatal_exception {
-    ($handler:ident, $vector:expr, $name:expr) => {
-        extern "x86-interrupt" fn $handler(frame: InterruptStackFrame) {
-            if crate::arch::x86_64::syscall::from_user(frame.code_segment) {
-                kill_user($name, signal_for($vector), frame.instruction_pointer, None);
-            }
-            report_exception($vector, $name, None, &frame)
-        }
-    };
-    ($handler:ident, $vector:expr, $name:expr, error_code) => {
-        extern "x86-interrupt" fn $handler(frame: InterruptStackFrame, error_code: u64) {
-            if crate::arch::x86_64::syscall::from_user(frame.code_segment) {
-                kill_user($name, signal_for($vector), frame.instruction_pointer, None);
-            }
-            report_exception($vector, $name, Some(error_code), &frame)
-        }
-    };
+fn exception_info(vector: u8) -> (&'static str, bool) {
+    match vector {
+        0 => ("DIVIDE ERROR (#DE)", false),
+        1 => ("DEBUG (#DB)", false),
+        2 => ("NON-MASKABLE INTERRUPT (NMI)", false),
+        4 => ("OVERFLOW (#OF)", false),
+        5 => ("BOUND RANGE EXCEEDED (#BR)", false),
+        6 => ("INVALID OPCODE (#UD)", false),
+        7 => ("DEVICE NOT AVAILABLE (#NM)", false),
+        8 => ("DOUBLE FAULT (#DF)", true),
+        9 => ("COPROCESSOR SEGMENT OVERRUN", false),
+        10 => ("INVALID TSS (#TS)", true),
+        11 => ("SEGMENT NOT PRESENT (#NP)", true),
+        12 => ("STACK-SEGMENT FAULT (#SS)", true),
+        13 => ("GENERAL PROTECTION FAULT (#GP)", true),
+        16 => ("x87 FLOATING-POINT (#MF)", false),
+        17 => ("ALIGNMENT CHECK (#AC)", true),
+        18 => ("MACHINE CHECK (#MC)", false),
+        19 => ("SIMD FLOATING-POINT (#XM)", false),
+        20 => ("VIRTUALIZATION (#VE)", false),
+        21 => ("CONTROL PROTECTION (#CP)", true),
+        28 => ("HYPERVISOR INJECTION (#HV)", false),
+        29 => ("VMM COMMUNICATION (#VC)", true),
+        30 => ("SECURITY (#SX)", true),
+        _ => ("UNKNOWN EXCEPTION", false),
+    }
 }
 
-fatal_exception!(divide_error_handler, 0, "DIVIDE ERROR (#DE)");
-fatal_exception!(debug_handler, 1, "DEBUG (#DB)");
-fatal_exception!(nmi_handler, 2, "NON-MASKABLE INTERRUPT (NMI)");
-fatal_exception!(overflow_handler, 4, "OVERFLOW (#OF)");
-fatal_exception!(bound_range_handler, 5, "BOUND RANGE EXCEEDED (#BR)");
-fatal_exception!(invalid_opcode_handler, 6, "INVALID OPCODE (#UD)");
-fatal_exception!(
-    device_not_available_handler,
-    7,
-    "DEVICE NOT AVAILABLE (#NM)"
-);
-fatal_exception!(
-    coprocessor_overrun_handler,
-    9,
-    "COPROCESSOR SEGMENT OVERRUN"
-);
-fatal_exception!(invalid_tss_handler, 10, "INVALID TSS (#TS)", error_code);
-fatal_exception!(
-    segment_not_present_handler,
-    11,
-    "SEGMENT NOT PRESENT (#NP)",
-    error_code
-);
-fatal_exception!(
-    stack_segment_handler,
-    12,
-    "STACK-SEGMENT FAULT (#SS)",
-    error_code
-);
-fatal_exception!(
-    general_protection_fault_handler,
-    13,
-    "GENERAL PROTECTION FAULT (#GP)",
-    error_code
-);
-fatal_exception!(x87_floating_point_handler, 16, "x87 FLOATING-POINT (#MF)");
-fatal_exception!(
-    alignment_check_handler,
-    17,
-    "ALIGNMENT CHECK (#AC)",
-    error_code
-);
-fatal_exception!(machine_check_handler, 18, "MACHINE CHECK (#MC)");
-fatal_exception!(simd_floating_point_handler, 19, "SIMD FLOATING-POINT (#XM)");
-fatal_exception!(virtualization_handler, 20, "VIRTUALIZATION (#VE)");
-fatal_exception!(
-    control_protection_handler,
-    21,
-    "CONTROL PROTECTION (#CP)",
-    error_code
-);
-fatal_exception!(
-    hypervisor_injection_handler,
-    28,
-    "HYPERVISOR INJECTION (#HV)"
-);
-fatal_exception!(
-    vmm_communication_handler,
-    29,
-    "VMM COMMUNICATION (#VC)",
-    error_code
-);
-fatal_exception!(security_handler, 30, "SECURITY (#SX)", error_code);
-
-/// `int3` is a trap: RIP already points past it, so returning resumes the
-/// program. The linker pads between functions with 0xCC; landing in that
-/// padding (another 0xCC at RIP) means a wild jump, which stays fatal.
-extern "x86-interrupt" fn breakpoint_handler(frame: InterruptStackFrame) {
-    let next = unsafe { core::ptr::read_volatile(frame.instruction_pointer as *const u8) };
-    if next == 0xcc {
-        report_exception(3, "BREAKPOINT IN INT3 PADDING (wild jump?)", None, &frame);
+/// Unified Rust dispatcher for all CPU exceptions other than `#PF` (which uses
+/// [`saeos_page_fault_rust`]). Invoked from `interrupt.asm` after `swapgs`.
+#[unsafe(no_mangle)]
+extern "sysv64" fn saeos_exception_dispatch_rust(
+    vector: u64,
+    error_code: u64,
+    frame: &InterruptStackFrame,
+) {
+    let vec = vector as u8;
+    if vec == 3 {
+        let next = unsafe { core::ptr::read_volatile(frame.instruction_pointer as *const u8) };
+        if next == 0xcc {
+            report_exception(3, "BREAKPOINT IN INT3 PADDING (wild jump?)", None, frame);
+        }
+        BREAKPOINTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        serial_println!(
+            "[BREAKPOINT] RIP={:#x} RSP={:#x}; resuming",
+            frame.instruction_pointer - 1,
+            frame.stack_pointer
+        );
+        return;
     }
-    BREAKPOINTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    serial_println!(
-        "[BREAKPOINT] RIP={:#x} RSP={:#x}; resuming",
-        frame.instruction_pointer - 1,
-        frame.stack_pointer
-    );
+    if vec == 8 {
+        // A guard-page hit cannot push a #PF frame, so overflows arrive here with
+        // CR2 still naming the guard address.
+        check_stack_overflow(read_cr2(), frame.instruction_pointer);
+        report_exception(8, "DOUBLE FAULT (#DF)", Some(error_code), frame);
+    }
+    let (name, has_error_code) = exception_info(vec);
+    if crate::arch::x86_64::syscall::from_user(frame.code_segment) {
+        kill_user(name, signal_for(vec), frame.instruction_pointer, None);
+    }
+    report_exception(vec, name, has_error_code.then_some(error_code), frame);
 }
 
 static BREAKPOINTS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
@@ -419,13 +428,6 @@ fn check_stack_overflow(address: u64, instruction_pointer: u64) {
     }
 }
 
-extern "x86-interrupt" fn double_fault_handler(frame: InterruptStackFrame, error_code: u64) -> ! {
-    // A guard-page hit cannot push a #PF frame, so overflows arrive here with
-    // CR2 still naming the guard address.
-    check_stack_overflow(read_cr2(), frame.instruction_pointer);
-    report_exception(8, "DOUBLE FAULT (#DF)", Some(error_code), &frame)
-}
-
 /// Registers saved by `saeos_page_fault_entry`, then the CPU's frame.
 #[repr(C)]
 pub struct PageFaultFrame {
@@ -452,11 +454,12 @@ extern "sysv64" fn saeos_page_fault_rust(frame: &mut PageFaultFrame) {
     if frame.error_code & PRESENT_AND_WRITE == PRESENT_AND_WRITE
         && address < crate::mm::uaccess::USER_TOP
     {
-        match crate::mm::address_space::resolve_cow(address) {
+        let from_user = crate::arch::x86_64::syscall::from_user(frame.code_segment);
+        let blocking = from_user
+            || crate::mm::uaccess::fixup_for(frame.instruction_pointer, address).is_some();
+        match crate::mm::address_space::resolve_cow(address, blocking) {
             crate::mm::paging::CowResolution::Resolved => return,
-            crate::mm::paging::CowResolution::OutOfMemory
-                if crate::arch::x86_64::syscall::from_user(frame.code_segment) =>
-            {
+            crate::mm::paging::CowResolution::OutOfMemory if from_user => {
                 kill_user(
                     "OUT OF MEMORY (copy-on-write)",
                     SIGBUS,
@@ -521,27 +524,46 @@ impl core::fmt::Display for PageFaultCause {
     }
 }
 
-// Hardware Interrupt Handlers
-#[cfg(feature = "keyboard")]
-extern "x86-interrupt" fn keyboard_interrupt_handler(_stack_frame: InterruptStackFrame) {
-    let _irq = crate::arch::x86_64::irq::enter();
-    #[cfg(feature = "gpm")]
-    crate::drivers::mouse::keyboard_irq();
-    #[cfg(not(feature = "gpm"))]
-    keyboard::handle_scancode(unsafe { cpu::inb(0x60) });
-
-    interrupt_controller::notify_end_of_interrupt(pic::PIC_1_OFFSET + 1);
+/// Unified Rust dispatcher for hardware IRQs, MSI vectors, non-preemptive
+/// IPIs (`IPI_TLB_SHOOTDOWN`, `IPI_PANIC_HALT`), and APIC spurious interrupts.
+/// Invoked from `interrupt.asm` after `swapgs`.
+#[unsafe(no_mangle)]
+extern "sysv64" fn saeos_irq_dispatch_rust(vector: u64) {
+    let vec = vector as u8;
+    match vec {
+        #[cfg(feature = "keyboard")]
+        v if v == pic::PIC_1_OFFSET + 1 => {
+            let _irq = crate::arch::x86_64::irq::enter();
+            #[cfg(feature = "gpm")]
+            crate::drivers::mouse::keyboard_irq();
+            #[cfg(not(feature = "gpm"))]
+            keyboard::handle_scancode(unsafe { cpu::inb(0x60) });
+            interrupt_controller::notify_end_of_interrupt(v);
+        }
+        #[cfg(feature = "serial")]
+        v if v == crate::drivers::serial::RECEIVE_VECTOR => {
+            let _irq = crate::arch::x86_64::irq::enter();
+            crate::drivers::serial::drain_input();
+            interrupt_controller::notify_end_of_interrupt(v);
+        }
+        v if (vectors::FIRST..vectors::FIRST + vectors::COUNT as u8).contains(&v) => {
+            vectors::dispatch(v);
+        }
+        vectors::IPI_TLB_SHOOTDOWN => {
+            let _irq = crate::arch::x86_64::irq::enter();
+            super::tlb::handle_ipi();
+            interrupt_controller::notify_end_of_interrupt(vectors::IPI_TLB_SHOOTDOWN);
+        }
+        vectors::IPI_PANIC_HALT => {
+            interrupt_controller::notify_end_of_interrupt(vectors::IPI_PANIC_HALT);
+            loop {
+                cpu::cli();
+                cpu::hlt();
+            }
+        }
+        SPURIOUS_INTERRUPT_VECTOR => {
+            // Intel SDM: no EOI for spurious APIC interrupts.
+        }
+        _ => {}
+    }
 }
-
-/// COM1 received data: queue it as console input.
-#[cfg(feature = "serial")]
-extern "x86-interrupt" fn serial_interrupt_handler(_stack_frame: InterruptStackFrame) {
-    let _irq = crate::arch::x86_64::irq::enter();
-    crate::drivers::serial::drain_input();
-    crate::arch::x86_64::interrupt_controller::notify_end_of_interrupt(
-        crate::drivers::serial::RECEIVE_VECTOR,
-    );
-}
-
-// APIC Spurious Interrupt Handler (Intel specification states no EOI should be generated)
-extern "x86-interrupt" fn spurious_interrupt_handler(_stack_frame: InterruptStackFrame) {}

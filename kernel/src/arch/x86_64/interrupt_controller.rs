@@ -1,7 +1,11 @@
 use crate::arch::x86_64::acpi::InterruptTopology;
-use crate::arch::x86_64::apic::{IoApic, LocalApic};
+use crate::arch::x86_64::apic::{IoApic, LocalApic, lapic};
+use crate::arch::x86_64::percpu;
 use crate::arch::x86_64::pic;
 use crate::sync::IrqSpinMutex;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+static APIC_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ControllerKind {
@@ -167,6 +171,8 @@ impl InterruptController {
                     self.timer_irq_index = timer_gsi.saturating_sub(timer_ioapic.gsi_base) as u8;
 
                     self.mode = ControllerKind::Apic;
+                    APIC_ACTIVE.store(true, Ordering::Release);
+                    percpu::bsp().set_apic_id(self.lapic.id());
                     return ControllerKind::Apic;
                 }
             }
@@ -213,21 +219,29 @@ pub fn init(topology: Option<&InterruptTopology>) -> ControllerKind {
     CONTROLLER.lock().init(topology)
 }
 
-pub fn notify_end_of_interrupt(vector: u8) {
-    CONTROLLER.lock().notify_end_of_interrupt(vector);
+pub fn is_apic() -> bool {
+    APIC_ACTIVE.load(Ordering::Acquire)
 }
 
-/// The Local APIC ID MSI messages should target, or `None` in legacy PIC
+pub fn notify_end_of_interrupt(vector: u8) {
+    if APIC_ACTIVE.load(Ordering::Acquire) {
+        lapic::eoi_current();
+    } else {
+        CONTROLLER.lock().notify_end_of_interrupt(vector);
+    }
+}
+
+/// The Local APIC ID MSI messages should target (BSP), or `None` in legacy PIC
 /// mode, where nothing would deliver them (and nothing would take the EOI).
 pub fn msi_destination() -> Option<u32> {
-    let controller = CONTROLLER.lock();
-    (controller.mode == ControllerKind::Apic).then(|| controller.lapic.id())
+    APIC_ACTIVE
+        .load(Ordering::Acquire)
+        .then(|| percpu::bsp().apic_id())
 }
 
 /// Whether the CPU supports x2APIC MSR mode and the APIC controller is active.
 pub fn x2apic_supported() -> bool {
-    let controller = CONTROLLER.lock();
-    controller.mode == ControllerKind::Apic && LocalApic::x2apic_supported()
+    APIC_ACTIVE.load(Ordering::Acquire) && LocalApic::x2apic_supported()
 }
 
 /// Whether the Local APIC is currently operating in x2APIC MSR mode.
@@ -241,7 +255,9 @@ pub fn enable_x2apic() -> Result<u32, &'static str> {
     if controller.mode != ControllerKind::Apic {
         return Err("cannot enable x2APIC outside APIC mode");
     }
-    controller.lapic.enable_x2apic()
+    let id = controller.lapic.enable_x2apic()?;
+    percpu::bsp().set_apic_id(id);
+    Ok(id)
 }
 
 /// Collect every programmed IOAPIC redirection entry (ignoring unused `0xFF`

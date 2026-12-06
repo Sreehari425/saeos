@@ -6,7 +6,7 @@ use crate::boot::boot_info::KernelSections;
 use crate::sync::IrqSpinMutex;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 pub use super::mapping_model::{GIGABYTE, KERNEL_VIRT_BASE, TWO_MIB};
 pub const PRESENT: u64 = 1;
@@ -282,15 +282,20 @@ struct AddressSpaceState {
 /// shared, while all lower-half entries belong exclusively to this root.
 pub struct AddressSpace {
     root: PhysFrame,
+    /// Bitmask of logical CPUs currently running with this root loaded in CR3.
+    /// Attached lazily by `address_space::register_owned_with_map` so early-boot
+    /// `AddressSpace::new()` needs no heap allocation.
+    active_cpus: Option<Arc<AtomicU64>>,
     state: IrqSpinMutex<AddressSpaceState>,
 }
 
 impl Drop for AddressSpace {
     fn drop(&mut self) {
         assert!(
-            current_root() != self.root,
-            "dropping the active address space {:#x}",
-            self.root.0
+            self.active_cpu_mask() == 0 && current_root() != self.root,
+            "dropping the active address space {:#x} (active_cpus={:#x})",
+            self.root.0,
+            self.active_cpu_mask()
         );
         // PML4 entries 0..=255 are private to this address space.  The
         // higher-half entries are copied from PML4 and must never be freed.
@@ -326,6 +331,7 @@ impl AddressSpace {
         }
         Ok(Self {
             root,
+            active_cpus: None,
             state: IrqSpinMutex::new(AddressSpaceState {
                 owned: Vec::new(),
                 devices: Vec::new(),
@@ -337,12 +343,36 @@ impl AddressSpace {
         self.root
     }
 
-    /// Invalidate a lower-half translation only when this root is loaded; an
-    /// inactive root has no cached entries on this CPU.
-    // SMP: other CPUs running this address space need a shootdown here.
-    fn flush_if_active(&self, virtual_address: VirtAddr) {
+    /// Attach and return the shared active-CPU bitmask for this address space
+    /// (used by `address_space::AddressSpaceRegistry` on CR3 switches).
+    pub(crate) fn bind_active_cpus(&mut self) -> Arc<AtomicU64> {
+        let mask = self
+            .active_cpus
+            .get_or_insert_with(|| Arc::new(AtomicU64::new(0)));
+        Arc::clone(mask)
+    }
+
+    /// Bitmask of logical CPUs that currently have this root active in CR3.
+    pub fn active_cpu_mask(&self) -> u64 {
+        self.active_cpus
+            .as_ref()
+            .map_or(0, |mask| mask.load(Ordering::SeqCst))
+    }
+
+    fn flush_mask(&self) -> u64 {
+        let mut mask = self.active_cpu_mask();
         if current_root() == self.root {
-            invalidate_page(virtual_address);
+            mask |= 1u64 << crate::arch::x86_64::percpu::cpu_index();
+        }
+        mask
+    }
+
+    /// Invalidate a lower-half translation across every CPU currently running
+    /// this address space. Must be called without holding `self.state`.
+    fn flush_if_active(&self, virtual_address: VirtAddr) {
+        let mask = self.flush_mask();
+        if mask != 0 {
+            crate::arch::x86_64::tlb::shootdown_page(mask, virtual_address);
         }
     }
 
@@ -359,10 +389,11 @@ impl AddressSpace {
         physical_frame: PhysFrame,
         flags: PageFlags,
     ) -> Result<(), AddressSpaceError> {
-        let _guard = self.state.lock();
-        validate_user_mapping(virtual_address, physical_frame, flags)?;
-        let result =
-            unsafe { map_page_in_root(self.root, virtual_address, physical_frame, flags.0) };
+        let result = {
+            let _guard = self.state.lock();
+            validate_user_mapping(virtual_address, physical_frame, flags)?;
+            unsafe { map_page_in_root(self.root, virtual_address, physical_frame, flags.0) }
+        };
         if result.is_ok() {
             self.flush_if_active(virtual_address);
         }
@@ -509,27 +540,41 @@ impl AddressSpace {
         &mut self,
         pages: impl Iterator<Item = (VirtAddr, Option<PageFlags>)> + Clone,
     ) -> Result<(), AddressSpaceError> {
-        let _guard = self.state.lock();
-        super::page_update::validate_then_update(
-            pages,
-            |(address, flags)| {
-                validate_user_mapping(
-                    address,
-                    PhysFrame(0),
-                    flags.unwrap_or(PageFlags::USER_READ),
-                )?;
-                self.leaf_slot(address)?;
-                Ok(())
-            },
-            |(address, flags)| {
-                // The same state lock protects both passes. Hardware may update
-                // the accessed and dirty bits without changing the leaf's presence.
-                let slot = self
-                    .leaf_slot(address)
-                    .expect("checked user page disappeared");
-                self.update_leaf_flags(slot, address, flags.map_or(PRESENT | NO_EXECUTE, |f| f.0));
-            },
-        )
+        let mut updated = false;
+        let result = {
+            let _guard = self.state.lock();
+            super::page_update::validate_then_update(
+                pages,
+                |(address, flags)| {
+                    validate_user_mapping(
+                        address,
+                        PhysFrame(0),
+                        flags.unwrap_or(PageFlags::USER_READ),
+                    )?;
+                    self.leaf_slot(address)?;
+                    Ok(())
+                },
+                |(address, flags)| {
+                    // The same state lock protects both passes. Hardware may update
+                    // the accessed and dirty bits without changing the leaf's presence.
+                    let slot = self
+                        .leaf_slot(address)
+                        .expect("checked user page disappeared");
+                    self.update_leaf_flags_no_flush(
+                        slot,
+                        flags.map_or(PRESENT | NO_EXECUTE, |f| f.0),
+                    );
+                    updated = true;
+                },
+            )
+        };
+        if updated {
+            let mask = self.flush_mask();
+            if mask != 0 {
+                crate::arch::x86_64::tlb::shootdown_all(mask);
+            }
+        }
+        result
     }
 
     /// The leaf PTE for a 4 KiB user page. The caller holds `self.state`.
@@ -576,14 +621,18 @@ impl AddressSpace {
         virtual_address: VirtAddr,
         flags: u64,
     ) -> Result<(), AddressSpaceError> {
-        let _guard = self.state.lock();
-        let slot = self.leaf_slot(virtual_address)?;
-        self.update_leaf_flags(slot, virtual_address, flags);
+        {
+            let _guard = self.state.lock();
+            let slot = self.leaf_slot(virtual_address)?;
+            self.update_leaf_flags_no_flush(slot, flags);
+        }
+        self.flush_if_active(virtual_address);
         Ok(())
     }
 
-    // The caller holds self.state and obtained slot from leaf_slot.
-    fn update_leaf_flags(&self, slot: *mut u64, virtual_address: VirtAddr, flags: u64) {
+    // The caller holds self.state and obtained slot from leaf_slot, and must
+    // shoot down the TLB after releasing `self.state`.
+    fn update_leaf_flags_no_flush(&self, slot: *mut u64, flags: u64) {
         unsafe {
             let frame = PhysFrame(*slot & ADDRESS_MASK);
             let shared = frame::frame_refcount(frame).unwrap_or(1) > 1;
@@ -597,7 +646,6 @@ impl AddressSpace {
             let cache = *slot & (PWT | PCD | PAT_4K);
             *slot = frame.0 | flags | cache;
         }
-        self.flush_if_active(virtual_address);
     }
 
     /// The child's address space for `fork`: every user page refers to the
@@ -653,9 +701,10 @@ impl AddressSpace {
         })();
         drop(child_state);
         drop(state);
-        // Writable entries changed under live translations.
-        if current_root() == self.root {
-            flush_current();
+        // Writable entries changed under live translations across any active CPU.
+        let mask = self.flush_mask();
+        if mask != 0 {
+            crate::arch::x86_64::tlb::shootdown_all(mask);
         }
         mapped?;
         Ok(child)
@@ -675,8 +724,9 @@ impl AddressSpace {
         }
         let old = PhysFrame(entry & ADDRESS_MASK);
         let flags = (entry & !ADDRESS_MASK & !COPY_ON_WRITE) | WRITABLE;
-        if frame::frame_refcount(old).unwrap_or(1) <= 1 {
+        let freed_old = if frame::frame_refcount(old).unwrap_or(1) <= 1 {
             unsafe { *slot = old.0 | flags };
+            None
         } else {
             let Some(copy) = frame::alloc_frame() else {
                 return CowResolution::OutOfMemory;
@@ -696,10 +746,13 @@ impl AddressSpace {
             {
                 mapping.frame = copy;
             }
-            frame::free_frame(old);
-        }
+            Some(old)
+        };
         drop(state);
         self.flush_if_active(page);
+        if let Some(old_frame) = freed_old {
+            frame::free_frame(old_frame);
+        }
         CowResolution::Resolved
     }
 
@@ -1312,6 +1365,65 @@ fn init_pat() {
     PAT_ACTIVE.store(true, Ordering::Release);
 }
 
+/// Program the same `PAT_LAYOUT` on an Application Processor during SMP bring-up.
+#[allow(dead_code)]
+pub fn init_pat_on_ap() {
+    init_pat();
+}
+
+/// Build a temporary `< 4 GiB` 4-level page-table hierarchy for AP trampoline
+/// bring-up: copies the kernel upper half (`256..512`) from `PML4` and installs
+/// one 2 MiB RWX identity leaf covering `trampoline_phys` (below 1 MiB).
+///
+/// Necessary because UEFI may load the kernel `PML4` above 4 GiB, while the
+/// AP trampoline's 32-bit protected-mode `mov cr3, eax` requires a 32-bit root.
+#[cfg(feature = "smp")]
+pub fn build_ap_bootstrap_tables(trampoline_phys: u64) -> Option<(PhysFrame, [PhysFrame; 2])> {
+    let low_4g = frame::AllocationConstraints {
+        minimum: None,
+        maximum: Some(PhysAddr(1u64 << 32)),
+    };
+    let pml4_frame = frame::alloc_contiguous_in_range(frame::AllocationOrder::ZERO, low_4g).ok()?;
+    let pdpt_frame = match frame::alloc_contiguous_in_range(frame::AllocationOrder::ZERO, low_4g) {
+        Ok(f) => f,
+        Err(_) => {
+            frame::free_frame(pml4_frame);
+            return None;
+        }
+    };
+    let pd_frame = match frame::alloc_contiguous_in_range(frame::AllocationOrder::ZERO, low_4g) {
+        Ok(f) => f,
+        Err(_) => {
+            frame::free_frame(pdpt_frame);
+            frame::free_frame(pml4_frame);
+            return None;
+        }
+    };
+    unsafe {
+        let pml4 = &mut *table_ptr(pml4_frame);
+        let pdpt = &mut *table_ptr(pdpt_frame);
+        let pd = &mut *table_ptr(pd_frame);
+        pml4.0.fill(0);
+        pdpt.0.fill(0);
+        pd.0.fill(0);
+
+        // Copy shared kernel upper half (256..512) from the live kernel PML4.
+        let kernel_pml4 = &*table_ptr(page_table_frame());
+        pml4.0[layout::KERNEL_PML4_FIRST..512]
+            .copy_from_slice(&kernel_pml4.0[layout::KERNEL_PML4_FIRST..512]);
+
+        // Identity-map the single 2 MiB window covering `trampoline_phys`.
+        let aligned_2m = trampoline_phys & !(TWO_MIB - 1);
+        let pml4_idx = ((aligned_2m >> 39) & 0x1ff) as usize;
+        let pdpt_idx = ((aligned_2m >> 30) & 0x1ff) as usize;
+        let pd_idx = ((aligned_2m >> 21) & 0x1ff) as usize;
+        pml4.0[pml4_idx] = pdpt_frame.0 | PRESENT | WRITABLE;
+        pdpt.0[pdpt_idx] = pd_frame.0 | PRESENT | WRITABLE;
+        pd.0[pd_idx] = aligned_2m | PRESENT | WRITABLE | HUGE;
+    }
+    Some((pml4_frame, [pdpt_frame, pd_frame]))
+}
+
 /// The PAT MSR value the kernel programmed, or `None` without PAT support.
 pub fn pat_value() -> Option<u64> {
     PAT_ACTIVE
@@ -1427,14 +1539,16 @@ fn map_pages(start: u64, end: u64, direct: bool, flags: PageFlags) -> Result<(),
 fn map_pages_at(start: u64, end: u64, offset: u64, flags: PageFlags) -> Result<(), &'static str> {
     let mut physical = start;
     while physical < end {
-        unsafe {
+        let (result, flush) = unsafe {
             map_page_locked(
                 VirtAddr(physical.wrapping_add(offset)),
                 PhysAddr(physical),
                 flags,
                 Overwrite::Replace,
             )
-        }?;
+        };
+        perform_local_flush(flush);
+        result?;
         physical += PAGE_SIZE;
     }
     Ok(())
@@ -1473,7 +1587,10 @@ fn map_leaf(
     flags: PageFlags,
 ) -> Result<(), &'static str> {
     if size == PAGE_SIZE {
-        return unsafe { map_page_locked(virtual_address, physical, flags, Overwrite::Replace) };
+        let (result, flush) =
+            unsafe { map_page_locked(virtual_address, physical, flags, Overwrite::Replace) };
+        perform_local_flush(flush);
+        return result;
     }
     if !is_canonical(virtual_address.0) {
         return Err("physical range exceeds four-level canonical coverage");
@@ -1493,14 +1610,16 @@ fn map_leaf(
         // permissions, so fill it page by page instead.
         let mut offset = 0;
         while offset < size {
-            unsafe {
+            let (result, flush) = unsafe {
                 map_page_locked(
                     VirtAddr(virtual_address.0 + offset),
                     PhysAddr(physical.0 + offset),
                     flags,
                     Overwrite::Replace,
                 )
-            }?;
+            };
+            perform_local_flush(flush);
+            result?;
             offset += PAGE_SIZE;
         }
         return Ok(());
@@ -1536,6 +1655,33 @@ enum Overwrite {
     Replace,
 }
 
+#[derive(Clone, Copy)]
+enum KernelTlbFlush {
+    None,
+    Page(VirtAddr),
+    All,
+}
+
+fn perform_local_flush(flush: KernelTlbFlush) {
+    match flush {
+        KernelTlbFlush::None => {}
+        KernelTlbFlush::Page(va) => invalidate_page(va),
+        KernelTlbFlush::All => flush_current(),
+    }
+}
+
+fn perform_kernel_flush(flush: KernelTlbFlush) {
+    if !ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
+    let mask = crate::arch::x86_64::percpu::online_mask();
+    match flush {
+        KernelTlbFlush::None => {}
+        KernelTlbFlush::Page(va) => crate::arch::x86_64::tlb::shootdown_page(mask, va),
+        KernelTlbFlush::All => crate::arch::x86_64::tlb::shootdown_all(mask),
+    }
+}
+
 /// Map one kernel-owned 4 KiB page in the shared kernel tables. An identical
 /// existing mapping is accepted; a different one is an error, so accidental
 /// double-mappings surface instead of silently retargeting a page.
@@ -1544,8 +1690,12 @@ pub fn map_page(
     physical: PhysAddr,
     flags: PageFlags,
 ) -> Result<(), &'static str> {
-    let _guard = KERNEL_MAP_LOCK.lock();
-    unsafe { map_page_locked(virtual_address, physical, flags, Overwrite::Reject) }
+    let (result, flush) = {
+        let _guard = KERNEL_MAP_LOCK.lock();
+        unsafe { map_page_locked(virtual_address, physical, flags, Overwrite::Reject) }
+    };
+    perform_kernel_flush(flush);
+    result
 }
 
 /// Like [`map_page`], but deliberately replaces an existing translation.
@@ -1554,8 +1704,12 @@ pub fn remap_page(
     physical: PhysAddr,
     flags: PageFlags,
 ) -> Result<(), &'static str> {
-    let _guard = KERNEL_MAP_LOCK.lock();
-    unsafe { map_page_locked(virtual_address, physical, flags, Overwrite::Replace) }
+    let (result, flush) = {
+        let _guard = KERNEL_MAP_LOCK.lock();
+        unsafe { map_page_locked(virtual_address, physical, flags, Overwrite::Replace) }
+    };
+    perform_kernel_flush(flush);
+    result
 }
 
 const fn table_indices(virtual_address: u64) -> [usize; 4] {
@@ -1572,18 +1726,22 @@ const fn is_canonical(virtual_address: u64) -> bool {
 }
 
 /// # Safety
-/// The caller must hold `KERNEL_MAP_LOCK`.
+/// The caller must hold `KERNEL_MAP_LOCK`, and must perform the returned
+/// [`KernelTlbFlush`] after releasing `KERNEL_MAP_LOCK`.
 unsafe fn map_page_locked(
     virtual_address: VirtAddr,
     physical: PhysAddr,
     flags: PageFlags,
     mode: Overwrite,
-) -> Result<(), &'static str> {
+) -> (Result<(), &'static str>, KernelTlbFlush) {
     if virtual_address.0 & (PAGE_SIZE - 1) != 0 || physical.0 & (PAGE_SIZE - 1) != 0 {
-        return Err("unaligned page mapping");
+        return (Err("unaligned page mapping"), KernelTlbFlush::None);
     }
     if !is_canonical(virtual_address.0) {
-        return Err("address outside canonical paging coverage");
+        return (
+            Err("address outside canonical paging coverage"),
+            KernelTlbFlush::None,
+        );
     }
     debug_assert!(
         physical.0 < 1 << 52,
@@ -1592,7 +1750,10 @@ unsafe fn map_page_locked(
     );
     let [pml4_index, pdpt_index, pd_index, pt_index] = table_indices(virtual_address.0);
     if pml4_index < layout::KERNEL_PML4_FIRST && LOWER_HALF_DROPPED.load(Ordering::Acquire) {
-        return Err("lower half is reserved for user address spaces");
+        return (
+            Err("lower half is reserved for user address spaces"),
+            KernelTlbFlush::None,
+        );
     }
     let mut split = false;
     unsafe {
@@ -1603,13 +1764,16 @@ unsafe fn map_page_locked(
                 || root.0[pml4_index] & PRESENT != 0,
             "kernel PML4 slot {pml4_index} created after the kernel half was frozen"
         );
-        let pdpt =
-            child(table_ptr(page_table_frame()), pml4_index).ok_or("out of page-table frames")?;
+        let Some(pdpt) = child(table_ptr(page_table_frame()), pml4_index) else {
+            return (Err("out of page-table frames"), KernelTlbFlush::None);
+        };
         if pdpt.0[pdpt_index] & HUGE != 0 {
             let old_entry = pdpt.0[pdpt_index];
             let old = extract_1g_address(old_entry);
             let inherited = inherited_leaf_flags(old_entry, false);
-            let pd_frame = alloc_table().ok_or("out of page-table frames")?;
+            let Some(pd_frame) = alloc_table() else {
+                return (Err("out of page-table frames"), KernelTlbFlush::None);
+            };
             let pd = &mut *table_ptr(pd_frame);
             for i in 0..512 {
                 pd.0[i] = (old + i as u64 * TWO_MIB) | inherited | HUGE;
@@ -1617,13 +1781,31 @@ unsafe fn map_page_locked(
             pdpt.0[pdpt_index] = pd_frame.0 | PRESENT | WRITABLE;
             split = true;
         }
-        let pd = child(pdpt as *mut PageTable, pdpt_index).ok_or("out of page-table frames")?;
+        let Some(pd) = child(pdpt as *mut PageTable, pdpt_index) else {
+            return (
+                Err("out of page-table frames"),
+                if split {
+                    KernelTlbFlush::All
+                } else {
+                    KernelTlbFlush::None
+                },
+            );
+        };
         if pd.0[pd_index] & HUGE != 0 {
             let old_entry = pd.0[pd_index];
             let old = extract_2m_address(old_entry);
             // PAT occupies bit 12 in a 2 MiB leaf and bit 7 in a 4 KiB leaf.
             let inherited = inherited_leaf_flags(old_entry, true);
-            let pt_frame = alloc_table().ok_or("out of page-table frames")?;
+            let Some(pt_frame) = alloc_table() else {
+                return (
+                    Err("out of page-table frames"),
+                    if split {
+                        KernelTlbFlush::All
+                    } else {
+                        KernelTlbFlush::None
+                    },
+                );
+            };
             let pt = &mut *table_ptr(pt_frame);
             for i in 0..512 {
                 pt.0[i] = (old + i as u64 * PAGE_SIZE) | inherited;
@@ -1631,26 +1813,40 @@ unsafe fn map_page_locked(
             pd.0[pd_index] = pt_frame.0 | PRESENT | WRITABLE;
             split = true;
         }
-        let pt = child(pd as *mut PageTable, pd_index).ok_or("out of page-table frames")?;
+        let Some(pt) = child(pd as *mut PageTable, pd_index) else {
+            return (
+                Err("out of page-table frames"),
+                if split {
+                    KernelTlbFlush::All
+                } else {
+                    KernelTlbFlush::None
+                },
+            );
+        };
         let old = pt.0[pt_index];
         let new = physical.0 | flags.0;
         if old & PRESENT != 0 && old != new && mode == Overwrite::Reject {
-            if split {
-                flush_current();
-            }
-            return Err("page already mapped");
+            return (
+                Err("page already mapped"),
+                if split {
+                    KernelTlbFlush::All
+                } else {
+                    KernelTlbFlush::None
+                },
+            );
         }
         pt.0[pt_index] = new;
-        // A split changes the page size backing this range; the CPU may hold
-        // either size until flushed, so drop everything. Splits only happen at
-        // boot and for MMIO, where a full flush is cheap.
-        if split {
-            flush_current();
+        // A split changes the page size backing this range; CPUs may hold
+        // either size until flushed, so broadcast a full flush.
+        let flush = if split {
+            KernelTlbFlush::All
         } else if old & PRESENT != 0 && old != new {
-            invalidate_page(virtual_address);
-        }
+            KernelTlbFlush::Page(virtual_address)
+        } else {
+            KernelTlbFlush::None
+        };
+        (Ok(()), flush)
     }
-    Ok(())
 }
 
 /// Remove a kernel page from the shared kernel tables and return its frame.
@@ -1660,21 +1856,24 @@ pub fn unmap_page(virtual_address: VirtAddr) -> Result<PhysAddr, &'static str> {
         return Err("invalid kernel page address");
     }
     let [pml4_index, pdpt_index, pd_index, pt_index] = table_indices(virtual_address.0);
-    let _guard = KERNEL_MAP_LOCK.lock();
-    unsafe {
-        let pml4 = &mut *table_ptr(page_table_frame());
-        let pdpt = table_from_entry(pml4.0[pml4_index]).map_err(|_| "page not mapped")?;
-        let pd = table_from_entry(pdpt.0[pdpt_index]).map_err(|_| "page not mapped")?;
-        let pt = table_from_entry(pd.0[pd_index]).map_err(|_| "page not mapped")?;
-        let slot = &mut (*(pt as *const PageTable as *mut PageTable)).0[pt_index];
-        if *slot & PRESENT == 0 || *slot & HUGE != 0 {
-            return Err("page not mapped");
+    let physical = {
+        let _guard = KERNEL_MAP_LOCK.lock();
+        unsafe {
+            let pml4 = &mut *table_ptr(page_table_frame());
+            let pdpt = table_from_entry(pml4.0[pml4_index]).map_err(|_| "page not mapped")?;
+            let pd = table_from_entry(pdpt.0[pdpt_index]).map_err(|_| "page not mapped")?;
+            let pt = table_from_entry(pd.0[pd_index]).map_err(|_| "page not mapped")?;
+            let slot = &mut (*(pt as *const PageTable as *mut PageTable)).0[pt_index];
+            if *slot & PRESENT == 0 || *slot & HUGE != 0 {
+                return Err("page not mapped");
+            }
+            let physical = PhysAddr(*slot & PHYS_MASK_4K);
+            *slot = 0;
+            physical
         }
-        let physical = PhysAddr(*slot & PHYS_MASK_4K);
-        *slot = 0;
-        invalidate_page(virtual_address);
-        Ok(physical)
-    }
+    };
+    perform_kernel_flush(KernelTlbFlush::Page(virtual_address));
+    Ok(physical)
 }
 
 pub fn activate() {

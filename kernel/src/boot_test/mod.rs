@@ -9,6 +9,7 @@
 mod dma_msi;
 mod iommu;
 mod pci;
+mod smp;
 mod user;
 
 use crate::arch::x86_64::{cpu, interrupt_controller, qemu};
@@ -43,6 +44,7 @@ pub fn run() -> ! {
     let wait_passed = wait_event_test();
     let idle_passed = idle_test();
     let scheduler_passed = scheduler_test();
+    let smp_passed = smp::smp_test();
     let passed = mm_passed
         && irq_passed
         && breakpoint_passed
@@ -61,9 +63,10 @@ pub fn run() -> ! {
         && user_memory_passed
         && wait_passed
         && idle_passed
-        && scheduler_passed;
+        && scheduler_passed
+        && smp_passed;
     serial_println!(
-        "boot-test: memory={} irq-locks={} breakpoint={} cache={} klog={} fs={} pci={} dma-msi={} iommu={} gdt-tss={} fpu={} process-space={} uaccess={} syscalls={} exec-prepare={} user-memory={} wait-event={} idle={} scheduler={} -> {}",
+        "boot-test: memory={} irq-locks={} breakpoint={} cache={} klog={} fs={} pci={} dma-msi={} iommu={} gdt-tss={} fpu={} process-space={} uaccess={} syscalls={} exec-prepare={} user-memory={} wait-event={} idle={} scheduler={} smp={} -> {}",
         verdict(mm_passed),
         verdict(irq_passed),
         verdict(breakpoint_passed),
@@ -83,6 +86,7 @@ pub fn run() -> ! {
         verdict(wait_passed),
         verdict(idle_passed),
         verdict(scheduler_passed),
+        verdict(smp_passed),
         verdict(passed)
     );
     qemu::exit(passed)

@@ -13,12 +13,16 @@
 //! are read with one atomic load, so the interrupt path takes no lock.
 //! An interrupt on a vector nobody owns is counted as stray.
 
-use super::idt::InterruptStackFrame;
 use crate::sync::IrqSpinMutex;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 pub const FIRST: u8 = 0x40;
 pub const COUNT: usize = 32;
+
+/// Dedicated SMP IPI vectors (above MSI range `0x40..0x60`, below spurious `0xFF`).
+pub const IPI_RESCHEDULE: u8 = 0xF0;
+pub const IPI_TLB_SHOOTDOWN: u8 = 0xF1;
+pub const IPI_PANIC_HALT: u8 = 0xFE;
 
 /// An interrupt handler; it gets the vector it was registered for.
 pub type Handler = fn(u8);
@@ -90,9 +94,12 @@ pub fn proc_text() -> alloc::vec::Vec<u8> {
     text.into_bytes()
 }
 
-fn dispatch(index: usize) {
+pub(super) fn dispatch(vector: u8) {
+    let Some(index) = index_of(vector) else {
+        STRAY.fetch_add(1, Ordering::Relaxed);
+        return;
+    };
     let _irq = super::irq::enter();
-    let vector = FIRST + index as u8;
     match HANDLERS[index].load(Ordering::Acquire) {
         0 => {
             STRAY.fetch_add(1, Ordering::Relaxed);
@@ -106,16 +113,9 @@ fn dispatch(index: usize) {
     super::interrupt_controller::notify_end_of_interrupt(vector);
 }
 
-macro_rules! stubs {
-    ($($index:literal)*) => {
-        /// The IDT entry for each vector, in order.
-        pub static STUBS: [extern "x86-interrupt" fn(InterruptStackFrame); COUNT] = [$({
-            extern "x86-interrupt" fn stub(_frame: InterruptStackFrame) {
-                dispatch($index);
-            }
-            stub
-        }),*];
-    };
+unsafe extern "C" {
+    /// Assembly stub addresses for vectors `FIRST..FIRST + COUNT` (`0x40..=0x5F`),
+    /// defined in `context/interrupt.asm` with uniform `swapgs` handling.
+    #[link_name = "saeos_msi_stub_table"]
+    pub static STUBS: [u64; COUNT];
 }
-
-stubs!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31);

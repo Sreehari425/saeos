@@ -51,7 +51,7 @@ DEBUG_RUNNER = $(if $(DEBUG_SSH),bash ./scripts/run-qemu-ssh.sh)
 DEBUG_CPU = $(if $(DEBUG_SSH),$(if $(filter -cpu,$(QEMU_ARGS)),,-cpu $(if $(filter true,$(KVM)),host,max)))
 
 # Fixed feature sets for the automated QEMU tests, independent of .config.
-TEST_FEATURES := serial,apic,apic-timer,pit,tsc,keyboard,ac97,hda,bochs-vbe,procfs,kernel-shell,iommu
+TEST_FEATURES := serial,apic,apic-timer,pit,tsc,keyboard,ac97,hda,bochs-vbe,procfs,kernel-shell,iommu,smp
 # The fewest features a kernel builds with (configs/tinyconfig.toml).
 TINY_FEATURES := serial,vga-text
 BIOS_TEST_FEATURES := $(TEST_FEATURES),vga-text
@@ -76,7 +76,7 @@ UEFI_TEST_IMAGE := ./scripts/runner-uefi-x86_64.sh target/$(UEFI_TARGET)/debug/$
 .PHONY: fb-multi-test modeset-test gpu-modeset-test virtio-gpu-virgl-test
 .PHONY: dev-gpu dev-gpu-bios
 .PHONY: authors
-.PHONY: headers_check headers_install clean distclean mrproper nix-gc fmt-check clippy host-test kani kani-mapping kani-buddy verus-check lean-check verify mm-test miri mm-stress mm-stress-uefi mm-guard-test fault-test panic-lock-test boot-test iommu-test user-test sound-test fb-test virtio-gpu-test badapple-test badapple-data iso iso-test test help
+.PHONY: headers_check headers_install clean distclean mrproper nix-gc fmt-check clippy host-test kani kani-mapping kani-buddy verus-check lean-check verify mm-test miri mm-stress mm-stress-uefi mm-guard-test fault-test panic-lock-test boot-test iommu-test smp-test user-test sound-test fb-test virtio-gpu-test badapple-test badapple-data iso iso-test test help
 
 all: bios
 
@@ -272,6 +272,25 @@ iommu-test: initramfs-test
 	CMDLINE='$(TEST_CMDLINE) saeos.test.pci=q35 saeos.iommu.intremap=off saeos.test.iommu=intel-vtd saeos.test.iommu.intremap=off saeos.test.iommu.x2apic=off' $(IOMMU_RUN) $(UEFI_TEST_IMAGE) -m $(TEST_MEM) $(IOMMU_VTD_DEVICES)
 	CMDLINE='$(TEST_CMDLINE) saeos.test.pci=q35 saeos.iommu=passthrough saeos.test.iommu=passthrough saeos.test.iommu.intremap=on saeos.test.iommu.x2apic=on' $(IOMMU_RUN) $(UEFI_TEST_IMAGE) -m $(TEST_MEM) $(IOMMU_VTD_DEVICES)
 	CMDLINE='$(TEST_CMDLINE) saeos.test.pci=q35 saeos.iommu=off saeos.test.iommu=off saeos.test.iommu.intremap=off saeos.test.iommu.x2apic=off' $(IOMMU_RUN) $(UEFI_TEST_IMAGE) -m $(TEST_MEM) $(IOMMU_AMD_DEVICES)
+
+# Symmetric Multiprocessing (SMP) tests across BIOS and UEFI: 4-CPU bring-up,
+# parallel task execution, cross-CPU WaitQueue wakeups, synchronous TLB
+# shootdowns, x2APIC + Intel VT-d / AMD-Vi under -smp 4, saeos.smp=off,
+# saeos.smp.maxcpus=2, and Ring 3 usertest on 4 CPUs.
+smp-test: initramfs-test
+	cargo build -p $(KERNEL) --target $(BIOS_TARGET) --features $(BIOS_TEST_FEATURES),boot-test
+	CMDLINE='$(TEST_CMDLINE) saeos.test.smp=4' $(IOMMU_RUN) $(BIOS_TEST_IMAGE) -m $(TEST_MEM) -smp 4 $(PCI_TEST_DEVICES)
+	CMDLINE='$(TEST_CMDLINE) saeos.smp=off saeos.test.smp=1' $(IOMMU_RUN) $(BIOS_TEST_IMAGE) -m 512M -smp 4 $(PCI_TEST_DEVICES)
+	CMDLINE='$(TEST_CMDLINE) saeos.smp.maxcpus=2 saeos.test.smp=2' $(IOMMU_RUN) $(BIOS_TEST_IMAGE) -m 512M -smp 4 $(PCI_TEST_DEVICES)
+	CMDLINE='$(TEST_CMDLINE) saeos.test.pci=q35 saeos.test.iommu=intel-vtd saeos.test.iommu.intremap=on saeos.test.iommu.x2apic=on saeos.test.smp=4' $(IOMMU_RUN) $(BIOS_TEST_IMAGE) -m 6G -smp 4 $(IOMMU_VTD_DEVICES)
+	CMDLINE='$(TEST_CMDLINE) saeos.test.pci=q35 saeos.test.iommu=amd-vi saeos.test.iommu.intremap=on saeos.test.iommu.x2apic=on saeos.test.smp=4' $(IOMMU_RUN) $(BIOS_TEST_IMAGE) -m 6G -smp 4 $(IOMMU_AMD_DEVICES)
+	cargo build -p $(KERNEL) --target $(BIOS_TARGET) --features $(BIOS_TEST_FEATURES),user-test
+	CMDLINE='init=/test/bin/usertest' QEMU_TEST_EXPECT="$$(printf 'usertest: direction flag kept across interrupts\nusertest: PASS\nuser-mode preemptions: [1-9]')" $(USER_TEST_RUN) $(BIOS_TEST_IMAGE) -m 2G -smp 4
+	cargo build -p $(KERNEL) --target $(UEFI_TARGET) --features $(UEFI_TEST_FEATURES),boot-test
+	CMDLINE='$(TEST_CMDLINE) saeos.test.smp=4' $(IOMMU_RUN) $(UEFI_TEST_IMAGE) -m $(TEST_MEM) -smp 4 $(PCI_TEST_DEVICES)
+	CMDLINE='$(TEST_CMDLINE) saeos.test.pci=q35 saeos.test.iommu=intel-vtd saeos.test.iommu.intremap=on saeos.test.iommu.x2apic=on saeos.test.smp=4' $(IOMMU_RUN) $(UEFI_TEST_IMAGE) -m 6G -smp 4 $(IOMMU_VTD_DEVICES)
+	cargo build -p $(KERNEL) --target $(UEFI_TARGET) --features $(UEFI_TEST_FEATURES),user-test
+	CMDLINE='init=/test/bin/usertest' QEMU_TEST_EXPECT="$$(printf 'usertest: direction flag kept across interrupts\nusertest: PASS\nuser-mode preemptions: [1-9]')" $(USER_TEST_RUN) $(UEFI_TEST_IMAGE) -m 2G -smp 4
 
 mm-stress: initramfs-test
 	cargo build -p $(KERNEL) --target $(BIOS_TARGET) --features $(BIOS_TEST_FEATURES),boot-test,mm-stress,mm-allocator-stats,paging-debug
@@ -731,23 +750,26 @@ authors:
 help:
 	@echo "SaeOS build targets:"
 	@echo "  all bios uefi asm asm-bios asm-uefi run run-uefi run-debug run-uefi-debug check"
-	@printf '%s\n' '  Launch the debug build in QEMU with a USB mouse' \
-	    "    make run-debug QEMU_ARGS='-device qemu-xhci,id=xhci -device usb-mouse,bus=xhci.0,usb_version=1'"
+	@printf '%s\n' '  Launch the debug build in QEMU with SMP and a USB mouse' \
+	    "    make run-debug QEMU_ARGS='-smp 4 -device qemu-xhci,id=xhci -device usb-mouse,bus=xhci.0,usb_version=1'"
 	@echo "  dev-gpu (UEFI) and dev-gpu-bios start a root shell with 2D, VirGL, and console displays"
 	@echo "    Run modetest --list-gpus to inspect GPU outputs or fbtest --device /dev/fb1 to draw. Override GPU_DISPLAY to select the host frontend."
-	@printf '%s\n' '  UEFI example with VirtIO graphics, DHCP networking, and AC97 audio' \
-	    '    make run-uefi KVM=false RUN_MEM=16G CMDLINE="loglevel=debug" \' \
-	    '      QEMU_ARGS="-cpu max -nic user,model=e1000 -display gtk \' \
+	@printf '%s\n' '  UEFI example with SMP, VirtIO graphics, DHCP networking, and AC97 audio' \
+	    '    make run-uefi-debug RUN_MEM=2G CMDLINE="loglevel=info" \' \
+	    '      QEMU_ARGS="-smp 4 -cpu host -nic user,model=e1000 -display gtk \' \
 	    '        $(VIRTIO_GPU)" \' \
 	    '      SOUND=pipewire SOUND_CARD=ac97' \
-	    '    Enable Drivers -> VirtIO GPU 2D in make menuconfig.' \
-	    '    Run fbtest in SaeOS and select the VirtIO output from the QEMU View menu.' \
-	    '    With KVM and host RDRAND, use KVM=true and -cpu host.'
+	    '    Enable Drivers -> VirtIO GPU 2D in make menuconfig (use KVM=false and -cpu max without /dev/kvm).' \
+	    '    fbtest and badapple draw to /dev/fb0 (the VirtIO scanout: switch to it from the QEMU View menu,' \
+	    '    or pass CMDLINE="saeos.fb=boot" to draw on the main VGA/GOP window). Run make badapple-data first for badapple.'
+	@printf '%s\n' '  IOMMU + SMP example (Intel VT-d with x2APIC Interrupt Remapping on Q35)' \
+	    '    make run-debug RUN_MEM=2G QEMU_ARGS="-smp 4 -cpu max -machine q35,kernel-irqchip=split -device intel-iommu,intremap=on,eim=on"'
 	@echo "  userspace initramfs initramfs-test (from initramfs.toml)"
+	@echo "  badapple-data (convert Bad Apple video into initramfs/badapple/ for /bin/badapple)"
 	@echo "  prep-sshd sets the SaeOS development password; run-sshd starts QEMU with host SSH"
 	@echo "  iso: target/saeos.iso for BIOS and UEFI, CD or USB stick (CMDLINE built in)"
 	@echo "  menuconfig defconfig tinyconfig olddefconfig savedefconfig"
-	@echo "  test boot-test iommu-test user-test net-test net-peer-test tcp-test ssh-test rng-test usb-keyboard-test sound-test fb-test virtio-gpu-test badapple-test iso-test usb-keyboard-iso host-test miri mm-stress mm-stress-uefi mm-guard-test fault-test panic-lock-test"
+	@echo "  test boot-test iommu-test smp-test user-test net-test net-peer-test tcp-test ssh-test rng-test usb-keyboard-test sound-test fb-test virtio-gpu-test badapple-test iso-test usb-keyboard-iso host-test miri mm-stress mm-stress-uefi mm-guard-test fault-test panic-lock-test"
 	@echo "  fb-multi-test modeset-test gpu-modeset-test virtio-gpu-virgl-test (the VirGL test needs a QEMU OpenGL display backend)"
 	@echo "  kani-mapping kani-buddy (bounded Kani checks of production MM code)"
 	@echo "  verify (Kani + Lean + Verus, 8 GiB cap; override with VERIFY_MEMORY_MAX)"

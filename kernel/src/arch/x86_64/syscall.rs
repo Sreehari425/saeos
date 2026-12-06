@@ -15,13 +15,13 @@
 //! `iretq`: unlike `sysretq` it is safe for any saved RIP (no
 //! non-canonical-RCX hazard); a `sysretq` fast path can come later.
 //!
-//! Single CPU: the user stack pointer is parked in one static slot while
-//! interrupts are off, so no `swapgs`/per-CPU data is needed. SMP will need
-//! a per-CPU area reached through GS.
+//! Per-CPU `IA32_GS_BASE` holds the [`super::percpu::PerCpu`] block while in
+//! Ring 0 (`swapgs` swaps it with user GS on every Ring 3 ↔ Ring 0 transition).
 
 use super::cpu::{cli, rdmsr, wrmsr};
 use super::gdt::{KERNEL_CODE, KERNEL_DATA, USER_CODE, USER_DATA};
-use core::sync::atomic::{AtomicU64, Ordering};
+use super::percpu;
+use core::sync::atomic::Ordering;
 
 const EFER: u32 = 0xc000_0080;
 const STAR: u32 = 0xc000_0081;
@@ -32,12 +32,6 @@ const EFER_SCE: u64 = 1 << 0;
 /// RFLAGS bits cleared on `syscall` entry: trap, interrupts, direction, and
 /// alignment check (so SMAP is enforced inside the kernel).
 const ENTRY_CLEARED_FLAGS: u64 = (1 << 8) | (1 << 9) | (1 << 10) | (1 << 18);
-
-/// The user RSP while the entry stub switches stacks (interrupts are off).
-static USER_RSP_SCRATCH: AtomicU64 = AtomicU64::new(0);
-/// Top of the current task's kernel stack; mirrors TSS.rsp0
-/// (`gdt::set_kernel_stack` writes both).
-pub static KERNEL_STACK_TOP: AtomicU64 = AtomicU64::new(0);
 
 /// Saved user registers, in push order reversed (r15 first), then the
 /// `iretq` frame. Identical to the timer interrupt's saved frame.
@@ -94,10 +88,11 @@ impl UserFrame {
 core::arch::global_asm!(
     ".global saeos_syscall_entry",
     "saeos_syscall_entry:",
-    "    mov [rip + {scratch}], rsp",
-    "    mov rsp, [rip + {kstack}]",
+    "    swapgs",
+    "    mov gs:[16], rsp",
+    "    mov rsp, gs:[8]",
     "    push {user_data}",
-    "    push qword ptr [rip + {scratch}]",
+    "    push qword ptr gs:[16]",
     "    push r11",
     "    push {user_code}",
     "    push rcx",
@@ -136,6 +131,7 @@ core::arch::global_asm!(
     "    pop rcx",
     "    pop rbx",
     "    pop rax",
+    "    swapgs",
     "    iretq",
     // rdi = entry, rsi = user stack pointer. Enter ring 3 with every
     // general-purpose register zeroed, so nothing from the kernel leaks.
@@ -162,9 +158,8 @@ core::arch::global_asm!(
     "    xor r13d, r13d",
     "    xor r14d, r14d",
     "    xor r15d, r15d",
+    "    swapgs",
     "    iretq",
-    scratch = sym USER_RSP_SCRATCH,
-    kstack = sym KERNEL_STACK_TOP,
     rust = sym saeos_syscall_rust,
     user_data = const USER_DATA as u64,
     user_code = const USER_CODE as u64,
@@ -228,7 +223,7 @@ pub const fn from_user(code_segment: u64) -> bool {
 }
 
 /// Read by the scheduler self-check: the stub reads the stack top from
-/// here, so it must always equal TSS.rsp0.
+/// here (`gs:[8]`), so it must always equal TSS.rsp0.
 pub fn kernel_stack_top() -> u64 {
-    KERNEL_STACK_TOP.load(Ordering::Relaxed)
+    percpu::current().kernel_stack_top.load(Ordering::Relaxed)
 }

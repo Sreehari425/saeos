@@ -8,22 +8,41 @@
 //! again, so stealing them is safe, and at worst the screen shows a
 //! half-updated line.
 
-use crate::arch::x86_64::{cpu, qemu};
+use crate::arch::x86_64::{cpu, percpu, qemu};
 use core::fmt;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 static PANICKING: AtomicBool = AtomicBool::new(false);
+static PANIC_CPU: AtomicUsize = AtomicUsize::new(usize::MAX);
 
 /// Whether the system is in the fatal path; print paths then ignore locks.
 pub fn panicking() -> bool {
     PANICKING.load(Ordering::Acquire)
 }
 
+/// Whether the calling CPU is the one that initiated the fatal path.
+pub fn is_panic_cpu() -> bool {
+    PANIC_CPU.load(Ordering::Acquire) == percpu::cpu_index()
+}
+
 /// Enter the fatal path with interrupts off. Returns false if the system was
 /// already panicking (a fault inside the fatal path itself).
 pub fn begin() -> bool {
     cpu::cli();
-    !PANICKING.swap(true, Ordering::AcqRel)
+    let first = !PANICKING.swap(true, Ordering::AcqRel);
+    if first {
+        PANIC_CPU.store(percpu::cpu_index(), Ordering::Release);
+        #[cfg(feature = "smp")]
+        if percpu::online_count() > 1 {
+            crate::arch::x86_64::apic::lapic::send_fixed_ipi_others(
+                crate::arch::x86_64::vectors::IPI_PANIC_HALT,
+            );
+            for _ in 0..500_000 {
+                core::hint::spin_loop();
+            }
+        }
+    }
+    first
 }
 
 /// Report a fatal condition on every console and stop. `passed` is the QEMU

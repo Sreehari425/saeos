@@ -9,18 +9,20 @@ use std::thread;
 /// `kernel/src/mm/mod.rs`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Rank {
+    /// `WaitQueue` mutex: taken before `SCHEDULER` in `wait_event`/`wake_*`.
+    WaitQueue = 0,
     /// `SCHEDULER` / `PROCESSES`: may be held across heap growth, so memory
     /// management must never take them.
-    Scheduler = 0,
+    Scheduler = 1,
     /// `AddressSpace.state`.
-    AddressSpace = 1,
+    AddressSpace = 2,
     /// The small-object heap.
-    Heap = 2,
+    Heap = 3,
     /// `KERNEL_MAP_LOCK`, serializing the shared kernel page tables.
-    KernelMap = 3,
-    PhysicalAllocator = 4,
+    KernelMap = 4,
+    PhysicalAllocator = 5,
     /// Page-heap and stack-arena bitmaps: leaves, released before mapping.
-    Arena = 5,
+    Arena = 6,
 }
 
 #[derive(Default)]
@@ -64,6 +66,8 @@ fn kernel_lock_paths_follow_the_documented_order() {
     let model = LockOrderModel::default();
     // Paths the kernel actually takes.
     for path in [
+        // WaitQueue -> Scheduler (wait_event / wake_one / wake_all)
+        &[WaitQueue, Scheduler][..],
         // AddressSpace::map -> alloc_table
         &[AddressSpace, PhysicalAllocator][..],
         // AddressSpace::map_owned reserves Vec capacity under its lock.
@@ -79,7 +83,8 @@ fn kernel_lock_paths_follow_the_documented_order() {
     }
     // Inversions that would deadlock against the paths above.
     for path in [
-        &[PhysicalAllocator, KernelMap][..],
+        &[Scheduler, WaitQueue][..],
+        &[PhysicalAllocator, KernelMap],
         &[KernelMap, AddressSpace],
         &[Heap, AddressSpace],
         &[PhysicalAllocator, Scheduler],

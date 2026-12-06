@@ -3,6 +3,7 @@ use super::{
     ResumeKind, StackStorage, SwitchTarget, TaskEntry, TaskId, TaskState, VirtualTime,
     VoluntaryContext,
 };
+use core::sync::atomic::AtomicBool;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SchedulerError {
@@ -71,6 +72,12 @@ pub struct TaskControlBlock {
     pub fpu: FpuState,
     /// User thread-pointer register (FS base, set with `arch_prctl`).
     pub fs_base: u64,
+    /// True while a CPU is actively executing on this task's kernel stack.
+    /// Set under `SCHEDULER.lock()` when dispatched and cleared by assembly
+    /// `finish_task_switch` immediately after `mov rsp, next_rsp`.
+    pub on_cpu: AtomicBool,
+    /// Last logical CPU index that ran this task.
+    pub last_cpu: usize,
 }
 
 impl TaskControlBlock {
@@ -96,7 +103,16 @@ impl TaskControlBlock {
             name,
             fpu: FpuState::INITIAL,
             fs_base: 0,
+            on_cpu: AtomicBool::new(false),
+            last_cpu: 0,
         }
+    }
+
+    /// Pointer to this task's `on_cpu` flag, stored in `PerCpu.pending_on_cpu_release`
+    /// (`gs:[24]`) so assembly `finish_task_switch` can clear it after switching stacks.
+    #[inline]
+    pub fn on_cpu_ptr(&self) -> *const AtomicBool {
+        &self.on_cpu as *const AtomicBool
     }
 
     /// What the CPU must load to run this task (see [`SwitchTarget`]).

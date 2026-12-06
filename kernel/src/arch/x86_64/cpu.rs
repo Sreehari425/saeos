@@ -320,6 +320,8 @@ pub fn has_invariant_tsc() -> bool {
 }
 
 const IA32_FS_BASE: u32 = 0xc000_0100;
+const IA32_GS_BASE: u32 = 0xc000_0101;
+const IA32_KERNEL_GS_BASE: u32 = 0xc000_0102;
 
 /// The FS segment base (the user thread pointer). The kernel itself never
 /// uses FS, so this is only ever a user value.
@@ -329,4 +331,24 @@ pub fn set_fs_base(base: u64) {
 
 pub fn fs_base() -> u64 {
     unsafe { rdmsr(IA32_FS_BASE) }
+}
+
+/// Active GS segment base (`IA32_GS_BASE`). In Ring 0 this always points to
+/// the current CPU's [`super::percpu::PerCpu`] block.
+pub fn set_gs_base(base: u64) {
+    unsafe { wrmsr(IA32_GS_BASE, base) };
+}
+
+pub fn gs_base() -> u64 {
+    unsafe { rdmsr(IA32_GS_BASE) }
+}
+
+/// Shadow GS segment base swapped with `IA32_GS_BASE` on `swapgs`
+/// (`IA32_KERNEL_GS_BASE`). Holds the user GS base while in Ring 0.
+pub fn set_kernel_gs_base(base: u64) {
+    unsafe { wrmsr(IA32_KERNEL_GS_BASE, base) };
+}
+
+pub fn kernel_gs_base() -> u64 {
+    unsafe { rdmsr(IA32_KERNEL_GS_BASE) }
 }

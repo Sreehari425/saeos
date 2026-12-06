@@ -6,9 +6,16 @@
 const RSDP_SIGNATURE: &[u8; 8] = b"RSD PTR ";
 const MAX_IOAPICS: usize = 8;
 const MAX_OVERRIDES: usize = 16;
+const MAX_CPUS: usize = super::percpu::MAX_CPUS;
 
 const ACPI2_GUID: super::uefi::proto::EfiGuid = super::uefi::proto::EFI_ACPI_20_TABLE_GUID;
 const ACPI1_GUID: super::uefi::proto::EfiGuid = super::uefi::proto::EFI_ACPI_TABLE_GUID;
+
+#[derive(Debug, Clone, Copy)]
+pub struct CpuInfo {
+    pub acpi_uid: u32,
+    pub apic_id: u32,
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct IoApicInfo {
@@ -27,6 +34,8 @@ pub struct InterruptOverride {
 #[derive(Debug, Clone, Copy)]
 pub struct InterruptTopology {
     pub lapic_address: u64,
+    pub cpus: [CpuInfo; MAX_CPUS],
+    pub cpu_count: usize,
     pub ioapics: [IoApicInfo; MAX_IOAPICS],
     pub ioapic_count: usize,
     pub overrides: [InterruptOverride; MAX_OVERRIDES],
@@ -37,6 +46,11 @@ impl InterruptTopology {
     const fn empty() -> Self {
         Self {
             lapic_address: 0,
+            cpus: [CpuInfo {
+                acpi_uid: 0,
+                apic_id: 0,
+            }; MAX_CPUS],
+            cpu_count: 0,
             ioapics: [IoApicInfo {
                 id: 0,
                 address: 0,
@@ -50,6 +64,20 @@ impl InterruptTopology {
             }; MAX_OVERRIDES],
             override_count: 0,
         }
+    }
+
+    fn push_cpu(&mut self, acpi_uid: u32, apic_id: u32) {
+        if self.cpu_count >= MAX_CPUS {
+            return;
+        }
+        if self.cpus[..self.cpu_count]
+            .iter()
+            .any(|cpu| cpu.apic_id == apic_id)
+        {
+            return;
+        }
+        self.cpus[self.cpu_count] = CpuInfo { acpi_uid, apic_id };
+        self.cpu_count += 1;
     }
 
     pub fn gsi_for_irq(&self, irq: u8) -> (u32, u16) {
@@ -280,6 +308,15 @@ unsafe fn parse_madt(address: usize, length: usize) -> Result<InterruptTopology,
         }
 
         match entry_type {
+            // Type 0: Processor Local APIC (enabled bit 0 or online-capable bit 1).
+            0 if entry_length >= 8 => {
+                let acpi_uid = u32::from(unsafe { (address as *const u8).add(offset + 2).read() });
+                let apic_id = u32::from(unsafe { (address as *const u8).add(offset + 3).read() });
+                let flags = read_u32(address + offset + 4);
+                if flags & 0x3 != 0 {
+                    topology.push_cpu(acpi_uid, apic_id);
+                }
+            }
             1 if entry_length >= 12 => {
                 if topology.ioapic_count == MAX_IOAPICS {
                     return Err(AcpiError::TooManyEntries);
@@ -303,6 +340,15 @@ unsafe fn parse_madt(address: usize, length: usize) -> Result<InterruptTopology,
                         flags: read_u16(address + offset + 8),
                     };
                     topology.override_count += 1;
+                }
+            }
+            // Type 9: Processor Local x2APIC (32-bit x2APIC ID).
+            9 if entry_length >= 16 => {
+                let apic_id = read_u32(address + offset + 4);
+                let flags = read_u32(address + offset + 8);
+                let acpi_uid = read_u32(address + offset + 12);
+                if flags & 0x3 != 0 {
+                    topology.push_cpu(acpi_uid, apic_id);
                 }
             }
             _ => {}

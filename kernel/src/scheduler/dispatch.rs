@@ -1,8 +1,9 @@
 use super::*;
+use core::sync::atomic::{AtomicBool, Ordering};
 
-/// Called from the assembly timer entry while interrupts are disabled. The
-/// scheduler lock is released before the assembly path restores the returned
-/// task's stack and executes iretq.
+/// Called from the assembly timer / reschedule IPI entry while interrupts are
+/// disabled. The scheduler lock is released before the assembly path restores
+/// the returned task's stack and executes iretq.
 #[repr(C)]
 pub struct TimerDispatch {
     pub context_pointer: u64,
@@ -17,7 +18,7 @@ const INTERRUPT_FRAME_BYTES: u64 = 20 * 8;
 static USER_PREEMPTIONS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 pub fn user_preemptions() -> u64 {
-    USER_PREEMPTIONS.load(core::sync::atomic::Ordering::Relaxed)
+    USER_PREEMPTIONS.load(Ordering::Relaxed)
 }
 
 #[unsafe(no_mangle)]
@@ -29,22 +30,73 @@ pub extern "sysv64" fn saeos_timer_interrupt_rust(stack_pointer: u64) -> TimerDi
     let code_segment = unsafe { *((stack_pointer + 16 * 8) as *const u64) };
     let from_user = crate::arch::x86_64::syscall::from_user(code_segment);
     if from_user {
-        USER_PREEMPTIONS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        USER_PREEMPTIONS.fetch_add(1, Ordering::Relaxed);
     }
-    crate::time::on_timer_interrupt();
+
+    let cpu = crate::arch::x86_64::percpu::current();
+    let cpu_idx = cpu.cpu_index as usize;
+    cpu.timer_ticks.fetch_add(1, Ordering::Relaxed);
+
+    // Only the BSP (CPU 0) drives the global monotonic tick counter and timer
+    // expiry queues so global time advances at exactly TICK_HZ on N CPUs.
+    if cpu_idx == 0 {
+        crate::time::on_timer_interrupt();
+    }
     interrupt_controller::notify_end_of_interrupt(pic::PIC_1_OFFSET);
+
     let now = crate::time::now_ns();
-    super::wait::expire_io_waiters(now);
+    if cpu_idx == 0 {
+        super::wait::expire_io_waiters(now);
+    }
     let ticks = crate::time::ticks();
+    preempt_from_irq(cpu_idx, stack_pointer, now, Some(ticks))
+}
+
+/// Reschedule IPI (`0xF0`) entry. Wakes idle APs immediately when work enters
+/// the run queue and preempts lower-priority tasks on wakeup.
+#[unsafe(no_mangle)]
+pub extern "sysv64" fn saeos_reschedule_ipi_rust(stack_pointer: u64) -> TimerDispatch {
+    debug_assert!(crate::arch::x86_64::cpu::direction_flag_clear());
+    let _irq = crate::arch::x86_64::irq::enter();
+    interrupt_controller::notify_end_of_interrupt(crate::arch::x86_64::vectors::IPI_RESCHEDULE);
+
+    if !crate::arch::x86_64::smp::is_scheduler_released() {
+        return TimerDispatch {
+            context_pointer: stack_pointer,
+            voluntary: 0,
+        };
+    }
+
+    let cpu_idx = crate::arch::x86_64::percpu::cpu_index();
+    let now = crate::time::now_ns();
+    preempt_from_irq(cpu_idx, stack_pointer, now, None)
+}
+
+fn preempt_from_irq(
+    cpu_idx: usize,
+    stack_pointer: u64,
+    now: u64,
+    timer_ticks: Option<u64>,
+) -> TimerDispatch {
     let selected = with_scheduler(|scheduler| {
-        scheduler.wake_expired(ticks);
-        // Always consume an explicit request, even when the tick alone
-        // already asks for a switch.
-        let requested = crate::time::take_reschedule_request();
-        if !(scheduler.tick(now) | requested) {
-            return None;
+        if let Some(ticks) = timer_ticks {
+            if cpu_idx == 0 {
+                scheduler.wake_expired(ticks);
+            }
+            // Always consume an explicit request, even when the tick alone
+            // already asks for a switch.
+            let requested = crate::time::take_reschedule_request();
+            if !(scheduler.tick_on_cpu(cpu_idx, now) | requested) {
+                return None;
+            }
+        } else {
+            let requested = crate::time::take_reschedule_request();
+            if !(scheduler.should_preempt_on_ipi(cpu_idx, now) | requested) {
+                return None;
+            }
         }
-        let previous = scheduler.current();
+
+        let previous = scheduler.current_on_cpu(cpu_idx);
         if let Some(current) = previous {
             let stack = scheduler
                 .task(current)
@@ -53,16 +105,31 @@ pub extern "sysv64" fn saeos_timer_interrupt_rust(stack_pointer: u64) -> TimerDi
             assert!(
                 stack_pointer >= stack.base
                     && stack_pointer.saturating_add(INTERRUPT_FRAME_BYTES) <= stack.top,
-                "timer interrupt frame is outside the current task's kernel stack"
+                "interrupt frame is outside the current task's kernel stack"
             );
         }
-        let outgoing_fpu = previous.map_or(core::ptr::null_mut(), |current| {
-            &mut scheduler
-                .task_mut(current)
-                .expect("current task disappeared")
-                .fpu as *mut FpuState
-        });
-        let next = scheduler.preempt(stack_pointer, now);
+
+        let next = scheduler.preempt_on_cpu(cpu_idx, stack_pointer, now);
+        if Some(next) == previous {
+            // Re-selected the interrupted task: keep running on its current
+            // stack without clearing `on_cpu` or saving a stale frame.
+            scheduler
+                .task_mut(next)
+                .expect("selected task disappeared")
+                .resume_kind = ResumeKind::Voluntary;
+            return None;
+        }
+
+        let (outgoing_fpu, outgoing_on_cpu) = match previous {
+            Some(current) => {
+                let prev_task = scheduler
+                    .task_mut(current)
+                    .expect("current task disappeared");
+                (&mut prev_task.fpu as *mut FpuState, prev_task.on_cpu_ptr())
+            }
+            None => (core::ptr::null_mut(), core::ptr::null()),
+        };
+
         let task = scheduler.task(next).expect("selected task disappeared");
         let target = task.switch_target();
         let resume_kind = task.resume_kind;
@@ -102,29 +169,41 @@ pub extern "sysv64" fn saeos_timer_interrupt_rust(stack_pointer: u64) -> TimerDi
                 .expect("selected task disappeared")
                 .resume_kind = ResumeKind::Voluntary;
         }
-        Some((dispatch, outgoing_fpu, target))
+        Some((dispatch, outgoing_fpu, outgoing_on_cpu, target))
     });
-    let Some((dispatch, outgoing_fpu, target)) = selected else {
+
+    let Some((dispatch, outgoing_fpu, outgoing_on_cpu, target)) = selected else {
         // Keep running the interrupted task.
         return TimerDispatch {
             context_pointer: stack_pointer,
             voluntary: 0,
         };
     };
-    unsafe { prepare_switch(outgoing_fpu, &target) };
+    unsafe { prepare_switch(outgoing_fpu, outgoing_on_cpu, &target) };
     dispatch
 }
 
 /// Load everything the incoming task needs besides its registers (page
-/// tables, kernel stack for user-mode entries, FPU state, FS base). Every
-/// switch goes through here: the timer path, voluntary switches, exit, and
-/// the first task. `outgoing_fpu` is null when the outgoing task never runs
-/// again (exit, boot).
+/// tables, kernel stack for user-mode entries, FPU state, FS base) and arm
+/// `PerCpu.pending_on_cpu_release` (`gs:[24]`) so assembly `finish_task_switch`
+/// clears `outgoing.on_cpu` immediately after `mov rsp, next_rsp`.
+///
+/// Switching CR3 here (before `finish_task_switch` releases `outgoing.on_cpu`)
+/// also guarantees that an exiting task's address space has already cleared
+/// this CPU's bit in `active_cpus` before `reaper` can tear it down.
 ///
 /// # Safety
-/// The pointers in `target` and `outgoing_fpu` must refer to live TCBs, and
-/// the context switch must follow without any FPU use in between.
-pub(super) unsafe fn prepare_switch(outgoing_fpu: *mut FpuState, target: &SwitchTarget) {
+/// The pointers in `target`, `outgoing_fpu`, and `outgoing_on_cpu` must refer
+/// to live TCBs, and the context switch must follow without any FPU use in
+/// between.
+pub(super) unsafe fn prepare_switch(
+    outgoing_fpu: *mut FpuState,
+    outgoing_on_cpu: *const AtomicBool,
+    target: &SwitchTarget,
+) {
+    crate::arch::x86_64::percpu::current()
+        .pending_on_cpu_release
+        .store(outgoing_on_cpu as u64, Ordering::Relaxed);
     crate::mm::address_space::activate_if_changed(target.address_space)
         .expect("selected address space is not registered");
     crate::arch::x86_64::gdt::set_kernel_stack(target.kernel_stack_top);
@@ -133,21 +212,34 @@ pub(super) unsafe fn prepare_switch(outgoing_fpu: *mut FpuState, target: &Switch
 }
 
 pub(super) enum Dispatch {
+    /// Current task was re-selected (`current == next`); no switch needed.
+    Same,
     Voluntary(
         *mut VoluntaryContext,
         *const VoluntaryContext,
         *mut FpuState,
+        *const AtomicBool,
         SwitchTarget,
     ),
-    Interrupt(*mut VoluntaryContext, u64, *mut FpuState, SwitchTarget),
+    Interrupt(
+        *mut VoluntaryContext,
+        u64,
+        *mut FpuState,
+        *const AtomicBool,
+        SwitchTarget,
+    ),
 }
 
 pub(super) fn dispatch_for(scheduler: &mut Scheduler, current: TaskId, next: TaskId) -> Dispatch {
+    if current == next {
+        return Dispatch::Same;
+    }
     let current_task = scheduler
         .task_mut(current)
         .expect("current task disappeared");
     let current_context = &mut current_task.cpu_context as *mut VoluntaryContext;
     let outgoing_fpu = &mut current_task.fpu as *mut FpuState;
+    let outgoing_on_cpu = current_task.on_cpu_ptr();
     let target = scheduler
         .task(next)
         .expect("next task disappeared")
@@ -165,6 +257,7 @@ pub(super) fn dispatch_for(scheduler: &mut Scheduler, current: TaskId, next: Tas
                 current_context,
                 &next_task.cpu_context as *const VoluntaryContext,
                 outgoing_fpu,
+                outgoing_on_cpu,
                 target,
             )
         }
@@ -176,7 +269,13 @@ pub(super) fn dispatch_for(scheduler: &mut Scheduler, current: TaskId, next: Tas
                 .task_mut(next)
                 .expect("next task disappeared")
                 .resume_kind = ResumeKind::Voluntary;
-            Dispatch::Interrupt(current_context, stack_pointer, outgoing_fpu, target)
+            Dispatch::Interrupt(
+                current_context,
+                stack_pointer,
+                outgoing_fpu,
+                outgoing_on_cpu,
+                target,
+            )
         }
     }
 }
@@ -184,15 +283,20 @@ pub(super) fn dispatch_for(scheduler: &mut Scheduler, current: TaskId, next: Tas
 pub(super) fn switch_dispatch(dispatch: Dispatch, interrupts_were_enabled: bool) {
     assert_switch_boundary_unlocked();
     match dispatch {
-        Dispatch::Voluntary(current, next, outgoing_fpu, target) => unsafe {
-            prepare_switch(outgoing_fpu, &target);
+        Dispatch::Same => {
+            if interrupts_were_enabled {
+                cpu::sti();
+            }
+        }
+        Dispatch::Voluntary(current, next, outgoing_fpu, outgoing_on_cpu, target) => unsafe {
+            prepare_switch(outgoing_fpu, outgoing_on_cpu, &target);
             context::switch_context(&mut *current, &*next);
             if interrupts_were_enabled {
                 cpu::sti();
             }
         },
-        Dispatch::Interrupt(current, stack_pointer, outgoing_fpu, target) => unsafe {
-            prepare_switch(outgoing_fpu, &target);
+        Dispatch::Interrupt(current, stack_pointer, outgoing_fpu, outgoing_on_cpu, target) => unsafe {
+            prepare_switch(outgoing_fpu, outgoing_on_cpu, &target);
             context::switch_to_interrupt_context(&mut *current, stack_pointer);
             if interrupts_were_enabled {
                 cpu::sti();
@@ -203,7 +307,7 @@ pub(super) fn switch_dispatch(dispatch: Dispatch, interrupts_were_enabled: bool)
 
 pub(super) fn assert_switch_boundary_unlocked() {
     assert!(
-        !SCHEDULER.is_locked() && !PROCESSES.is_locked(),
-        "scheduler/process lock held at switch or halt boundary"
+        !SCHEDULER.is_held_by_current_cpu() && !PROCESSES.is_held_by_current_cpu(),
+        "scheduler/process lock held by current CPU at switch or halt boundary"
     );
 }

@@ -12,6 +12,14 @@ feature = "apic"
 help = "Enable local APIC and IOAPIC discovery when firmware tables are available."
 
 [[option]]
+id = "smp"
+name = "Symmetric Multiprocessing (SMP)"
+type = "bool"
+default = true
+feature = "smp"
+help = "Bring up Application Processors via ACPI MADT and enable multi-CPU scheduling and TLB shootdowns."
+
+[[option]]
 id = "iommu"
 name = "IOMMU DMA remapping (Intel VT-d / AMD-Vi)"
 type = "bool"

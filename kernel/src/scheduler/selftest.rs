@@ -42,16 +42,31 @@ pub fn start_selftest() -> Result<(), &'static str> {
         (stress_exit_task, "stress-exit"),
         (stress_verify_task, "stress-verify"),
     ];
+    let extra_cpu_workers = crate::arch::x86_64::percpu::online_count().saturating_sub(1);
     let stacks = workload.map(|(_, name)| new_kernel_stack(name));
+    let mut extra_stacks = alloc::vec::Vec::with_capacity(extra_cpu_workers);
+    for _ in 0..extra_cpu_workers {
+        extra_stacks.push(new_kernel_stack("stress-cpu-smp"));
+    }
     cpu::cli();
-    let tasks = with_scheduler(|scheduler| {
+    let (tasks, extra_tasks) = with_scheduler(|scheduler| {
         let mut stacks = stacks.into_iter();
-        workload.map(|(entry, name)| {
+        let base = workload.map(|(entry, name)| {
             let stack = stacks.next().expect("one stack per task");
             scheduler.spawn_kernel_task(entry, name, false, stack)
-        })
+        });
+        let mut extras = alloc::vec::Vec::with_capacity(extra_cpu_workers);
+        for stack in extra_stacks {
+            extras.push(scheduler.spawn_kernel_task(
+                stress_cpu_task,
+                "stress-cpu-smp",
+                false,
+                stack,
+            ));
+        }
+        (base, extras)
     });
-    for task in tasks {
+    for task in tasks.into_iter().chain(extra_tasks) {
         attach_task_to_new_process(task);
     }
     if interrupts_were_enabled {

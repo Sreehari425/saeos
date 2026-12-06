@@ -244,11 +244,13 @@ mod kernel {
         }
         SMEP_ENABLED.store(smep, Ordering::Release);
         SAEOS_SMAP_ENABLED.store(smap, Ordering::Release);
-        crate::kinfo!(
-            "cpu: SMEP {}, SMAP {}",
-            if smep { "on" } else { "unavailable" },
-            if smap { "on" } else { "unavailable" }
-        );
+        if crate::arch::x86_64::percpu::is_bsp() {
+            crate::kinfo!(
+                "cpu: SMEP {}, SMAP {}",
+                if smep { "on" } else { "unavailable" },
+                if smap { "on" } else { "unavailable" }
+            );
+        }
     }
 
     pub fn smap_enabled() -> bool {

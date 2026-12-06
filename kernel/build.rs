@@ -10,6 +10,7 @@ fn main() {
     let context_dir = arch_dir.join("context");
 
     println!("cargo:rerun-if-changed=src/arch/x86_64/boot.asm");
+    println!("cargo:rerun-if-changed=src/arch/x86_64/ap_trampoline.asm");
     println!("cargo:rerun-if-changed=src/arch/x86_64/linker.ld");
     println!("cargo:rerun-if-changed=src/arch/x86_64/context/switch.asm");
     println!("cargo:rerun-if-changed=src/arch/x86_64/context/interrupt.asm");
@@ -26,6 +27,9 @@ fn main() {
         assemble_nasm(nasm_format, &source_path, &object_path);
         println!("cargo:rustc-link-arg={}", object_path.display());
     }
+
+    let trampoline_bin = out_dir.join("ap_trampoline.bin");
+    assemble_nasm("bin", &arch_dir.join("ap_trampoline.asm"), &trampoline_bin);
 
     if target == "x86_64-unknown-none" {
         let boot_obj = out_dir.join("boot.o");

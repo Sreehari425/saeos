@@ -10,6 +10,7 @@ mod calendar;
 #[cfg(feature = "tsc")]
 pub mod tsc;
 
+#[cfg(feature = "tsc")]
 use core::sync::atomic::AtomicBool;
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -29,9 +30,6 @@ const PIT_DIVISOR: u16 = (PIT_BASE_HZ / TICK_HZ) as u16;
 static TICKS: AtomicU64 = AtomicU64::new(0);
 /// Unix time at boot in nanoseconds, initialized from the RTC on first use.
 static BOOT_EPOCH_NS: AtomicU64 = AtomicU64::new(0);
-/// An explicit reschedule request, consumed at the next timer interrupt.
-/// The tick itself no longer forces a switch; the scheduler decides.
-static NEED_RESCHEDULE: AtomicBool = AtomicBool::new(false);
 /// Whether `now_ns` reads the TSC; chosen once when time is initialized so
 /// the clock never changes source (and so never jumps).
 #[cfg(feature = "tsc")]
@@ -126,13 +124,17 @@ pub fn ticks() -> u64 {
 }
 
 /// Consumed by the timer interrupt: true if `request_reschedule` was called
-/// since the last tick.
+/// on this CPU since the last tick.
 pub fn take_reschedule_request() -> bool {
-    NEED_RESCHEDULE.swap(false, Ordering::AcqRel)
+    crate::arch::x86_64::percpu::current()
+        .need_reschedule
+        .swap(false, Ordering::AcqRel)
 }
 
 pub fn request_reschedule() {
-    NEED_RESCHEDULE.store(true, Ordering::Release);
+    crate::arch::x86_64::percpu::current()
+        .need_reschedule
+        .store(true, Ordering::Release);
 }
 
 pub fn uptime_ms() -> Option<u64> {

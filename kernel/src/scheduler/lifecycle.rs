@@ -61,17 +61,19 @@ pub fn exit_current(status: ExitStatus) -> ! {
     }
     assert_switch_boundary_unlocked();
     match dispatch {
-        // The exiting task's FPU state is never needed again.
-        Dispatch::Voluntary(current, next, _, target) => unsafe {
-            prepare_switch(core::ptr::null_mut(), &target);
+        Dispatch::Same => unreachable!("an exiting task must never be re-selected"),
+        // The exiting task's FPU state is never needed again, but `outgoing_on_cpu`
+        // must still be released by `finish_task_switch` after leaving its stack.
+        Dispatch::Voluntary(current, next, _, outgoing_on_cpu, target) => unsafe {
+            prepare_switch(core::ptr::null_mut(), outgoing_on_cpu, &target);
             context::switch_context(&mut *current, &*next);
             loop {
                 assert_switch_boundary_unlocked();
                 cpu::hlt();
             }
         },
-        Dispatch::Interrupt(_, stack_pointer, _, target) => unsafe {
-            prepare_switch(core::ptr::null_mut(), &target);
+        Dispatch::Interrupt(_, stack_pointer, _, outgoing_on_cpu, target) => unsafe {
+            prepare_switch(core::ptr::null_mut(), outgoing_on_cpu, &target);
             context::start_interrupt_context(stack_pointer)
         },
     }

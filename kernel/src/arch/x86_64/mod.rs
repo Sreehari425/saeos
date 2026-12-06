@@ -9,9 +9,12 @@ pub mod interrupt_controller;
 #[cfg(feature = "iommu")]
 pub mod iommu;
 pub mod irq;
+pub mod percpu;
 pub mod pic;
 pub mod qemu;
+pub mod smp;
 pub mod syscall;
+pub mod tlb;
 pub mod uefi;
 pub mod vectors;
 

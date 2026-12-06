@@ -4,6 +4,26 @@ default rel
 section .text
 
 extern saeos_prepare_user_return
+extern saeos_task_entry_trampoline
+
+; Swap GS between user (0) and kernel (PerCpu) when returning to Ring 3.
+%macro swapgs_if_user 1
+    test byte [rsp + %1], 3
+    jz %%no_swap
+    swapgs
+%%no_swap:
+%endmacro
+
+; Release the outgoing task's `on_cpu` flag (PerCpu offset 24) once RSP is on
+; the incoming task's stack. Clobbers r10.
+%macro finish_task_switch 0
+    mov r10, [gs:24]
+    test r10, r10
+    jz %%no_release
+    mov qword [gs:24], 0
+    mov byte [r10], 0
+%%no_release:
+%endmacro
 
 ; The selected task's mappings and FPU state are live. Call on its stack
 ; below the saved registers. Kernel frames can skip signal delivery.
@@ -17,9 +37,6 @@ extern saeos_prepare_user_return
     mov rsp, rbx
 %%done:
 %endmacro
-
-
-extern saeos_task_entry_trampoline
 
 global saeos_switch_context
 saeos_switch_context:
@@ -44,6 +61,7 @@ saeos_switch_context:
     push rax
     popfq
     mov rsp, [rsi + 0]
+    finish_task_switch
     mov rbx, [rsi + 16]
     mov rbp, [rsi + 24]
     mov r12, [rsi + 32]
@@ -77,6 +95,7 @@ saeos_switch_to_interrupt_context:
     ; Switch directly to the selected task's saved interrupt frame. The
     ; outgoing call continuation remains on its own stack until it resumes.
     mov rsp, rsi
+    finish_task_switch
     prepare_user_return
     pop r15
     pop r14
@@ -93,6 +112,7 @@ saeos_switch_to_interrupt_context:
     pop rcx
     pop rbx
     pop rax
+    swapgs_if_user 8
     iretq
 
 .interrupt_context_resume:
@@ -102,6 +122,7 @@ saeos_switch_to_interrupt_context:
 ; register that is already part of VoluntaryContext.
 global saeos_task_bootstrap
 saeos_task_bootstrap:
+    finish_task_switch
     sti
     mov rdi, r12
     jmp saeos_task_entry_trampoline
@@ -112,6 +133,7 @@ saeos_start_kernel_task:
     mov rsp, rsi
     and rsp, -16
     sub rsp, 8
+    finish_task_switch
     sti
     mov r12, rdi
     mov rdi, r12

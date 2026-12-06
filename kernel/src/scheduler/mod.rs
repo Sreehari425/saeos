@@ -141,9 +141,28 @@ pub fn set_address_space(
 /// Execute a scheduler operation with interrupts excluded. The operation must
 /// not perform a context switch while this guard is alive; callers must release
 /// it before switching stacks, restoring an interrupt frame, or halting.
+///
+/// Any remote CPUs flagged for preemption or idle wakeup during `operation`
+/// receive `IPI_RESCHEDULE` immediately after `SCHEDULER.lock()` is released.
 pub fn with_scheduler<R>(operation: impl FnOnce(&mut Scheduler) -> R) -> R {
-    let mut scheduler = SCHEDULER.lock();
-    operation(&mut scheduler)
+    let (result, ipi_mask) = {
+        let mut scheduler = SCHEDULER.lock();
+        let result = operation(&mut scheduler);
+        let ipi_mask = scheduler.take_pending_ipi_mask(crate::arch::x86_64::percpu::cpu_index());
+        (result, ipi_mask)
+    };
+    if ipi_mask != 0 && crate::arch::x86_64::smp::is_scheduler_released() {
+        kick_reschedule_cpus(ipi_mask);
+    }
+    result
+}
+
+fn kick_reschedule_cpus(mut mask: u64) {
+    while mask != 0 {
+        let cpu_idx = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        crate::arch::x86_64::smp::send_reschedule_ipi(cpu_idx);
+    }
 }
 
 /// Allocate a guarded kernel stack. Called before taking the scheduler lock:
@@ -155,14 +174,21 @@ pub(crate) fn new_kernel_stack(name: &str) -> StackStorage {
 }
 
 pub fn init() {
-    let stacks = [
-        new_kernel_stack("idle"),
-        new_kernel_stack("shell"),
-        new_kernel_stack("reaper"),
-    ];
-    let (idle, shell, reaper) = with_scheduler(|scheduler| {
-        let [idle_stack, shell_stack, reaper_stack] = stacks;
-        let idle = scheduler.spawn_kernel_task(idle_task, "idle", true, idle_stack);
+    let online_cpus = crate::arch::x86_64::percpu::online_count();
+    let mut idle_stacks = Vec::with_capacity(online_cpus);
+    for _ in 0..online_cpus {
+        idle_stacks.push(new_kernel_stack("idle"));
+    }
+    let shell_stack = new_kernel_stack("shell");
+    let reaper_stack = new_kernel_stack("reaper");
+
+    let (idles, shell, reaper) = with_scheduler(|scheduler| {
+        scheduler.set_cpu_count(online_cpus);
+        let mut idles = Vec::with_capacity(online_cpus);
+        for (cpu_idx, stack) in idle_stacks.into_iter().enumerate() {
+            let idle = scheduler.spawn_idle_task_for_cpu(cpu_idx, idle_task, "idle", stack);
+            idles.push(idle);
+        }
         // PID 1: the unattended boot test, or kernel_init, which starts the
         // userspace init program (or the kernel shell with saeos.kshell).
         #[cfg(feature = "boot-test")]
@@ -171,11 +197,12 @@ pub fn init() {
         let (shell_entry, shell_name): (TaskEntry, _) = (crate::init::kernel_init, "init");
         let shell = scheduler.spawn_kernel_task(shell_entry, shell_name, false, shell_stack);
         let reaper = scheduler.spawn_kernel_task(reaper_task, "reaper", false, reaper_stack);
-        (idle, shell, reaper)
+        (idles, shell, reaper)
     });
     attach_task_to_init_process(shell);
-    for task in [idle, reaper] {
-        attach_task_to_new_process(task);
+    attach_task_to_new_process(reaper);
+    for idle in idles {
+        attach_task_to_new_process(idle);
     }
     #[cfg(any(
         feature = "mm-guard-test",
@@ -251,9 +278,12 @@ pub fn start_first_task() -> ! {
         "Scheduler: starting {} through voluntary bootstrap.",
         next_context.1
     );
+    // Release Application Processors into the scheduler now that CPU 0 has
+    // claimed its initial task and all per-CPU idle tasks exist.
+    crate::arch::x86_64::smp::release_aps_to_scheduler();
     let mut boot_context = VoluntaryContext::ZERO;
     // The boot context is never resumed, so its FPU state is not saved.
-    unsafe { prepare_switch(core::ptr::null_mut(), &next_context.3) };
+    unsafe { prepare_switch(core::ptr::null_mut(), core::ptr::null(), &next_context.3) };
     unsafe { context::switch_context(&mut boot_context, &*next_context.0) };
     unreachable!("the boot context must never be scheduled");
 }
@@ -265,12 +295,55 @@ pub fn idle_task() -> ! {
     }
 }
 
+/// Application Processor entry into the multi-CPU scheduler.
+///
+/// Called with interrupts disabled after this AP's local APIC timer has been
+/// started and `smp::release_aps_to_scheduler()` has fired.
+#[cfg(feature = "smp")]
+pub fn start_ap() -> ! {
+    let cpu_idx = crate::arch::x86_64::percpu::cpu_index();
+    let now = crate::time::now_ns();
+    let (next_context, target, resume_kind, interrupt_sp) = with_scheduler(|scheduler| {
+        let next = scheduler
+            .schedule_on_cpu(cpu_idx, now)
+            .ok()
+            .flatten()
+            .or_else(|| scheduler.idle_task_on_cpu(cpu_idx))
+            .expect("AP has no idle task");
+        let task = scheduler.task(next).expect("AP initial task disappeared");
+        let target = task.switch_target();
+        let resume_kind = task.resume_kind;
+        let interrupt_sp = task.interrupt_stack_pointer;
+        let ctx_ptr = &task.cpu_context as *const VoluntaryContext;
+        if resume_kind == ResumeKind::Interrupt {
+            scheduler
+                .task_mut(next)
+                .expect("AP initial task disappeared")
+                .resume_kind = ResumeKind::Voluntary;
+        }
+        (ctx_ptr, target, resume_kind, interrupt_sp)
+    });
+    let mut boot_context = VoluntaryContext::ZERO;
+    unsafe { prepare_switch(core::ptr::null_mut(), core::ptr::null(), &target) };
+    match resume_kind {
+        ResumeKind::Voluntary => unsafe {
+            context::switch_context(&mut boot_context, &*next_context);
+        },
+        ResumeKind::Interrupt => unsafe {
+            context::start_interrupt_context(interrupt_sp);
+        },
+    }
+    unreachable!("AP boot context must never be scheduled");
+}
+
 pub fn reaper_task() -> ! {
     loop {
         wait_event(&REAPER_WAIT, || {
             with_scheduler(|scheduler| scheduler.has_exited_tasks())
         });
+        let mut reaped_any = false;
         while let Some(task) = with_scheduler(|scheduler| scheduler.reap_one().ok().flatten()) {
+            reaped_any = true;
             if let Some(process) = task.process_id {
                 let mut table = PROCESSES.lock();
                 let _ = table.remove_thread(process, task.task_id);
@@ -280,6 +353,11 @@ pub fn reaper_task() -> ! {
             drop(task);
             release_reaped_spaces();
             wake_all(&CHILD_WAIT);
+        }
+        if !reaped_any {
+            // An exiting task is still finishing `finish_task_switch` on
+            // another CPU (`on_cpu == true`); pause briefly and retry.
+            core::hint::spin_loop();
         }
     }
 }

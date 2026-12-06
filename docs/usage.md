@@ -157,6 +157,31 @@ HPET scope discovery, strict translation, unmapped/read-only DMA fault trapping,
 2 MiB and 1 GiB huge I/O pages, scatter-gather and zero-copy `StreamingDma`,
 `x2apic=off`, `intremap=off`, passthrough, and `off` modes.
 
+### Symmetric Multiprocessing (SMP)
+
+SaeOS supports up to 64 logical x86_64 CPUs on both legacy BIOS and UEFI
+(including kernels loaded above 4 GiB), enabled by default via **x86_64
+Architecture → Symmetric Multiprocessing (SMP)** in `make menuconfig`. Pass
+`-smp <N>` to QEMU to boot with multiple CPUs:
+
+```sh
+# 4-CPU SMP boot on BIOS or UEFI (works with KVM or TCG, xAPIC or x2APIC)
+make run-debug QEMU_ARGS="-smp 4"
+make run-uefi-debug QEMU_ARGS="-smp 4"
+```
+
+Inspect every online CPU's logical index, APIC/x2APIC ID, role (`bsp`/`ap`),
+x2APIC mode, and local timer ticks with `cat /proc/cpuinfo`. Override SMP
+behavior on the kernel command line with `CMDLINE`:
+
+- `saeos.smp=on|off` (default `on`): enable or disable AP bring-up (stay single-CPU).
+- `saeos.smp.maxcpus=<N>` (default `64`): cap the maximum number of online CPUs.
+
+Run `make smp-test` to execute the automated BIOS and UEFI SMP test matrix
+(4-CPU parallel execution, cross-CPU `WaitQueue` wakeup storm, synchronous TLB
+shootdowns, Intel VT-d & AMD-Vi x2APIC under `-smp 4`, `saeos.smp=off`,
+`saeos.smp.maxcpus=2`, and Ring 3 `usertest` across 4 CPUs).
+
 ## Framebuffers and VirtIO-GPU in QEMU
 
 Use `make dev-gpu` for UEFI or `make dev-gpu-bios` for BIOS. Both build in

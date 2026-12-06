@@ -79,6 +79,20 @@ pub fn init() -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Start the Local APIC Timer on an Application Processor using the BSP's
+/// calibrated `APIC_TICKS_PER_MS` value.
+#[allow(dead_code)]
+pub fn init_ap() {
+    let ticks = APIC_TICKS_PER_MS.load(Ordering::Acquire);
+    if ticks != 0 && APIC_TIMER_ACTIVE.load(Ordering::Acquire) {
+        crate::arch::x86_64::apic::lapic::start_periodic_timer_current(
+            pic::PIC_1_OFFSET,
+            APIC_TIMER_DIV_16,
+            ticks,
+        );
+    }
+}
+
 /// Returns whether the APIC Timer is currently driving system ticks.
 #[inline]
 pub fn is_active() -> bool {

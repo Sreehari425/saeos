@@ -117,6 +117,7 @@ pub fn mount_devices(boot_info: &BootInfo) {
         "/proc",
         ProcFs::new(alloc::vec![
             ("cmdline", generator(proc_cmdline)),
+            ("cpuinfo", generator(crate::arch::x86_64::smp::proc_text)),
             (
                 "interrupts",
                 generator(crate::arch::x86_64::vectors::proc_text)

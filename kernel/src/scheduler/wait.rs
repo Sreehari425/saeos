@@ -99,6 +99,11 @@ fn wait_event_with<T>(
     loop {
         let interrupts_were_enabled = cpu::interrupts_enabled();
         cpu::cli();
+        // Snapshot `wake_seq` BEFORE running `check()` (with `queue` unlocked
+        // during `check()` to preserve lock order). If another CPU updates the
+        // condition and calls `wake_one`/`wake_all` after this snapshot and
+        // before we enqueue below, `wake_seq` will have changed and we retry.
+        let seq = queue.lock().wake_seq();
         let deadline = match check() {
             ControlFlow::Break(value) => {
                 if interrupts_were_enabled {
@@ -111,6 +116,13 @@ fn wait_event_with<T>(
         let now = crate::time::now_ns();
         let dispatch = {
             let mut queue = queue.lock();
+            if queue.wake_seq() != seq {
+                drop(queue);
+                if interrupts_were_enabled {
+                    cpu::sti();
+                }
+                continue;
+            }
             let dispatch = with_scheduler(|scheduler| {
                 let current = scheduler.current().expect("wait without task");
                 let reason = deadline.map_or(BlockReason::WaitQueue(queue.id), |deadline| {
@@ -133,6 +145,7 @@ fn wait_event_with<T>(
 /// Wake the longest-waiting task on `queue`. Safe from interrupt handlers.
 pub fn wake_one(queue: &'static IrqSpinMutex<WaitQueue>) -> Option<TaskId> {
     let mut queue = queue.lock();
+    queue.note_wake();
     if queue.is_empty() {
         return None;
     }
@@ -144,6 +157,7 @@ pub fn wake_one(queue: &'static IrqSpinMutex<WaitQueue>) -> Option<TaskId> {
 /// Wake every task on `queue`. Safe from interrupt handlers.
 pub fn wake_all(queue: &'static IrqSpinMutex<WaitQueue>) -> usize {
     let mut queue = queue.lock();
+    queue.note_wake();
     if queue.is_empty() {
         return 0;
     }
