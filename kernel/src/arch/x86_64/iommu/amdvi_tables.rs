@@ -29,6 +29,20 @@ pub mod ctrl {
     pub const COM_WAIT_INT_EN: u64 = 1 << 4;
     pub const COHERENT: u64 = 1 << 10;
     pub const CMD_BUF_EN: u64 = 1 << 12;
+    /// Guest Virtual APIC / 128-bit IRTE Enable (`GAEn`, bit 17).
+    pub const GA_EN: u64 = 1 << 17;
+    /// x2APIC Mode Enable (`XTEn`, bit 50).
+    pub const XT_EN: u64 = 1 << 50;
+    /// Interrupt Capability x2APIC Enable (`IntCapXTEn`, bit 51).
+    pub const INT_CAP_XT_EN: u64 = 1 << 51;
+}
+
+/// AMD-Vi `EXT_FEATURES` (`0x0030`) register bits.
+pub mod efr {
+    /// x2APIC Support (`XTSup`, bit 2).
+    pub const XT_SUP: u64 = 1 << 2;
+    /// Guest Virtual APIC / 128-bit IRTE Support (`GASup`, bit 7).
+    pub const GA_SUP: u64 = 1 << 7;
 }
 
 /// AMD-Vi `STATUS` (`0x2020`) register bits.
@@ -217,6 +231,51 @@ impl AmdIrte {
     }
 }
 
+/// 128-bit AMD-Vi x2APIC / VAPIC Interrupt Remapping Table Entry (`GAEn = 1`,
+/// `GuestMode = 0`, AMD IOMMU Spec Table 22).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(C, align(16))]
+pub struct AmdIrte128 {
+    pub low: u64,
+    pub high: u64,
+}
+
+impl AmdIrte128 {
+    pub const EMPTY: Self = Self { low: 0, high: 0 };
+    const REMAP_EN: u64 = 1 << 0;
+    const RQ_EOI: u64 = 1 << 5;
+
+    /// Build a present non-guest-mode 128-bit IRTE targeting 32-bit x2APIC ID
+    /// `dest_apic_id` (`Destination[23:0]` in `low[31:8]`, `Vector` in
+    /// `high[7:0]`, `Destination[31:24]` in `high[63:56]`).
+    pub const fn remapped_x2apic(dest_apic_id: u32, vector: u8, request_eoi: bool) -> Self {
+        let mut low = Self::REMAP_EN | (((dest_apic_id as u64) & 0x00ff_ffff) << 8);
+        if request_eoi {
+            low |= Self::RQ_EOI;
+        }
+        let high = (vector as u64) | ((((dest_apic_id >> 24) & 0xff) as u64) << 56);
+        Self { low, high }
+    }
+
+    pub const fn is_enabled(self) -> bool {
+        self.low & Self::REMAP_EN != 0
+    }
+
+    pub const fn request_eoi(self) -> bool {
+        self.low & Self::RQ_EOI != 0
+    }
+
+    pub const fn vector(self) -> u8 {
+        (self.high & 0xff) as u8
+    }
+
+    pub const fn destination(self) -> u32 {
+        let lo = ((self.low >> 8) & 0x00ff_ffff) as u32;
+        let hi = ((self.high >> 56) & 0xff) as u32;
+        lo | (hi << 24)
+    }
+}
+
 /// 64-bit AMD-Vi v1 I/O Page Table Entry (directory, 4 KiB leaf, or 2 MiB leaf).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[repr(transparent)]
@@ -228,6 +287,7 @@ impl AmdPte {
     const NEXT_LEVEL_SHIFT: u64 = 9;
     const ADDR_MASK: u64 = 0x000f_ffff_ffff_f000;
     const ADDR_2M_MASK: u64 = 0x000f_ffff_ffe0_0000;
+    const ADDR_1G_MASK: u64 = 0x000f_ffff_c000_0000;
     pub const IR: u64 = 1 << 61;
     pub const IW: u64 = 1 << 62;
 
@@ -267,6 +327,18 @@ impl AmdPte {
         Self(bits)
     }
 
+    /// 1 GiB Level-2 (PDPT) leaf entry (`NextLevel = 0`, 1 GiB-aligned physical address).
+    pub const fn leaf_1g(phys: u64, read: bool, write: bool) -> Self {
+        let mut bits = Self::PR | (phys & Self::ADDR_1G_MASK);
+        if read {
+            bits |= Self::IR;
+        }
+        if write {
+            bits |= Self::IW;
+        }
+        Self(bits)
+    }
+
     pub const fn is_present(self) -> bool {
         self.0 & Self::PR != 0
     }
@@ -275,7 +347,7 @@ impl AmdPte {
         ((self.0 >> Self::NEXT_LEVEL_SHIFT) & 0x7) as u8
     }
 
-    /// True for both 4 KiB (L0) and 2 MiB (L1) leaf entries (`PR = 1, NextLevel = 0`).
+    /// True for 4 KiB (L0), 2 MiB (L1), and 1 GiB (L2) leaf entries (`PR = 1, NextLevel = 0`).
     pub const fn is_leaf(self) -> bool {
         self.is_present() && self.next_level() == 0
     }
@@ -286,6 +358,10 @@ impl AmdPte {
 
     pub const fn phys_2m(self) -> u64 {
         self.0 & Self::ADDR_2M_MASK
+    }
+
+    pub const fn phys_1g(self) -> u64 {
+        self.0 & Self::ADDR_1G_MASK
     }
 
     pub const fn readable(self) -> bool {

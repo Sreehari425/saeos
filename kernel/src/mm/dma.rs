@@ -67,6 +67,9 @@ pub enum DmaError {
     CrossesBoundary,
     /// A limit of 0, or an alignment or boundary that is not a power of two.
     BadConstraints,
+    /// Caller buffer is not physically contiguous and no IOMMU is translating
+    /// this device.
+    NonContiguous,
     OutOfMemory,
 }
 
@@ -136,18 +139,16 @@ impl DmaAccess {
 
 #[cfg(not(host_model))]
 mod kernel {
-    #[cfg(feature = "iommu")]
-    use super::PAGE_SIZE;
-    use super::{DmaAccess, DmaAddress, DmaConstraints, DmaError, plan};
+    use super::{
+        DmaAccess, DmaAddress, DmaConstraints, DmaError, PAGE_SIZE, plan, within_boundary,
+    };
     #[cfg(feature = "iommu")]
     use crate::arch::x86_64::iommu::{self, DmaMapping};
     use crate::drivers::pci::config::Address as PciAddress;
-    #[cfg(feature = "iommu")]
-    use crate::mm::frame::VirtAddr;
-    use crate::mm::frame::{self, AllocationConstraints, AllocationOrder, PhysAddr, PhysFrame};
-    #[cfg(feature = "iommu")]
+    use crate::mm::frame::{
+        self, AllocationConstraints, AllocationOrder, PhysAddr, PhysFrame, VirtAddr,
+    };
     use crate::mm::vmap;
-    #[cfg(feature = "iommu")]
     use alloc::vec::Vec;
     use core::sync::atomic::{Ordering, fence};
 
@@ -156,7 +157,6 @@ mod kernel {
             frame: PhysFrame,
             order: AllocationOrder,
         },
-        #[cfg(feature = "iommu")]
         Scattered {
             frames: Vec<PhysFrame>,
             vmap_base: VirtAddr,
@@ -254,6 +254,53 @@ mod kernel {
             #[cfg(not(feature = "iommu"))]
             let _ = (device, access);
             Self::new(len, constraints)
+        }
+
+        /// A zeroed CPU-side scatter-gather buffer of `len` bytes backed by
+        /// individual 4 KiB physical frames mapped contiguously in `DMA_VMAP`.
+        ///
+        /// Intended for CPU-only staging or userspace-`mmap`ped buffers (such
+        /// as scanout framebuffers) that never hand a single raw physical
+        /// address to hardware; devices that perform DMA should use
+        /// [`Self::new_scatter_for_device`].
+        pub fn new_scatter(len: usize, constraints: DmaConstraints) -> Result<Self, DmaError> {
+            if constraints.limit == 0
+                || !constraints.alignment.is_power_of_two()
+                || constraints.boundary.is_some_and(|b| !b.is_power_of_two())
+            {
+                return Err(DmaError::BadConstraints);
+            }
+            if len == 0 {
+                return Err(DmaError::TooLarge);
+            }
+            let pages = len.div_ceil(PAGE_SIZE as usize);
+            let mut frames = Vec::with_capacity(pages);
+            for _ in 0..pages {
+                let Some(frame) = frame::alloc_frame_zeroed() else {
+                    for f in frames {
+                        frame::free_frame(f);
+                    }
+                    return Err(DmaError::OutOfMemory);
+                };
+                frames.push(frame);
+            }
+            let vmap_base = match vmap::map_frames(&frames) {
+                Ok(base) => base,
+                Err(_) => {
+                    for f in frames {
+                        frame::free_frame(f);
+                    }
+                    return Err(DmaError::OutOfMemory);
+                }
+            };
+            let first = frames[0].0;
+            Ok(Self {
+                backing: DmaBacking::Scattered { frames, vmap_base },
+                len,
+                device_addr: DmaAddress(first),
+                #[cfg(feature = "iommu")]
+                iommu_mapping: None,
+            })
         }
 
         /// A zeroed scatter-gather DMA buffer mapped read-write for PCI `device`.
@@ -355,7 +402,6 @@ mod kernel {
                 DmaBacking::Contiguous { frame, .. } => {
                     crate::mm::paging::phys_to_virt(PhysAddr(frame.0)).0 as *mut u8
                 }
-                #[cfg(feature = "iommu")]
                 DmaBacking::Scattered { vmap_base, .. } => vmap_base.0 as *mut u8,
             }
         }
@@ -365,7 +411,6 @@ mod kernel {
         pub fn is_scattered(&self) -> bool {
             match &self.backing {
                 DmaBacking::Contiguous { .. } => false,
-                #[cfg(feature = "iommu")]
                 DmaBacking::Scattered { .. } => true,
             }
         }
@@ -374,7 +419,6 @@ mod kernel {
         pub fn scattered_frames(&self) -> Option<&[PhysFrame]> {
             match &self.backing {
                 DmaBacking::Contiguous { .. } => None,
-                #[cfg(feature = "iommu")]
                 DmaBacking::Scattered { frames, .. } => Some(frames.as_slice()),
             }
         }
@@ -384,7 +428,6 @@ mod kernel {
         pub fn physical_address(&self) -> PhysAddr {
             match &self.backing {
                 DmaBacking::Contiguous { frame, .. } => PhysAddr(frame.0),
-                #[cfg(feature = "iommu")]
                 DmaBacking::Scattered { frames, .. } => PhysAddr(frames[0].0),
             }
         }
@@ -441,7 +484,6 @@ mod kernel {
                 DmaBacking::Contiguous { frame, order } => {
                     frame::release_contiguous(*frame, *order);
                 }
-                #[cfg(feature = "iommu")]
                 DmaBacking::Scattered { frames, vmap_base } => {
                     vmap::unmap_frames(*vmap_base, frames.len());
                     for &frame in frames {
@@ -451,7 +493,173 @@ mod kernel {
             }
         }
     }
+
+    /// Zero-copy RAII streaming DMA mapping of caller-owned physical frames or
+    /// a kernel virtual slice.
+    ///
+    /// Under strict IOMMU translation, arbitrary non-contiguous frames are
+    /// mapped into a single contiguous IOVA window with `access` permissions
+    /// and unmapped + IOTLB-flushed on drop (the caller's frames are never
+    /// freed). Without a strict IOMMU, verifies that the frames are physically
+    /// contiguous and satisfy `constraints`, returning
+    /// [`DmaError::NonContiguous`] otherwise.
+    pub struct StreamingDma {
+        device_addr: DmaAddress,
+        len: usize,
+        #[cfg(feature = "iommu")]
+        iommu_mapping: Option<DmaMapping>,
+    }
+
+    impl StreamingDma {
+        /// Map caller-owned `frames` (`len` bytes starting at `offset_in_first`
+        /// within `frames[0]`) for DMA by PCI `device`.
+        pub fn map_frames(
+            device: PciAddress,
+            frames: &[PhysFrame],
+            offset_in_first: usize,
+            len: usize,
+            constraints: DmaConstraints,
+            access: DmaAccess,
+        ) -> Result<Self, DmaError> {
+            if constraints.limit == 0
+                || !constraints.alignment.is_power_of_two()
+                || constraints.boundary.is_some_and(|b| !b.is_power_of_two())
+            {
+                return Err(DmaError::BadConstraints);
+            }
+            if len == 0 || offset_in_first >= PAGE_SIZE as usize {
+                return Err(DmaError::TooLarge);
+            }
+            let needed_pages = offset_in_first
+                .checked_add(len)
+                .ok_or(DmaError::TooLarge)?
+                .div_ceil(PAGE_SIZE as usize);
+            if frames.len() < needed_pages {
+                return Err(DmaError::TooLarge);
+            }
+            if constraints.boundary.is_some_and(|b| len as u64 > b) {
+                return Err(DmaError::CrossesBoundary);
+            }
+            let slice = &frames[..needed_pages];
+
+            #[cfg(feature = "iommu")]
+            if iommu::translates_device(device) {
+                fence(Ordering::SeqCst);
+                if let Some(mapping) = iommu::map_dma_scatter(device, slice, constraints, access)? {
+                    return Ok(Self {
+                        device_addr: DmaAddress(mapping.iova + offset_in_first as u64),
+                        len,
+                        iommu_mapping: Some(mapping),
+                    });
+                }
+            }
+
+            #[cfg(not(feature = "iommu"))]
+            let _ = (device, access);
+
+            // Direct physical fallback: frames must be contiguous and satisfy constraints.
+            if !slice.windows(2).all(|w| w[1].0 == w[0].0 + PAGE_SIZE) {
+                return Err(DmaError::NonContiguous);
+            }
+            let start = slice[0].0 + offset_in_first as u64;
+            let end = start.checked_add(len as u64).ok_or(DmaError::TooLarge)?;
+            if !start.is_multiple_of(constraints.alignment) || end > constraints.limit {
+                return Err(DmaError::BadConstraints);
+            }
+            if constraints
+                .boundary
+                .is_some_and(|b| !within_boundary(start, len as u64, b))
+            {
+                return Err(DmaError::CrossesBoundary);
+            }
+            fence(Ordering::SeqCst);
+            Ok(Self {
+                device_addr: DmaAddress(start),
+                len,
+                #[cfg(feature = "iommu")]
+                iommu_mapping: None,
+            })
+        }
+
+        /// Zero-copy map an existing immutable kernel slice (e.g., page-heap
+        /// `Vec<u8>` or static buffer) for device DMA.
+        pub fn map_kernel_slice(
+            device: PciAddress,
+            slice: &[u8],
+            constraints: DmaConstraints,
+            access: DmaAccess,
+        ) -> Result<Self, DmaError> {
+            Self::map_kernel_ptr(device, slice.as_ptr(), slice.len(), constraints, access)
+        }
+
+        /// Zero-copy map an existing mutable kernel slice for device DMA.
+        pub fn map_kernel_mut_slice(
+            device: PciAddress,
+            slice: &mut [u8],
+            constraints: DmaConstraints,
+            access: DmaAccess,
+        ) -> Result<Self, DmaError> {
+            Self::map_kernel_ptr(device, slice.as_ptr(), slice.len(), constraints, access)
+        }
+
+        fn map_kernel_ptr(
+            device: PciAddress,
+            ptr: *const u8,
+            len: usize,
+            constraints: DmaConstraints,
+            access: DmaAccess,
+        ) -> Result<Self, DmaError> {
+            if len == 0 {
+                return Err(DmaError::TooLarge);
+            }
+            let start_va = ptr as u64;
+            let offset_in_first = (start_va & (PAGE_SIZE - 1)) as usize;
+            let first_page_va = start_va & !(PAGE_SIZE - 1);
+            let page_count = offset_in_first
+                .checked_add(len)
+                .ok_or(DmaError::TooLarge)?
+                .div_ceil(PAGE_SIZE as usize);
+            let mut frames = Vec::with_capacity(page_count);
+            for i in 0..page_count {
+                let va = first_page_va + (i as u64) * PAGE_SIZE;
+                let phys = crate::mm::paging::translate_kernel(VirtAddr(va))
+                    .ok_or(DmaError::BadConstraints)?;
+                frames.push(PhysFrame(phys.0 & !(PAGE_SIZE - 1)));
+            }
+            Self::map_frames(device, &frames, offset_in_first, len, constraints, access)
+        }
+
+        pub fn device_address(&self) -> DmaAddress {
+            self.device_addr
+        }
+
+        pub fn len(&self) -> usize {
+            self.len
+        }
+
+        pub fn is_empty(&self) -> bool {
+            self.len == 0
+        }
+
+        pub fn sync_for_device(&self) {
+            fence(Ordering::SeqCst);
+        }
+
+        pub fn sync_for_cpu(&self) {
+            fence(Ordering::SeqCst);
+        }
+    }
+
+    impl Drop for StreamingDma {
+        fn drop(&mut self) {
+            fence(Ordering::SeqCst);
+            #[cfg(feature = "iommu")]
+            if let Some(mapping) = self.iommu_mapping.take() {
+                iommu::unmap_dma(mapping);
+            }
+        }
+    }
 }
 
 #[cfg(not(host_model))]
-pub use kernel::DmaBuffer;
+pub use kernel::{DmaBuffer, StreamingDma};

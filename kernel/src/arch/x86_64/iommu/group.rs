@@ -19,10 +19,12 @@ use crate::pci::{
     device::PciDevice,
 };
 
-/// One IOMMU isolation group: all `members` and `aliases` share a single domain.
+/// One IOMMU isolation group: all `members` and `aliases` share a single domain
+/// within PCI segment `segment`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IommuGroup {
     pub id: u16,
+    pub segment: u16,
     /// PCI devices belonging to this group.
     pub members: Vec<Address>,
     /// All 16-bit Requester IDs (member BDFs + bridge/firmware aliases) that
@@ -36,9 +38,11 @@ impl IommuGroup {
     }
 }
 
-/// Firmware-provided requester-ID alias (`dev_id` presents as `alias_id`).
+/// Firmware-provided requester-ID alias (`dev_id` presents as `alias_id`)
+/// within PCI `segment`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AliasHint {
+    pub segment: u16,
     pub dev_id: u16,
     pub alias_id: u16,
 }
@@ -49,15 +53,16 @@ fn push_unique<T: PartialEq>(vec: &mut Vec<T>, value: T) {
     }
 }
 
-/// Find the outermost conventional (non-PCIe) bridge above `bus`, if any.
+/// Find the outermost conventional (non-PCIe) bridge above `(segment, bus)`, if any.
 /// Returns `(bridge_address, secondary_bus)`.
-fn conventional_ancestor(devices: &[PciDevice], bus: u8) -> Option<(Address, u8)> {
+fn conventional_ancestor(devices: &[PciDevice], segment: u16, bus: u8) -> Option<(Address, u8)> {
     let mut current_bus = bus;
     let mut outermost = None;
     // Guard against cyclic firmware bridge numbering.
     for _ in 0..32 {
         let parent = devices.iter().find(|dev| {
-            dev.is_bridge()
+            dev.address.segment == segment
+                && dev.is_bridge()
                 && dev.bridge_buses.is_some_and(|(sec, sub)| {
                     sec != 0 && sub >= sec && (sec..=sub).contains(&current_bus)
                 })
@@ -77,29 +82,32 @@ fn conventional_ancestor(devices: &[PciDevice], bus: u8) -> Option<(Address, u8)
     outermost
 }
 
-/// Partition discovered PCI devices into IOMMU isolation groups.
+/// Partition discovered PCI devices into per-segment IOMMU isolation groups.
 ///
 /// Group IDs start at 1 (0 is reserved as invalid/unassigned).
 pub fn build_groups(devices: &[PciDevice], alias_hints: &[AliasHint]) -> Vec<IommuGroup> {
     let mut groups: Vec<IommuGroup> = Vec::new();
-    // Track conventional bridge groups by the outermost bridge's Requester ID.
-    let mut bridge_group_map: Vec<(u16, usize)> = Vec::new();
+    // Track conventional bridge groups by `(segment, outermost bridge RID)`.
+    let mut bridge_group_map: Vec<(u16, u16, usize)> = Vec::new();
 
     for device in devices {
+        let segment = device.address.segment;
         let req_id = device.address.requester_id();
         // Check firmware alias hints first (e.g. AMD-Vi IVHD Alias Select/Range).
         let firmware_alias = alias_hints
             .iter()
-            .find(|hint| hint.dev_id == req_id)
+            .find(|hint| hint.segment == segment && hint.dev_id == req_id)
             .map(|hint| hint.alias_id);
 
         if let Some((bridge_addr, secondary_bus)) =
-            conventional_ancestor(devices, device.address.bus)
+            conventional_ancestor(devices, segment, device.address.bus)
         {
             let bridge_rid = bridge_addr.requester_id();
-            let secondary_rid = Address::new(secondary_bus, 0, 0).requester_id();
-            let group_index = if let Some(&(_, idx)) =
-                bridge_group_map.iter().find(|&&(rid, _)| rid == bridge_rid)
+            let secondary_rid =
+                Address::new_in_segment(segment, secondary_bus, 0, 0).requester_id();
+            let group_index = if let Some(&(_, _, idx)) = bridge_group_map
+                .iter()
+                .find(|&&(seg, rid, _)| seg == segment && rid == bridge_rid)
             {
                 idx
             } else {
@@ -107,10 +115,11 @@ pub fn build_groups(devices: &[PciDevice], alias_hints: &[AliasHint]) -> Vec<Iom
                 let id = (idx + 1) as u16;
                 groups.push(IommuGroup {
                     id,
+                    segment,
                     members: Vec::new(),
                     requester_ids: Vec::new(),
                 });
-                bridge_group_map.push((bridge_rid, idx));
+                bridge_group_map.push((segment, bridge_rid, idx));
                 idx
             };
             let group = &mut groups[group_index];
@@ -122,10 +131,10 @@ pub fn build_groups(devices: &[PciDevice], alias_hints: &[AliasHint]) -> Vec<Iom
                 push_unique(&mut group.requester_ids, alias);
             }
         } else if let Some(alias) = firmware_alias {
-            // Merge devices sharing the same firmware alias requester ID.
+            // Merge devices sharing the same firmware alias requester ID in the same segment.
             if let Some(group) = groups
                 .iter_mut()
-                .find(|group| group.requester_ids.contains(&alias))
+                .find(|group| group.segment == segment && group.requester_ids.contains(&alias))
             {
                 push_unique(&mut group.members, device.address);
                 push_unique(&mut group.requester_ids, req_id);
@@ -135,6 +144,7 @@ pub fn build_groups(devices: &[PciDevice], alias_hints: &[AliasHint]) -> Vec<Iom
                 push_unique(&mut rids, alias);
                 groups.push(IommuGroup {
                     id,
+                    segment,
                     members: alloc::vec![device.address],
                     requester_ids: rids,
                 });
@@ -143,6 +153,7 @@ pub fn build_groups(devices: &[PciDevice], alias_hints: &[AliasHint]) -> Vec<Iom
             let id = (groups.len() + 1) as u16;
             groups.push(IommuGroup {
                 id,
+                segment,
                 members: alloc::vec![device.address],
                 requester_ids: alloc::vec![req_id],
             });

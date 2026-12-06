@@ -1255,6 +1255,32 @@ pub fn is_mapped_in(root: PhysFrame, virtual_address: VirtAddr) -> bool {
     levels > 0 && entries[levels - 1] & PRESENT != 0
 }
 
+/// Walk the shared kernel page tables to translate any mapped kernel virtual
+/// address (direct map, static kernel image/heap, page heap, or `DMA_VMAP`)
+/// into its physical address.
+pub fn translate_kernel(virtual_address: VirtAddr) -> Option<PhysAddr> {
+    let (entries, levels) = walk_entries(page_table_frame(), virtual_address);
+    if levels == 0 {
+        return None;
+    }
+    let leaf = entries[levels - 1];
+    if leaf & PRESENT == 0 {
+        return None;
+    }
+    match levels {
+        4 => Some(PhysAddr(
+            (leaf & ADDRESS_MASK) + (virtual_address.0 & 0xfff),
+        )),
+        3 if leaf & HUGE != 0 => Some(PhysAddr(
+            (leaf & ADDRESS_MASK & !0x1f_ffff) + (virtual_address.0 & 0x1f_ffff),
+        )),
+        2 if leaf & HUGE != 0 => Some(PhysAddr(
+            (leaf & ADDRESS_MASK & !0x3fff_ffff) + (virtual_address.0 & 0x3fff_ffff),
+        )),
+        _ => None,
+    }
+}
+
 const IA32_PAT: u32 = 0x277;
 const PAT_UC: u8 = 0x00;
 const PAT_WC: u8 = 0x01;

@@ -96,7 +96,9 @@ impl Drop for PixelCharge {
 
 impl ScanoutPixels {
     fn new(size: usize, pinned_bytes: &Arc<AtomicUsize>) -> FsResult<Arc<Self>> {
-        let charge = size.max(PAGE_SIZE as usize).next_power_of_two();
+        let charge = size
+            .max(PAGE_SIZE as usize)
+            .next_multiple_of(PAGE_SIZE as usize);
         pinned_bytes
             .try_update(Ordering::AcqRel, Ordering::Relaxed, |used| {
                 used.checked_add(charge)
@@ -107,8 +109,8 @@ impl ScanoutPixels {
             bytes: charge,
             total: pinned_bytes.clone(),
         };
-        let memory =
-            DmaBuffer::new(size, DmaConstraints::below(1 << 47)).map_err(|_| Errno::ENOMEM)?;
+        let memory = DmaBuffer::new_scatter(size, DmaConstraints::below(1 << 47))
+            .map_err(|_| Errno::ENOMEM)?;
         Ok(Arc::new(Self {
             memory,
             _charge: charge,
@@ -155,8 +157,15 @@ impl Buffer {
         if length == 0 || length > mapped {
             return Err(Errno::EINVAL);
         }
+        let page_count = usize::try_from(length.div_ceil(PAGE_SIZE)).map_err(|_| Errno::EINVAL)?;
+        let frames = self
+            .pixels
+            .memory
+            .scattered_frames()
+            .map(|frames| frames.iter().take(page_count).map(|f| f.0).collect());
         Ok(DeviceMapping {
             physical: self.pixels.memory.physical_address().0,
+            frames,
             write_combining: false,
             owner: Some(self.pixels.clone()),
         })

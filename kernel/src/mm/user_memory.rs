@@ -161,8 +161,18 @@ pub fn mmap_device(
         let flags = page_flags(protection).with_cache(mapping.write_combining, false);
         let mut mapped = change.new.start;
         let mut result = Ok(());
-        for page in pages(&change.new) {
-            let frame = crate::mm::PhysFrame(physical + (page - change.new.start));
+        for (page_idx, page) in pages(&change.new).enumerate() {
+            let frame_addr = match mapping.frames.as_deref() {
+                Some(frames) => {
+                    let Some(&addr) = frames.get(page_idx) else {
+                        result = Err(Errno::EINVAL);
+                        break;
+                    };
+                    addr
+                }
+                None => physical + (page - change.new.start),
+            };
+            let frame = crate::mm::PhysFrame(frame_addr);
             if owned
                 .space
                 .map_device(VirtAddr(page), frame, flags, mapping.owner.clone())

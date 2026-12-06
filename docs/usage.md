@@ -116,39 +116,46 @@ and Interrupt Remapping in QEMU, boot on `q35` with `kernel-irqchip=split` and
 either `intel-iommu` or `amd-iommu`:
 
 ```sh
-# Intel VT-d with Queued Invalidation + Interrupt Remapping (BIOS / UEFI)
-make run-debug QEMU_ARGS="-machine q35,kernel-irqchip=split -device intel-iommu,intremap=on"
-make run-uefi-debug QEMU_ARGS="-machine q35,kernel-irqchip=split -device intel-iommu,intremap=on"
+# Intel VT-d with Queued Invalidation + Interrupt Remapping + x2APIC (BIOS / UEFI)
+make run-debug QEMU_ARGS="-cpu max -machine q35,kernel-irqchip=split -device intel-iommu,intremap=on,eim=on"
+make run-uefi-debug QEMU_ARGS="-cpu max -machine q35,kernel-irqchip=split -device intel-iommu,intremap=on,eim=on"
 
-# AMD-Vi with DMA + Interrupt Remapping (BIOS / UEFI)
-make run-debug QEMU_ARGS="-machine q35,kernel-irqchip=split -device amd-iommu,intremap=on,dma-remap=on"
-make run-uefi-debug QEMU_ARGS="-machine q35,kernel-irqchip=split -device amd-iommu,intremap=on,dma-remap=on"
+# AMD-Vi with DMA + Interrupt Remapping + x2APIC (BIOS / UEFI)
+make run-debug QEMU_ARGS="-cpu max -machine q35,kernel-irqchip=split -device amd-iommu,intremap=on,dma-remap=on,xtsup=on"
+make run-uefi-debug QEMU_ARGS="-cpu max -machine q35,kernel-irqchip=split -device amd-iommu,intremap=on,dma-remap=on,xtsup=on"
 ```
 
 - `kernel-irqchip=split` is required by QEMU when `intremap=on` is used with KVM
   (and is safe under software TCG emulation too).
 - `dma-remap=on` is required for QEMU's `amd-iommu`, which leaves DMA remapping
-  off by default.
+  off by default; `eim=on` (Intel VT-d) and `xtsup=on` (AMD-Vi) enable x2APIC
+  Interrupt Remapping.
 - For VirtIO PCI devices (such as `virtio-rng-pci` or `virtio-gpu-pci`), append
   `,iommu_platform=on` to the device flags so QEMU routes VirtIO DMA through the
   virtual IOMMU (SaeOS negotiates `VIRTIO_F_ACCESS_PLATFORM` automatically).
 
-Inspect the active backend, Queued Invalidation / Interrupt Remapping status,
-2 MiB huge-page counts, hardware units, domains, and recorded faults from the
-shell with `cat /proc/iommu`. Override the runtime policy with `CMDLINE`:
+Inspect the active backend, Queued Invalidation / Interrupt Remapping / x2APIC
+status, 2 MiB and 1 GiB huge-page counts, hardware units, domains, and recorded
+faults from the shell with `cat /proc/iommu`. Override the runtime policy with
+`CMDLINE`:
 
 - `saeos.iommu=strict` (default): per-device/per-group IOVA translation, 2 MiB
-  huge I/O pages, scatter-gather DMA support, and fault isolation.
+  and 1 GiB huge I/O pages, scatter-gather and zero-copy streaming DMA support,
+  and fault isolation.
 - `saeos.iommu=passthrough` (or `pt`): IOMMU active in identity passthrough.
 - `saeos.iommu=off` (or `disabled`): skip IOMMU initialization completely.
 - `saeos.iommu.intremap=on|off` (default `on`): enable or disable Interrupt
   Remapping independently of DMA remapping.
+- `saeos.x2apic=on|off` (default `on`): enable or disable x2APIC Local APIC MSR
+  mode + x2APIC Interrupt Remapping (requires `intremap=on` and IOMMU EIM / XT
+  support).
 
 Run `make iommu-test` to execute the automated BIOS and UEFI tests covering
-Intel VT-d (QI + IR + SID spoofing protection), AMD-Vi (IR + private IRT
-isolation), strict translation, unmapped/read-only DMA fault trapping, 2 MiB
-huge I/O pages, scatter-gather DMA, `intremap=off`, passthrough, and `off`
-modes.
+Intel VT-d (QI + IR + x2APIC EIM + SID spoofing protection), AMD-Vi (IR +
+x2APIC GA/XT + private IRT isolation), multi-vector MSI-X, ACPI `MCFG` ECAM,
+HPET scope discovery, strict translation, unmapped/read-only DMA fault trapping,
+2 MiB and 1 GiB huge I/O pages, scatter-gather and zero-copy `StreamingDma`,
+`x2apic=off`, `intremap=off`, passthrough, and `off` modes.
 
 ## Framebuffers and VirtIO-GPU in QEMU
 

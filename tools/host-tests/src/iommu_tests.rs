@@ -8,11 +8,12 @@
 use crate::dma::DmaConstraints;
 use crate::iommu::{
     amdvi_tables::{
-        AmdCommand, AmdEvent, AmdIrte, AmdPte, DeviceTableEntry, dev_tab_base_reg, ring_base_reg,
+        AmdCommand, AmdEvent, AmdIrte, AmdIrte128, AmdPte, DeviceTableEntry, dev_tab_base_reg,
+        ring_base_reg,
     },
     dmar::{
-        self, DRHD_INCLUDE_PCI_ALL, DeviceScope, DmarError, SCOPE_IOAPIC, SCOPE_PCI_ENDPOINT,
-        SCOPE_PCI_SUB_HIERARCHY, resolve_scope_sid,
+        self, DRHD_INCLUDE_PCI_ALL, DeviceScope, DmarError, SCOPE_IOAPIC, SCOPE_MSI_CAPABLE_HPET,
+        SCOPE_PCI_ENDPOINT, SCOPE_PCI_SUB_HIERARCHY, resolve_scope_sid,
     },
     group::{AliasHint, build_groups},
     iova::{IovaAllocator, MIN_IOVA, MSI_WINDOW_END, MSI_WINDOW_START, PAGE_SIZE},
@@ -27,8 +28,10 @@ use crate::iommu::{
     },
 };
 use crate::pci::{
-    config::{Address, CAPABILITY_PCIE},
+    config::{Address, CAPABILITY_MSIX, CAPABILITY_PCIE, ConfigSpace},
     device::{HEADER_BRIDGE, PciDevice},
+    mcfg::{self, ECAM_BUS_BYTES, McfgError},
+    msix::MsixCapability,
 };
 use crate::vmap::VmapAllocator;
 
@@ -320,10 +323,12 @@ fn iommu_groups_isolate_pcie_and_alias_conventional_bridges() {
     ];
     let hints = vec![
         AliasHint {
+            segment: 0,
             dev_id: Address::new(0, 5, 0).requester_id(),
             alias_id: Address::new(0, 6, 0).requester_id(),
         },
         AliasHint {
+            segment: 0,
             dev_id: Address::new(0, 5, 1).requester_id(),
             alias_id: Address::new(0, 6, 0).requester_id(),
         },
@@ -648,4 +653,173 @@ fn vmap_allocator_splits_coalesces_and_recovers() {
     assert_eq!(alloc.free_pages(), 16);
     assert_eq!(alloc.alloc(16), Some(base));
     assert_eq!(alloc.alloc(0), None);
+}
+
+#[test]
+fn x2apic_irte_and_1g_huge_page_encodings() {
+    // VT-d 1 GiB SLLPS (bit 35) + 2 MiB SLLPS (bit 34).
+    let caps = VtdCaps::new(
+        (1 << 34) | (1 << 35) | (18 << 48),
+        (1 << 1) | (1 << 3) | (1 << 4),
+    );
+    assert!(caps.supports_2m_pages());
+    assert!(caps.supports_1g_pages());
+    assert_eq!(caps.mamv(), 18);
+
+    // VT-d 1 GiB SLPT PDPT leaf.
+    let vtd_1g = SlptEntry::leaf_1g(0x0000_0001_4000_0000, true, false, true);
+    assert!(vtd_1g.is_present());
+    assert!(vtd_1g.is_superpage());
+    assert!(vtd_1g.readable() && !vtd_1g.writable());
+    assert_eq!(vtd_1g.phys_1g(), 0x0000_0001_4000_0000);
+
+    // VT-d x2APIC IRTE places the full 32-bit x2APIC ID in low[63:32].
+    let vtd_x2 = VtdIrte::remapped_x2apic(0x1234_5678, 0x51, false, 0x0108);
+    assert!(vtd_x2.is_present());
+    assert_eq!(vtd_x2.dest_apic_id_x2apic(), 0x1234_5678);
+    assert_eq!(vtd_x2.vector(), 0x51);
+    assert!(!vtd_x2.level_triggered());
+    assert_eq!(vtd_x2.source_id(), 0x0108);
+    assert_eq!(vtd_x2.svt(), 0b01);
+
+    // AMD-Vi 128-bit x2APIC IRTE (`GAEn = 1`, Spec Table 22):
+    // low[31:8] = dest[23:0], high[7:0] = vector, high[63:56] = dest[31:24].
+    let amd_x2 = AmdIrte128::remapped_x2apic(0xab12_3456, 0x62, true);
+    assert!(amd_x2.is_enabled());
+    assert!(amd_x2.request_eoi());
+    assert_eq!(amd_x2.destination(), 0xab12_3456);
+    assert_eq!(amd_x2.vector(), 0x62);
+    assert_eq!(amd_x2.high & 0xff, 0x62);
+    assert_eq!(amd_x2.high >> 56, 0xab);
+
+    // AMD-Vi 1 GiB leaf PTE (`NextLevel = 0`) + Table 58 1 GiB invalidation mask.
+    let amd_1g = AmdPte::leaf_1g(0x0000_0002_0000_0000, true, true);
+    assert!(amd_1g.is_present());
+    assert!(amd_1g.is_leaf());
+    assert_eq!(amd_1g.phys_1g(), 0x0000_0002_0000_0000);
+
+    // 1 GiB = 2^30 bytes -> Table 58 sets bits 28:12 = 1 (0x1fff_f000), bit 29 = 0, S=1, PDE=1.
+    let inv_1g = AmdCommand::invalidate_pages_sized(11, 0x0000_0001_4000_0000, 1 << 30);
+    assert_eq!(inv_1g.opcode(), AmdCommand::OP_INVALIDATE_IOMMU_PAGES);
+    assert_eq!(inv_1g.words[1] & 0xffff, 11);
+    assert_eq!(inv_1g.words[2], 0x5fff_f003);
+    assert_eq!(inv_1g.words[3], 1);
+}
+
+#[test]
+fn msix_capability_parse_and_control() {
+    use core::cell::RefCell;
+
+    struct FakeConfig(RefCell<[u8; 256]>);
+    impl ConfigSpace for FakeConfig {
+        fn read32(&self, _addr: Address, offset: u8) -> u32 {
+            let idx = (offset & !3) as usize;
+            let bytes = self.0.borrow();
+            u32::from_le_bytes(bytes[idx..idx + 4].try_into().unwrap())
+        }
+        fn write32(&self, _addr: Address, offset: u8, value: u32) {
+            let idx = (offset & !3) as usize;
+            self.0.borrow_mut()[idx..idx + 4].copy_from_slice(&value.to_le_bytes());
+        }
+    }
+
+    let mut raw = [0u8; 256];
+    let cap_off = 0xa0usize;
+    raw[cap_off] = CAPABILITY_MSIX;
+    raw[cap_off + 1] = 0; // next = 0
+    // Message Control: table size = 4 (5 entries -> encoded N-1 = 4), enable=0, mask=0.
+    raw[cap_off + 2..cap_off + 4].copy_from_slice(&4u16.to_le_bytes());
+    // Table Offset/BIR: BAR 3, offset 0x0000.
+    raw[cap_off + 4..cap_off + 8].copy_from_slice(&3u32.to_le_bytes());
+    // PBA Offset/BIR: BAR 3, offset 0x2000.
+    raw[cap_off + 8..cap_off + 12].copy_from_slice(&(0x2000u32 | 3).to_le_bytes());
+
+    let cfg = FakeConfig(RefCell::new(raw));
+    let addr = Address::new(0, 2, 0);
+    let cap = MsixCapability::read(&cfg, addr, cap_off as u8);
+    assert_eq!(cap.table_size, 5);
+    assert_eq!(cap.table_bar, 3);
+    assert_eq!(cap.table_offset, 0);
+    assert_eq!(cap.pba_bar, 3);
+    assert_eq!(cap.pba_offset, 0x2000);
+    assert!(!cap.is_enabled(&cfg, addr));
+    assert_eq!(cap.table_bytes(), 5 * 16);
+
+    crate::pci::msix::set_control(&cfg, addr, &cap, true, false);
+    assert!(cap.is_enabled(&cfg, addr));
+    crate::pci::msix::set_control(&cfg, addr, &cap, false, false);
+    assert!(!cap.is_enabled(&cfg, addr));
+}
+
+#[test]
+fn mcfg_parse_and_ecam_address_math() {
+    let mut raw = vec![0u8; 44 + 32];
+    raw[0..4].copy_from_slice(b"MCFG");
+    // Entry 0: base 0xb000_0000, seg 0, buses 0..=255
+    raw[44..52].copy_from_slice(&0xb000_0000u64.to_le_bytes());
+    raw[52..54].copy_from_slice(&0u16.to_le_bytes());
+    raw[54] = 0;
+    raw[55] = 255;
+    // Entry 1: base 0xc000_0000, seg 1, buses 0..=15
+    raw[60..68].copy_from_slice(&0xc000_0000u64.to_le_bytes());
+    raw[68..70].copy_from_slice(&1u16.to_le_bytes());
+    raw[70] = 0;
+    raw[71] = 15;
+    finalize_acpi_checksum(&mut raw);
+
+    let segs = mcfg::parse(&raw).unwrap();
+    assert_eq!(segs.len(), 2);
+    assert!(segs[0].covers(0, 0x20));
+    assert!(!segs[0].covers(1, 0));
+    assert_eq!(
+        segs[0].bus_phys_base(0x20),
+        Some(0xb000_0000 + 0x20 * ECAM_BUS_BYTES)
+    );
+    assert!(segs[1].covers(1, 15));
+    assert!(!segs[1].covers(1, 16));
+    assert_eq!(segs[1].bus_phys_base(16), None);
+    assert_eq!(
+        mcfg::McfgSegment::in_bus_offset(0x1f, 7, 0x3c),
+        (0x1f << 15) | (7 << 12) | 0x3c
+    );
+
+    // Address display: segment 0 omits prefix, non-zero segment includes 4-hex prefix.
+    assert_eq!(format!("{}", Address::new(0, 2, 0)), "00:02.0");
+    assert_eq!(
+        format!("{}", Address::new_in_segment(1, 0, 2, 0)),
+        "0001:00:02.0"
+    );
+
+    // Bad checksum & bad signature rejected.
+    let mut bad_ck = raw.clone();
+    bad_ck[50] ^= 1;
+    assert_eq!(mcfg::parse(&bad_ck), Err(McfgError::BadChecksum));
+    let mut bad_sig = raw;
+    bad_sig[0] = b'X';
+    finalize_acpi_checksum(&mut bad_sig);
+    assert_eq!(mcfg::parse(&bad_sig), Err(McfgError::BadSignature));
+}
+
+#[test]
+fn multi_segment_iommu_groups_and_hpet_scope() {
+    let seg0_dev = make_pci_device(Address::new_in_segment(0, 0, 4, 0), None, true);
+    let seg1_dev = make_pci_device(Address::new_in_segment(1, 0, 4, 0), None, true);
+    let groups = build_groups(&[seg0_dev, seg1_dev], &[]);
+    assert_eq!(groups.len(), 2);
+    assert_ne!(groups[0].id, groups[1].id);
+    assert_eq!(groups[0].segment, 0);
+    assert_eq!(groups[1].segment, 1);
+    assert!(groups[0].contains_device(Address::new_in_segment(0, 0, 4, 0)));
+    assert!(!groups[0].contains_device(Address::new_in_segment(1, 0, 4, 0)));
+    assert!(groups[1].contains_device(Address::new_in_segment(1, 0, 4, 0)));
+
+    // DMAR MSI-capable HPET scope resolves to its requester ID.
+    let hpet_scope = DeviceScope {
+        scope_type: SCOPE_MSI_CAPABLE_HPET,
+        enumeration_id: 0,
+        start_bus: 0,
+        path: vec![(0x1f, 0)],
+    };
+    let hpet_sid = resolve_scope_sid(&hpet_scope, |_, _, _| None);
+    assert_eq!(hpet_sid, Some(0x00f8));
 }

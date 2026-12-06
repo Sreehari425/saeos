@@ -219,9 +219,29 @@ pub fn notify_end_of_interrupt(vector: u8) {
 
 /// The Local APIC ID MSI messages should target, or `None` in legacy PIC
 /// mode, where nothing would deliver them (and nothing would take the EOI).
-pub fn msi_destination() -> Option<u8> {
+pub fn msi_destination() -> Option<u32> {
     let controller = CONTROLLER.lock();
-    (controller.mode == ControllerKind::Apic).then(|| controller.lapic.id() as u8)
+    (controller.mode == ControllerKind::Apic).then(|| controller.lapic.id())
+}
+
+/// Whether the CPU supports x2APIC MSR mode and the APIC controller is active.
+pub fn x2apic_supported() -> bool {
+    let controller = CONTROLLER.lock();
+    controller.mode == ControllerKind::Apic && LocalApic::x2apic_supported()
+}
+
+/// Whether the Local APIC is currently operating in x2APIC MSR mode.
+pub fn x2apic_enabled() -> bool {
+    CONTROLLER.lock().lapic.is_x2apic()
+}
+
+/// Switch the active Local APIC from xAPIC MMIO mode to x2APIC MSR mode.
+pub fn enable_x2apic() -> Result<u32, &'static str> {
+    let mut controller = CONTROLLER.lock();
+    if controller.mode != ControllerKind::Apic {
+        return Err("cannot enable x2APIC outside APIC mode");
+    }
+    controller.lapic.enable_x2apic()
 }
 
 /// Collect every programmed IOAPIC redirection entry (ignoring unused `0xFF`

@@ -77,6 +77,7 @@ mod kernel {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct FaultEvent {
         pub unit: u8,
+        pub segment: u16,
         pub source_id: u16,
         pub address: u64,
         pub is_write: bool,
@@ -146,7 +147,7 @@ mod kernel {
         let count = FAULT_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
         FAULT_RING.lock().push(event);
         if count <= 16 {
-            let addr = Address::from_requester_id(event.source_id);
+            let addr = Address::from_requester_id_in_segment(event.segment, event.source_id);
             crate::kwarn!(
                 "iommu: fault unit={} dev={} {} iova={:#x} reason={:#x} ({})",
                 event.unit,
@@ -183,10 +184,19 @@ mod kernel {
                 Self::Passthrough => 0,
             }
         }
+
+        fn mapped_1g_pages(&self) -> usize {
+            match self {
+                Self::Vtd(slpt) => slpt.mapped_1g_pages(),
+                Self::AmdVi(pt) => pt.mapped_1g_pages(),
+                Self::Passthrough => 0,
+            }
+        }
     }
 
     struct Domain {
         id: u16,
+        segment: u16,
         unit_index: usize,
         members: Vec<Address>,
         requester_ids: Vec<u16>,
@@ -250,12 +260,24 @@ mod kernel {
         }
     }
 
+    fn parse_cmdline_x2apic() -> bool {
+        match crate::cmdline::params().get("saeos.x2apic") {
+            None | Some("on") | Some("1") | Some("true") => true,
+            Some("off") | Some("0") | Some("false") | Some("disabled") => false,
+            Some(other) => {
+                crate::kwarn!("iommu: unknown saeos.x2apic={:?}; using on", other);
+                true
+            }
+        }
+    }
+
     /// Discover firmware IOMMU tables (`DMAR` / `IVRS`), build PCI isolation
-    /// groups, and activate DMA remapping (and Interrupt Remapping if supported)
-    /// before PCI drivers probe.
+    /// groups, and activate DMA remapping (and Interrupt Remapping / x2APIC
+    /// if supported) before PCI drivers probe.
     pub fn init(rsdp_addr: Option<u64>, devices: &[PciDevice]) {
         let mode = parse_cmdline_mode();
         let intremap_requested = parse_cmdline_intremap();
+        let x2apic_requested = parse_cmdline_x2apic();
         let mut state = STATE.lock();
         state.mode = mode;
 
@@ -273,21 +295,30 @@ mod kernel {
             match dmar::parse(&dmar_bytes) {
                 Ok(table) => {
                     let groups = build_groups(devices, &[]);
-                    match VtdBackend::init(&table, devices, &groups, mode, intremap_requested) {
+                    match VtdBackend::init(
+                        &table,
+                        devices,
+                        &groups,
+                        mode,
+                        intremap_requested,
+                        x2apic_requested,
+                    ) {
                         Ok((backend, group_tables)) => {
                             let domains = build_vtd_domains(&backend, &groups, group_tables, mode);
                             let unit_count = backend.units.len();
                             let aw = backend.units[0].aw.bits();
                             let qi = backend.qi_enabled();
                             let ir = backend.ir_enabled();
+                            let x2apic = backend.x2apic_enabled();
                             let domain_count = domains.len();
                             state.backend = Backend::IntelVtd(backend);
                             state.domains = domains;
                             crate::kinfo!(
-                                "iommu: intel-vtd active (mode={}, qi={}, ir={}, {} unit(s), {}-bit AW, {} domains)",
+                                "iommu: intel-vtd active (mode={}, qi={}, ir={}, x2apic={}, {} unit(s), {}-bit AW, {} domains)",
                                 mode.as_str(),
                                 if qi { "on" } else { "off" },
                                 if ir { "on" } else { "off" },
+                                if x2apic { "on" } else { "off" },
                                 unit_count,
                                 aw,
                                 domain_count
@@ -311,19 +342,28 @@ mod kernel {
                 Ok(table) => {
                     let alias_hints = collect_ivrs_aliases(&table);
                     let groups = build_groups(devices, &alias_hints);
-                    match AmdViBackend::init(&table, devices, &groups, mode, intremap_requested) {
+                    match AmdViBackend::init(
+                        &table,
+                        devices,
+                        &groups,
+                        mode,
+                        intremap_requested,
+                        x2apic_requested,
+                    ) {
                         Ok((backend, group_tables)) => {
                             let domains =
                                 build_amdvi_domains(&backend, &groups, group_tables, mode);
                             let unit_count = backend.units.len();
                             let ir = backend.ir_enabled();
+                            let x2apic = backend.x2apic_enabled();
                             let domain_count = domains.len();
                             state.backend = Backend::AmdVi(backend);
                             state.domains = domains;
                             crate::kinfo!(
-                                "iommu: amd-vi active (mode={}, ir={}, {} unit(s), 48-bit AW, {} domains)",
+                                "iommu: amd-vi active (mode={}, ir={}, x2apic={}, {} unit(s), 48-bit AW, {} domains)",
                                 mode.as_str(),
                                 if ir { "on" } else { "off" },
+                                if x2apic { "on" } else { "off" },
                                 unit_count,
                                 domain_count
                             );
@@ -349,7 +389,11 @@ mod kernel {
             for entry in &ivhd.entries {
                 match *entry {
                     IvhdDeviceEntry::AliasSelect { dev_id, alias_id } => {
-                        hints.push(AliasHint { dev_id, alias_id });
+                        hints.push(AliasHint {
+                            segment: ivhd.segment,
+                            dev_id,
+                            alias_id,
+                        });
                     }
                     IvhdDeviceEntry::AliasRange {
                         start,
@@ -357,7 +401,11 @@ mod kernel {
                         alias_id,
                     } => {
                         for dev_id in start..=end {
-                            hints.push(AliasHint { dev_id, alias_id });
+                            hints.push(AliasHint {
+                                segment: ivhd.segment,
+                                dev_id,
+                                alias_id,
+                            });
                         }
                     }
                     _ => {}
@@ -378,7 +426,7 @@ mod kernel {
             let Some(group) = groups.iter().find(|g| g.id == group_id) else {
                 continue;
             };
-            let rmrr_ranges = backend.rmrr_ranges_for(&group.requester_ids);
+            let rmrr_ranges = backend.rmrr_ranges_for(group.segment, &group.requester_ids);
             let reserved_regions = rmrr_ranges.len();
             let (iova, table) = match (mode, slpt) {
                 (IommuMode::Strict, Some(slpt)) => {
@@ -392,6 +440,7 @@ mod kernel {
             };
             domains.push(Domain {
                 id: group.id,
+                segment: group.segment,
                 unit_index,
                 members: group.members.clone(),
                 requester_ids: group.requester_ids.clone(),
@@ -428,6 +477,7 @@ mod kernel {
             };
             domains.push(Domain {
                 id: group.id,
+                segment: group.segment,
                 unit_index,
                 members: group.members.clone(),
                 requester_ids: group.requester_ids.clone(),
@@ -452,9 +502,10 @@ mod kernel {
     }
 
     /// Map `pages` contiguous physical frames at `phys` into `device`'s IOMMU
-    /// domain. Automatically promotes 2 MiB-aligned spans (`>= 512` pages) to
-    /// 2 MiB huge I/O pages when hardware supports them. Returns `Ok(None)` if
-    /// no strict IOMMU domain covers `device`.
+    /// domain. Automatically promotes 1 GiB-aligned spans (`>= 262_144` pages)
+    /// and 2 MiB-aligned spans (`>= 512` pages) to huge I/O pages when hardware
+    /// supports them. Returns `Ok(None)` if no strict IOMMU domain covers
+    /// `device`.
     pub fn map_dma(
         device: Address,
         phys: PhysAddr,
@@ -464,6 +515,8 @@ mod kernel {
     ) -> Result<Option<DmaMapping>, DmaError> {
         const PAGE_2M: u64 = 2 * 1024 * 1024;
         const PAGES_PER_2M: usize = 512;
+        const PAGE_1G: u64 = 1024 * 1024 * 1024;
+        const PAGES_PER_1G: usize = 262_144;
 
         let mut state = STATE.lock();
         if state.mode != IommuMode::Strict || state.backend_kind() == BackendKind::None {
@@ -479,14 +532,23 @@ mod kernel {
         };
 
         let unit_index = state.domains[domain_idx].unit_index;
-        let allow_2m = match &state.backend {
-            Backend::IntelVtd(vtd) => vtd.units[unit_index].caps.supports_2m_pages(),
-            Backend::AmdVi(_) => true,
-            Backend::None => false,
+        let (allow_1g, allow_2m) = match &state.backend {
+            Backend::IntelVtd(vtd) => (
+                vtd.units[unit_index].caps.supports_1g_pages(),
+                vtd.units[unit_index].caps.supports_2m_pages(),
+            ),
+            Backend::AmdVi(_) => (true, true),
+            Backend::None => (false, false),
         };
 
         let mut effective_constraints = constraints;
-        if allow_2m
+        if allow_1g
+            && pages >= PAGES_PER_1G
+            && phys.0.is_multiple_of(PAGE_1G)
+            && constraints.boundary.is_none_or(|b| b >= PAGE_1G)
+        {
+            effective_constraints.alignment = effective_constraints.alignment.max(PAGE_1G);
+        } else if allow_2m
             && pages >= PAGES_PER_2M
             && phys.0.is_multiple_of(PAGE_2M)
             && constraints.boundary.is_none_or(|b| b >= PAGE_2M)
@@ -506,8 +568,10 @@ mod kernel {
         };
 
         let map_result = match &mut state.domains[domain_idx].table {
-            DomainTable::Vtd(slpt) => slpt.map_pages(iova, phys.0, pages, access, allow_2m),
-            DomainTable::AmdVi(pt) => pt.map_pages(iova, phys.0, pages, access, allow_2m),
+            DomainTable::Vtd(slpt) => {
+                slpt.map_pages(iova, phys.0, pages, access, allow_1g, allow_2m)
+            }
+            DomainTable::AmdVi(pt) => pt.map_pages(iova, phys.0, pages, access, allow_1g, allow_2m),
             DomainTable::Passthrough => return Ok(None),
         };
 
@@ -601,11 +665,22 @@ mod kernel {
 
     /// Allocate an Interrupt Remapping entry for PCI `device` targeting
     /// `(dest_apic_id, vector)`. Returns `None` if Interrupt Remapping is not active.
-    pub fn alloc_msi_irte(device: Address, dest_apic_id: u8, vector: u8) -> Option<RemappedMsi> {
+    pub fn alloc_msi_irte(device: Address, dest_apic_id: u32, vector: u8) -> Option<RemappedMsi> {
         let mut state = STATE.lock();
         match &mut state.backend {
             Backend::IntelVtd(vtd) => vtd.alloc_msi_irte(device, dest_apic_id, vector),
             Backend::AmdVi(amdvi) => amdvi.alloc_msi_irte(device, dest_apic_id, vector),
+            Backend::None => None,
+        }
+    }
+
+    /// Allocate an Interrupt Remapping entry for an ACPI-declared MSI-capable
+    /// HPET (`DMAR` `SCOPE_MSI_CAPABLE_HPET` or `IVRS` `Special { variety: 2 }`).
+    pub fn alloc_hpet_irte(hpet_id: u8, dest_apic_id: u32, vector: u8) -> Option<RemappedMsi> {
+        let mut state = STATE.lock();
+        match &mut state.backend {
+            Backend::IntelVtd(vtd) => vtd.alloc_hpet_irte(hpet_id, dest_apic_id, vector),
+            Backend::AmdVi(amdvi) => amdvi.alloc_hpet_irte(hpet_id, dest_apic_id, vector),
             Backend::None => None,
         }
     }
@@ -702,11 +777,29 @@ mod kernel {
         }
     }
 
+    pub fn x2apic_enabled() -> bool {
+        let state = STATE.lock();
+        match &state.backend {
+            Backend::IntelVtd(vtd) => vtd.x2apic_enabled(),
+            Backend::AmdVi(amdvi) => amdvi.x2apic_enabled(),
+            Backend::None => false,
+        }
+    }
+
     pub fn irte_count() -> usize {
         let state = STATE.lock();
         match &state.backend {
             Backend::IntelVtd(vtd) => vtd.irte_count(),
             Backend::AmdVi(amdvi) => amdvi.irte_count(),
+            Backend::None => 0,
+        }
+    }
+
+    pub fn hpet_count() -> usize {
+        let state = STATE.lock();
+        match &state.backend {
+            Backend::IntelVtd(vtd) => vtd.hpet_count(),
+            Backend::AmdVi(amdvi) => amdvi.hpet_count(),
             Backend::None => 0,
         }
     }
@@ -717,6 +810,15 @@ mod kernel {
             .domains
             .iter()
             .map(|d| d.table.mapped_2m_pages())
+            .sum()
+    }
+
+    pub fn mapped_1g_pages() -> usize {
+        let state = STATE.lock();
+        state
+            .domains
+            .iter()
+            .map(|d| d.table.mapped_1g_pages())
             .sum()
     }
 
@@ -744,25 +846,27 @@ mod kernel {
         match &state.backend {
             Backend::None => None,
             Backend::IntelVtd(vtd) => Some(alloc::format!(
-                "Intel VT-d ({}, qi={}, ir={}, {} unit(s), {}-bit AW, {} domains)",
+                "Intel VT-d ({}, qi={}, ir={}, x2apic={}, {} unit(s), {}-bit AW, {} domains)",
                 state.mode.as_str(),
                 if vtd.qi_enabled() { "on" } else { "off" },
                 if vtd.ir_enabled() { "on" } else { "off" },
+                if vtd.x2apic_enabled() { "on" } else { "off" },
                 vtd.units.len(),
                 vtd.units[0].aw.bits(),
                 state.domains.len()
             )),
             Backend::AmdVi(amdvi) => Some(alloc::format!(
-                "AMD-Vi ({}, ir={}, {} unit(s), 48-bit AW, {} domains)",
+                "AMD-Vi ({}, ir={}, x2apic={}, {} unit(s), 48-bit AW, {} domains)",
                 state.mode.as_str(),
                 if amdvi.ir_enabled() { "on" } else { "off" },
+                if amdvi.x2apic_enabled() { "on" } else { "off" },
                 amdvi.units.len(),
                 state.domains.len()
             )),
         }
     }
 
-    /// `/proc/iommu`: backend, policy mode, QI/IR state, hardware units, domains, and faults.
+    /// `/proc/iommu`: backend, policy mode, QI/IR/x2APIC state, hardware units, domains, and faults.
     #[cfg(feature = "procfs")]
     pub fn proc_text() -> Vec<u8> {
         poll_faults();
@@ -772,15 +876,30 @@ mod kernel {
             Backend::IntelVtd(vtd) => vtd.qi_enabled(),
             _ => false,
         };
-        let (ir, irtes) = match &state.backend {
-            Backend::IntelVtd(vtd) => (vtd.ir_enabled(), vtd.irte_count()),
-            Backend::AmdVi(amdvi) => (amdvi.ir_enabled(), amdvi.irte_count()),
-            Backend::None => (false, 0),
+        let (ir, x2apic, irtes, hpets) = match &state.backend {
+            Backend::IntelVtd(vtd) => (
+                vtd.ir_enabled(),
+                vtd.x2apic_enabled(),
+                vtd.irte_count(),
+                vtd.hpet_count(),
+            ),
+            Backend::AmdVi(amdvi) => (
+                amdvi.ir_enabled(),
+                amdvi.x2apic_enabled(),
+                amdvi.irte_count(),
+                amdvi.hpet_count(),
+            ),
+            Backend::None => (false, false, 0, 0),
         };
         let huge_2m: usize = state
             .domains
             .iter()
             .map(|d| d.table.mapped_2m_pages())
+            .sum();
+        let huge_1g: usize = state
+            .domains
+            .iter()
+            .map(|d| d.table.mapped_1g_pages())
             .sum();
 
         let _ = writeln!(text, "backend: {}", state.backend_kind().as_str());
@@ -791,8 +910,11 @@ mod kernel {
             if qi { "on" } else { "off" }
         );
         let _ = writeln!(text, "intremap: {}", if ir { "on" } else { "off" });
+        let _ = writeln!(text, "x2apic: {}", if x2apic { "on" } else { "off" });
         let _ = writeln!(text, "irtes: {}", irtes);
+        let _ = writeln!(text, "hpets: {}", hpets);
         let _ = writeln!(text, "mapped_2m_pages: {}", huge_2m);
+        let _ = writeln!(text, "mapped_1g_pages: {}", huge_1g);
         let _ = writeln!(text, "faults: {}", fault_count());
 
         match &state.backend {
@@ -801,7 +923,7 @@ mod kernel {
                 for unit in &vtd.units {
                     let _ = writeln!(
                         text,
-                        "unit {}: intel-vtd base={:#x} seg={} aw={}bit coherent={} cm={} pt={} qi={} ir={} 2m={} irq={:?}",
+                        "unit {}: intel-vtd base={:#x} seg={} aw={}bit coherent={} cm={} pt={} qi={} ir={} x2apic={} 2m={} 1g={} irq={:?}",
                         unit.index,
                         unit.register_base,
                         unit.segment,
@@ -811,7 +933,9 @@ mod kernel {
                         unit.caps.pass_through(),
                         unit.qi_enabled(),
                         unit.ir_enabled(),
+                        unit.x2apic_enabled(),
                         unit.caps.supports_2m_pages(),
+                        unit.caps.supports_1g_pages(),
                         unit.fault_vector
                     );
                 }
@@ -820,13 +944,17 @@ mod kernel {
                 for unit in &amdvi.units {
                     let _ = writeln!(
                         text,
-                        "unit {}: amd-vi base={:#x} seg={} dev={} aw=48bit efr={:#x} ir={} irq={:?}",
+                        "unit {}: amd-vi base={:#x} seg={} dev={} aw=48bit efr={:#x} ir={} x2apic={} irq={:?}",
                         unit.index,
                         unit.ivhd.iommu_base,
                         unit.ivhd.segment,
-                        Address::from_requester_id(unit.ivhd.device_id),
+                        Address::from_requester_id_in_segment(
+                            unit.ivhd.segment,
+                            unit.ivhd.device_id
+                        ),
                         unit.efr,
                         unit.ir_enabled,
+                        unit.x2apic_mode,
                         unit.event_vector
                     );
                 }
@@ -836,11 +964,13 @@ mod kernel {
         for domain in &state.domains {
             let _ = write!(
                 text,
-                "domain {}: unit={} pages={} pages_2m={} reserved={} devs=",
+                "domain {}: seg={} unit={} pages={} pages_2m={} pages_1g={} reserved={} devs=",
                 domain.id,
+                domain.segment,
                 domain.unit_index,
                 domain.table.mapped_pages(),
                 domain.table.mapped_2m_pages(),
+                domain.table.mapped_1g_pages(),
                 domain.reserved_regions
             );
             for (i, member) in domain.members.iter().enumerate() {
@@ -853,7 +983,7 @@ mod kernel {
                 let _ = write!(text, " aliases=");
                 let mut first = true;
                 for &rid in &domain.requester_ids {
-                    let addr = Address::from_requester_id(rid);
+                    let addr = Address::from_requester_id_in_segment(domain.segment, rid);
                     if !domain.members.contains(&addr) {
                         if !first {
                             text.push(',');
@@ -873,7 +1003,7 @@ mod kernel {
                 text,
                 "fault: unit={} dev={} {} iova={:#x} reason={:#x} ({})",
                 fault.unit,
-                Address::from_requester_id(fault.source_id),
+                Address::from_requester_id_in_segment(fault.segment, fault.source_id),
                 if fault.is_write { "WRITE" } else { "READ" },
                 fault.address,
                 fault.reason,

@@ -315,10 +315,10 @@ impl LegacyScanout {
         height: usize,
     ) -> Result<Self, &'static str> {
         let size = width * height * 4;
-        let staging = DmaBuffer::new(size, DmaConstraints::BELOW_4G)
+        let staging = DmaBuffer::new_scatter(size, DmaConstraints::BELOW_4G)
             .map_err(|_| "could not allocate VirtIO GPU staging pixels")?;
         let backing = transport
-            .alloc_dma(size, DmaConstraints::BELOW_4G)
+            .alloc_dma_scatter(size, DmaConstraints::BELOW_4G)
             .map_err(|_| "could not allocate VirtIO GPU resource backing")?;
         let mode = Mode {
             physical: staging.physical_address().0,
@@ -478,7 +478,7 @@ impl Gpu {
                 .as_ref()
                 .ok_or(Errno::EIO)?
                 .transport
-                .alloc_dma(update.mode.size(), DmaConstraints::BELOW_4G)
+                .alloc_dma_scatter(update.mode.size(), DmaConstraints::BELOW_4G)
                 .map_err(|_| Errno::ENOMEM)?;
             resources.push(ScanoutResource {
                 head: update.head,
@@ -693,7 +693,13 @@ pub fn probe(device: &PciDevice) -> Result<(), &'static str> {
     let modes: Vec<_> = gpu
         .legacy
         .iter()
-        .map(|output| (output.head, output.mode))
+        .map(|output| {
+            let frames = output.staging.scattered_frames().map(|frames| {
+                let addrs: Vec<u64> = frames.iter().map(|f| f.0).collect();
+                alloc::sync::Arc::<[u64]>::from(addrs)
+            });
+            (output.head, output.mode, frames)
+        })
         .collect();
     fb::register_gpu(
         device.address,

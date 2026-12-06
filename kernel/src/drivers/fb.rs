@@ -177,6 +177,7 @@ struct Registered {
     address: Option<Address>,
     name: &'static str,
     mode: Mode,
+    frames: Option<Arc<[u64]>>,
     shares_console: bool,
     head: u32,
     slot: usize,
@@ -230,6 +231,7 @@ pub(crate) fn register(address: Option<Address>, display: Box<dyn Display>) -> b
         address,
         name: display.name(),
         mode,
+        frames: None,
         shares_console,
         head: 0,
         slot: 0,
@@ -240,16 +242,19 @@ pub(crate) fn register(address: Option<Address>, display: Box<dyn Display>) -> b
 }
 
 #[cfg(feature = "virtio-gpu")]
+pub(crate) type GpuScanoutMode = (u32, Mode, Option<Arc<[u64]>>);
+
+#[cfg(feature = "virtio-gpu")]
 pub(crate) fn register_gpu(
     address: Address,
     name: &'static str,
-    modes: &[(u32, Mode)],
+    modes: &[GpuScanoutMode],
     extra: &[(u32, u32)],
     driver: Box<dyn GpuDriver>,
 ) -> bool {
     use crate::syscall::abi::display::GPU_MAX_OUTPUTS;
     let mut heads = 0;
-    for &(head, _) in modes {
+    for &(head, _, _) in modes {
         if head as usize >= GPU_MAX_OUTPUTS || heads & (1 << head) != 0 {
             return false;
         }
@@ -268,15 +273,16 @@ pub(crate) fn register_gpu(
     }
     let controller = Controller::new(Backend::Gpu(driver), modes.len());
     registry.gpus.push((address, controller.clone()));
-    for (slot, &(head, mode)) in modes.iter().enumerate() {
+    for (slot, (head, mode, frames)) in modes.iter().enumerate() {
         registry.displays.push(Arc::new(Registered {
             address: Some(address),
             name,
-            mode,
+            mode: *mode,
+            frames: frames.clone(),
             shares_console: false,
-            head,
+            head: *head,
             slot,
-            native: native::Output::new(mode, extra),
+            native: native::Output::new(*mode, extra),
             controller: controller.clone(),
         }));
     }
@@ -603,11 +609,25 @@ impl Inode for FbHandle {
 
     fn mmap(&self, offset: u64, length: u64) -> FsResult<DeviceMapping> {
         let size = (self.mode.size() as u64).next_multiple_of(4096);
-        if offset.checked_add(length).is_none_or(|end| end > size) {
+        if !offset.is_multiple_of(4096) || offset.checked_add(length).is_none_or(|end| end > size) {
             return Err(Errno::EINVAL);
+        }
+        if let Some(frames) = &self.registered.frames {
+            let start_page = (offset / 4096) as usize;
+            let page_count = usize::try_from(length.div_ceil(4096)).map_err(|_| Errno::EINVAL)?;
+            let slice = frames
+                .get(start_page..start_page.saturating_add(page_count))
+                .ok_or(Errno::EINVAL)?;
+            return Ok(DeviceMapping {
+                physical: slice.first().copied().unwrap_or(self.mode.physical),
+                frames: Some(slice.to_vec()),
+                write_combining: self.mode.write_combining,
+                owner: None,
+            });
         }
         Ok(DeviceMapping {
             physical: self.mode.physical + offset,
+            frames: None,
             write_combining: self.mode.write_combining,
             owner: None,
         })

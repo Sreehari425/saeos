@@ -1,8 +1,8 @@
 //! AMD-Vi (`IVRS`) hardware DMA Remapping backend.
 
 use super::amdvi_tables::{
-    AmdCommand, AmdEvent, AmdIrte, AmdPte, DeviceTableEntry, ctrl, dev_tab_base_reg, reg,
-    ring_base_reg, status,
+    AmdCommand, AmdEvent, AmdIrte, AmdIrte128, AmdPte, DeviceTableEntry, ctrl, dev_tab_base_reg,
+    efr, reg, ring_base_reg, status,
 };
 use super::group::IommuGroup;
 use super::ivrs::{Ivhd, IvhdDeviceEntry, Ivmd, IvrsTable};
@@ -24,17 +24,23 @@ const RING_BYTES: u64 = (RING_ENTRIES * 16) as u64;
 const MAX_EVENT_UNITS: usize = 8;
 const PAGE_2M: u64 = 2 * 1024 * 1024;
 const PAGES_PER_2M: usize = 512;
+const PAGE_1G: u64 = 1024 * 1024 * 1024;
+const PAGES_PER_1G: usize = 262_144;
 /// Legacy AMD-Vi IRT size: `2^9 = 512` 32-bit IRTEs = 2 KiB (in one 4 KiB page).
-const IRT_LEN_POWER: u8 = 9;
-const IRT_ENTRIES: usize = 1 << IRT_LEN_POWER;
+const IRT_LEGACY_LEN_POWER: u8 = 9;
+/// x2APIC (`GAEn = 1`) IRT size: `2^8 = 256` 128-bit IRTEs = 4 KiB (one page).
+const IRT_X2APIC_LEN_POWER: u8 = 8;
 /// IVHD `Special` device variety for an IOAPIC.
 const IVHD_SPECIAL_IOAPIC: u8 = 1;
+/// IVHD `Special` device variety for an MSI-capable HPET.
+const IVHD_SPECIAL_HPET: u8 = 2;
 
 #[derive(Clone, Copy)]
 struct EventUnitInfo {
     mmio_base: u64,
     event_log_virt: u64,
     unit_index: u8,
+    segment: u16,
 }
 
 struct EventUnits {
@@ -75,6 +81,7 @@ pub struct AmdPageTable {
     root: PhysFrame,
     mapped_pages: usize,
     mapped_2m_pages: usize,
+    mapped_1g_pages: usize,
 }
 
 impl AmdPageTable {
@@ -87,6 +94,7 @@ impl AmdPageTable {
             root,
             mapped_pages: 0,
             mapped_2m_pages: 0,
+            mapped_1g_pages: 0,
         })
     }
 
@@ -100,6 +108,10 @@ impl AmdPageTable {
 
     pub fn mapped_2m_pages(&self) -> usize {
         self.mapped_2m_pages
+    }
+
+    pub fn mapped_1g_pages(&self) -> usize {
+        self.mapped_1g_pages
     }
 
     fn table_ptr(frame_phys: u64) -> *mut AmdPte {
@@ -127,14 +139,16 @@ impl AmdPageTable {
     }
 
     /// Map `pages` contiguous 4 KiB pages starting at `iova` -> `phys`,
-    /// promoting 2 MiB-aligned spans to Level-1 (`NextLevel = 0`) huge leaves
-    /// when `allow_2m` is true.
+    /// promoting 1 GiB-aligned spans (`allow_1g`) to Level-2 (`NextLevel = 0`)
+    /// leaves and 2 MiB-aligned spans (`allow_2m`) to Level-1 (`NextLevel = 0`)
+    /// leaves.
     pub fn map_pages(
         &mut self,
         iova: u64,
         phys: u64,
         pages: usize,
         access: DmaAccess,
+        allow_1g: bool,
         allow_2m: bool,
     ) -> Result<(), &'static str> {
         let top_level = (Self::LEVELS as usize) - 1;
@@ -143,6 +157,40 @@ impl AmdPageTable {
             let rem = pages - done;
             let cur_iova = iova + (done as u64) * 4096;
             let cur_phys = phys + (done as u64) * 4096;
+
+            if allow_1g
+                && rem >= PAGES_PER_1G
+                && cur_iova.is_multiple_of(PAGE_1G)
+                && cur_phys.is_multiple_of(PAGE_1G)
+            {
+                let mut table_phys = self.root.0;
+                for level in (3..=top_level).rev() {
+                    let idx = Self::level_index(cur_iova, level);
+                    table_phys = match Self::ensure_dir_child(table_phys, idx, level) {
+                        Ok(next) => next,
+                        Err(err) => {
+                            if done > 0 {
+                                let freed = self.unmap_pages(iova, done);
+                                for frame in freed {
+                                    frame::release_contiguous(frame, AllocationOrder::ZERO);
+                                }
+                            }
+                            return Err(err);
+                        }
+                    };
+                }
+                let pdpt_idx = Self::level_index(cur_iova, 2);
+                let slot = unsafe { Self::table_ptr(table_phys).add(pdpt_idx) };
+                let prev = unsafe { read_volatile(slot) };
+                if !prev.is_present() {
+                    let leaf = AmdPte::leaf_1g(cur_phys, access.read, access.write);
+                    unsafe { write_volatile(slot, leaf) };
+                    self.mapped_1g_pages += 1;
+                    self.mapped_pages += PAGES_PER_1G;
+                    done += PAGES_PER_1G;
+                    continue;
+                }
+            }
 
             if allow_2m
                 && rem >= PAGES_PER_2M
@@ -250,7 +298,7 @@ impl AmdPageTable {
         Ok(())
     }
 
-    /// Unmap `pages` 4 KiB pages starting at `iova` (handling both 2 MiB and
+    /// Unmap `pages` 4 KiB pages starting at `iova` (handling 1 GiB, 2 MiB, and
     /// 4 KiB leaves), pruning empty intermediate tables. Returns freed
     /// page-table frames to release after IOTLB flush.
     pub fn unmap_pages(&mut self, iova: u64, pages: usize) -> Vec<PhysFrame> {
@@ -263,7 +311,7 @@ impl AmdPageTable {
             let mut path = [(0u64, 0usize); 4];
             let mut table_phys = self.root.0;
             let mut reached = true;
-            let mut huge_2m = false;
+            let mut huge_level: Option<usize> = None;
 
             for level in (1..=top_level).rev() {
                 let idx = Self::level_index(cur_iova, level);
@@ -273,8 +321,8 @@ impl AmdPageTable {
                     reached = false;
                     break;
                 }
-                if level == 1 && entry.is_leaf() {
-                    huge_2m = true;
+                if (level == 2 || level == 1) && entry.is_leaf() {
+                    huge_level = Some(level);
                     break;
                 }
                 table_phys = entry.phys();
@@ -285,24 +333,36 @@ impl AmdPageTable {
                 continue;
             }
 
-            let prune_start = if huge_2m {
-                let (pd_phys, pd_idx) = path[1];
-                let pd_slot = unsafe { Self::table_ptr(pd_phys).add(pd_idx) };
-                unsafe { write_volatile(pd_slot, AmdPte::EMPTY) };
-                self.mapped_2m_pages = self.mapped_2m_pages.saturating_sub(1);
-                self.mapped_pages = self.mapped_pages.saturating_sub(PAGES_PER_2M);
-                done += PAGES_PER_2M.min(pages - done);
-                1
-            } else {
-                let leaf_idx = Self::level_index(cur_iova, 0);
-                path[0] = (table_phys, leaf_idx);
-                let leaf_slot = unsafe { Self::table_ptr(table_phys).add(leaf_idx) };
-                if unsafe { read_volatile(leaf_slot) }.is_present() {
-                    unsafe { write_volatile(leaf_slot, AmdPte::EMPTY) };
-                    self.mapped_pages = self.mapped_pages.saturating_sub(1);
+            let prune_start = match huge_level {
+                Some(2) => {
+                    let (pdpt_phys, pdpt_idx) = path[2];
+                    let pdpt_slot = unsafe { Self::table_ptr(pdpt_phys).add(pdpt_idx) };
+                    unsafe { write_volatile(pdpt_slot, AmdPte::EMPTY) };
+                    self.mapped_1g_pages = self.mapped_1g_pages.saturating_sub(1);
+                    self.mapped_pages = self.mapped_pages.saturating_sub(PAGES_PER_1G);
+                    done += PAGES_PER_1G.min(pages - done);
+                    2
                 }
-                done += 1;
-                0
+                Some(1) => {
+                    let (pd_phys, pd_idx) = path[1];
+                    let pd_slot = unsafe { Self::table_ptr(pd_phys).add(pd_idx) };
+                    unsafe { write_volatile(pd_slot, AmdPte::EMPTY) };
+                    self.mapped_2m_pages = self.mapped_2m_pages.saturating_sub(1);
+                    self.mapped_pages = self.mapped_pages.saturating_sub(PAGES_PER_2M);
+                    done += PAGES_PER_2M.min(pages - done);
+                    1
+                }
+                _ => {
+                    let leaf_idx = Self::level_index(cur_iova, 0);
+                    path[0] = (table_phys, leaf_idx);
+                    let leaf_slot = unsafe { Self::table_ptr(table_phys).add(leaf_idx) };
+                    if unsafe { read_volatile(leaf_slot) }.is_present() {
+                        unsafe { write_volatile(leaf_slot, AmdPte::EMPTY) };
+                        self.mapped_pages = self.mapped_pages.saturating_sub(1);
+                    }
+                    done += 1;
+                    0
+                }
             };
 
             for level in prune_start..top_level {
@@ -332,18 +392,22 @@ impl AmdPageTable {
     }
 }
 
-/// Legacy 512-entry (2 KiB in a 4 KiB page) AMD-Vi Interrupt Remapping Table.
+/// Per-device/group AMD-Vi Interrupt Remapping Table (either 512 legacy
+/// 32-bit IRTEs or 256 128-bit `GAEn = 1` / x2APIC IRTEs, both fitting in
+/// a single 4 KiB frame).
 struct AmdIrt {
     table: PhysFrame,
+    ga_mode: bool,
     used: [u64; 8],
     allocated: usize,
 }
 
 impl AmdIrt {
-    fn new() -> Option<Self> {
+    fn new(ga_mode: bool) -> Option<Self> {
         let table = alloc_zeroed_pages(AllocationOrder::ZERO)?;
         Some(Self {
             table,
+            ga_mode,
             used: [0; 8],
             allocated: 0,
         })
@@ -353,11 +417,29 @@ impl AmdIrt {
         self.table.0
     }
 
-    /// Reserve and program `IRT[index]` with `entry`. Returns `false` if the
-    /// index is out of range or already allocated.
-    fn alloc_fixed_slot(&mut self, index: u16, entry: AmdIrte) -> bool {
+    fn len_power(&self) -> u8 {
+        if self.ga_mode {
+            IRT_X2APIC_LEN_POWER
+        } else {
+            IRT_LEGACY_LEN_POWER
+        }
+    }
+
+    fn capacity(&self) -> usize {
+        1usize << self.len_power()
+    }
+
+    /// Reserve and program `IRT[index]`. Returns `false` if the index is out
+    /// of range or already allocated.
+    fn alloc_fixed_slot(
+        &mut self,
+        index: u16,
+        dest_apic_id: u32,
+        vector: u8,
+        req_eoi: bool,
+    ) -> bool {
         let idx = index as usize;
-        if idx >= IRT_ENTRIES {
+        if idx >= self.capacity() {
             return false;
         }
         let mask = 1u64 << (idx % 64);
@@ -366,26 +448,26 @@ impl AmdIrt {
         }
         self.used[idx / 64] |= mask;
         self.allocated += 1;
-        self.write_entry(index, entry);
+        self.write_entry(index, dest_apic_id, vector, req_eoi);
         true
     }
 
-    fn set_fixed_slot(&mut self, index: u16, entry: AmdIrte) {
+    fn set_fixed_slot(&mut self, index: u16, dest_apic_id: u32, vector: u8, req_eoi: bool) {
         let idx = index as usize;
-        if idx < IRT_ENTRIES {
+        if idx < self.capacity() {
             let mask = 1u64 << (idx % 64);
             if self.used[idx / 64] & mask == 0 {
                 self.used[idx / 64] |= mask;
                 self.allocated += 1;
             }
-            self.write_entry(index, entry);
+            self.write_entry(index, dest_apic_id, vector, req_eoi);
         }
     }
 
     fn free_slot(&mut self, index: u16) {
         let idx = index as usize;
-        if idx < IRT_ENTRIES {
-            self.write_entry(index, AmdIrte::EMPTY);
+        if idx < self.capacity() {
+            self.clear_entry(index);
             let mask = 1u64 << (idx % 64);
             if self.used[idx / 64] & mask != 0 {
                 self.used[idx / 64] &= !mask;
@@ -394,10 +476,37 @@ impl AmdIrt {
         }
     }
 
-    fn write_entry(&self, index: u16, entry: AmdIrte) {
-        let slot =
-            unsafe { (phys_to_virt(PhysAddr(self.table.0)).0 as *mut u32).add(index as usize) };
-        unsafe { write_volatile(slot, entry.0) };
+    fn write_entry(&self, index: u16, dest_apic_id: u32, vector: u8, req_eoi: bool) {
+        let base = phys_to_virt(PhysAddr(self.table.0)).0;
+        if self.ga_mode {
+            let entry = AmdIrte128::remapped_x2apic(dest_apic_id, vector, req_eoi);
+            let slot = unsafe { (base as *mut AmdIrte128).add(index as usize) };
+            unsafe {
+                write_volatile(&raw mut (*slot).high, entry.high);
+                fence(Ordering::SeqCst);
+                write_volatile(&raw mut (*slot).low, entry.low);
+            }
+        } else {
+            let entry = AmdIrte::remapped(dest_apic_id as u8, vector, req_eoi);
+            let slot = unsafe { (base as *mut u32).add(index as usize) };
+            unsafe { write_volatile(slot, entry.0) };
+        }
+        fence(Ordering::SeqCst);
+    }
+
+    fn clear_entry(&self, index: u16) {
+        let base = phys_to_virt(PhysAddr(self.table.0)).0;
+        if self.ga_mode {
+            let slot = unsafe { (base as *mut AmdIrte128).add(index as usize) };
+            unsafe {
+                write_volatile(&raw mut (*slot).low, 0);
+                fence(Ordering::SeqCst);
+                write_volatile(&raw mut (*slot).high, 0);
+            }
+        } else {
+            let slot = unsafe { (base as *mut u32).add(index as usize) };
+            unsafe { write_volatile(slot, AmdIrte::EMPTY.0) };
+        }
         fence(Ordering::SeqCst);
     }
 }
@@ -409,6 +518,7 @@ pub struct AmdViUnit {
     pub mmio_base: u64,
     pub efr: u64,
     pub ir_enabled: bool,
+    pub x2apic_mode: bool,
     dev_table: PhysFrame,
     dev_table_entries: usize,
     cmd_buf: PhysFrame,
@@ -418,6 +528,7 @@ pub struct AmdViUnit {
     event_log: PhysFrame,
     group_irts: Vec<(Vec<u16>, AmdIrt)>,
     ioapic_irts: Vec<(u8, u16, AmdIrt)>,
+    hpet_irts: Vec<(u8, u16, AmdIrt)>,
     _event_msi: Option<Msi>,
     pub event_vector: Option<u8>,
 }
@@ -427,10 +538,11 @@ impl AmdViUnit {
         let mmio_base = map_mmio(PhysAddr(ivhd.iommu_base), reg::MMIO_SIZE)?.0;
         let efr = read64(mmio_base, reg::EXT_FEATURES);
 
-        // Size Device Table to cover every discovered PCI bus, the IOMMU's own
-        // bus, and any IVHD Special devices (IOAPIC/HPET).
+        // Size Device Table to cover every discovered PCI bus in this segment,
+        // the IOMMU's own bus, and any IVHD Special devices (IOAPIC/HPET).
         let mut max_bus = devices
             .iter()
+            .filter(|d| d.address.segment == ivhd.segment)
             .map(|d| d.address.bus)
             .max()
             .unwrap_or(0)
@@ -463,6 +575,7 @@ impl AmdViUnit {
             mmio_base,
             efr,
             ir_enabled: false,
+            x2apic_mode: false,
             dev_table,
             dev_table_entries,
             cmd_buf,
@@ -472,9 +585,14 @@ impl AmdViUnit {
             event_log,
             group_irts: Vec::new(),
             ioapic_irts: Vec::new(),
+            hpet_irts: Vec::new(),
             _event_msi: None,
             event_vector: None,
         })
+    }
+
+    pub fn efr_supports_x2apic(&self) -> bool {
+        (self.efr & efr::XT_SUP) != 0 && (self.efr & efr::GA_SUP) != 0
     }
 
     pub fn irte_count(&self) -> usize {
@@ -484,7 +602,8 @@ impl AmdViUnit {
             .iter()
             .map(|(_, _, irt)| irt.allocated)
             .sum();
-        pci + ioapic
+        let hpet: usize = self.hpet_irts.iter().map(|(_, _, irt)| irt.allocated).sum();
+        pci + ioapic + hpet
     }
 
     fn set_dte(&mut self, dev_id: u16, dte: DeviceTableEntry) -> Result<(), &'static str> {
@@ -507,7 +626,11 @@ impl AmdViUnit {
         Ok(())
     }
 
-    fn setup_ioapic_ir(&mut self, configured_rids: &mut Vec<u16>) -> Result<(), &'static str> {
+    fn setup_ioapic_ir(
+        &mut self,
+        ga_mode: bool,
+        configured_rids: &mut Vec<u16>,
+    ) -> Result<(), &'static str> {
         let routes = interrupt_controller::ioapic_routes();
         let specials: Vec<(u8, u16)> = self
             .ivhd
@@ -524,14 +647,17 @@ impl AmdViUnit {
             .collect();
 
         for (ioapic_id, ioapic_dev_id) in specials {
-            let mut irt = AmdIrt::new().ok_or("amdvi: out of memory for IOAPIC IRT")?;
+            let mut irt = AmdIrt::new(ga_mode).ok_or("amdvi: out of memory for IOAPIC IRT")?;
             for route in routes.iter().filter(|r| r.ioapic_id == ioapic_id) {
-                let irte =
-                    AmdIrte::remapped(route.dest_apic_id, route.vector, route.level_triggered);
-                irt.set_fixed_slot(u16::from(route.vector), irte);
+                irt.set_fixed_slot(
+                    u16::from(route.vector),
+                    u32::from(route.dest_apic_id),
+                    route.vector,
+                    route.level_triggered,
+                );
 
-                // In AMD-Vi legacy IR, the IOAPIC RTE stays in standard x86
-                // format with `dest = 0` and `vector = irte_index`.
+                // In AMD-Vi IR (both legacy and GA/x2APIC), the IOAPIC RTE stays
+                // in standard x86 format with `dest = 0` and `vector = irte_index`.
                 let mut low = u32::from(route.vector);
                 if route.active_low {
                     low |= 1 << 13;
@@ -544,12 +670,45 @@ impl AmdViUnit {
                 }
                 interrupt_controller::write_ioapic_rte_raw(route.ioapic_id, route.pin, low, 0);
             }
-            let dte = DeviceTableEntry::blocked(0).with_interrupt_table(irt.phys(), IRT_LEN_POWER);
+            let dte =
+                DeviceTableEntry::blocked(0).with_interrupt_table(irt.phys(), irt.len_power());
             self.set_dte(ioapic_dev_id, dte)?;
             if !configured_rids.contains(&ioapic_dev_id) {
                 configured_rids.push(ioapic_dev_id);
             }
             self.ioapic_irts.push((ioapic_id, ioapic_dev_id, irt));
+        }
+        Ok(())
+    }
+
+    fn setup_hpet_ir(
+        &mut self,
+        ga_mode: bool,
+        configured_rids: &mut Vec<u16>,
+    ) -> Result<(), &'static str> {
+        let specials: Vec<(u8, u16)> = self
+            .ivhd
+            .entries
+            .iter()
+            .filter_map(|entry| match *entry {
+                IvhdDeviceEntry::Special {
+                    handle,
+                    dev_id,
+                    variety,
+                } if variety == IVHD_SPECIAL_HPET => Some((handle, dev_id)),
+                _ => None,
+            })
+            .collect();
+
+        for (hpet_id, hpet_dev_id) in specials {
+            let irt = AmdIrt::new(ga_mode).ok_or("amdvi: out of memory for HPET IRT")?;
+            let dte =
+                DeviceTableEntry::blocked(0).with_interrupt_table(irt.phys(), irt.len_power());
+            self.set_dte(hpet_dev_id, dte)?;
+            if !configured_rids.contains(&hpet_dev_id) {
+                configured_rids.push(hpet_dev_id);
+            }
+            self.hpet_irts.push((hpet_id, hpet_dev_id, irt));
         }
         Ok(())
     }
@@ -600,6 +759,7 @@ impl AmdViUnit {
                     mmio_base: self.mmio_base,
                     event_log_virt: event_virt,
                     unit_index: self.index,
+                    segment: self.ivhd.segment,
                 });
                 table.count += 1;
             }
@@ -607,10 +767,13 @@ impl AmdViUnit {
 
         // Enable physical (unremapped) MSI on the AMD IOMMU PCI device itself.
         let mut control = ctrl::IOMMU_EN | ctrl::EVENT_LOG_EN | ctrl::CMD_BUF_EN | ctrl::COHERENT;
-        if let Some(iommu_pci) = devices
-            .iter()
-            .find(|d| d.address.requester_id() == self.ivhd.device_id)
-            && let Ok(msi) = pci::enable_msi_unremapped(iommu_pci, "amdvi-event", amdvi_event_irq)
+        if self.x2apic_mode {
+            control |= ctrl::GA_EN | ctrl::XT_EN;
+        }
+        if let Some(iommu_pci) = devices.iter().find(|d| {
+            d.address.segment == self.ivhd.segment
+                && d.address.requester_id() == self.ivhd.device_id
+        }) && let Ok(msi) = pci::enable_msi_unremapped(iommu_pci, "amdvi-event", amdvi_event_irq)
         {
             self.event_vector = Some(msi.vector());
             self._event_msi = Some(msi);
@@ -639,7 +802,7 @@ impl AmdViUnit {
     pub fn alloc_msi_irte(
         &mut self,
         source_id: u16,
-        dest_apic_id: u8,
+        dest_apic_id: u32,
         vector: u8,
     ) -> Option<RemappedMsi> {
         if !self.ir_enabled {
@@ -647,15 +810,15 @@ impl AmdViUnit {
         }
         let unit_index = self.index;
         // Use `index = vector` so each device's private IRT still blocks every
-        // unallocated vector (`RemapEn == 0`) while remaining transparently
-        // compatible if an emulator/hypervisor runs `amd-iommu` with `intremap=off`.
+        // unallocated vector (`RemapEn == 0`) while fitting in both legacy
+        // (512-entry) and x2APIC (256-entry) IRTs.
         let index = u16::from(vector);
         let rids_to_flush = {
             let (rids, irt) = self
                 .group_irts
                 .iter_mut()
                 .find(|(rids, _)| rids.contains(&source_id))?;
-            if !irt.alloc_fixed_slot(index, AmdIrte::remapped(dest_apic_id, vector, false)) {
+            if !irt.alloc_fixed_slot(index, dest_apic_id, vector, false) {
                 return None;
             }
             rids.clone()
@@ -668,12 +831,50 @@ impl AmdViUnit {
             crate::kerror!("iommu: amdvi IRT flush on alloc failed: {}", error);
         }
         Some(RemappedMsi {
-            address_low: msi::message_address(dest_apic_id),
+            address_low: msi::message_address((dest_apic_id & 0xff) as u8),
             address_high: 0,
             data: index,
             handle: IrHandle {
                 unit_index,
                 device_id: source_id,
+                index,
+            },
+        })
+    }
+
+    pub fn alloc_hpet_irte(
+        &mut self,
+        hpet_id: u8,
+        dest_apic_id: u32,
+        vector: u8,
+    ) -> Option<RemappedMsi> {
+        if !self.ir_enabled {
+            return None;
+        }
+        let unit_index = self.index;
+        let index = u16::from(vector);
+        let hpet_dev_id = {
+            let (_, dev_id, irt) = self
+                .hpet_irts
+                .iter_mut()
+                .find(|(id, _, _)| *id == hpet_id)?;
+            if !irt.alloc_fixed_slot(index, dest_apic_id, vector, false) {
+                return None;
+            }
+            *dev_id
+        };
+        if let Err(error) =
+            self.submit_and_wait(&[AmdCommand::invalidate_interrupt_table(hpet_dev_id)])
+        {
+            crate::kerror!("iommu: amdvi HPET IRT flush on alloc failed: {}", error);
+        }
+        Some(RemappedMsi {
+            address_low: msi::message_address((dest_apic_id & 0xff) as u8),
+            address_high: 0,
+            data: index,
+            handle: IrHandle {
+                unit_index,
+                device_id: hpet_dev_id,
                 index,
             },
         })
@@ -687,6 +888,13 @@ impl AmdViUnit {
         {
             irt.free_slot(index);
             rids.clone()
+        } else if let Some((_, dev_id, irt)) = self
+            .hpet_irts
+            .iter_mut()
+            .find(|(_, dev_id, _)| *dev_id == source_id)
+        {
+            irt.free_slot(index);
+            alloc::vec![*dev_id]
         } else {
             return;
         };
@@ -750,6 +958,10 @@ impl AmdViUnit {
         iova: u64,
         pages: usize,
     ) -> Result<(), &'static str> {
+        if pages == PAGES_PER_1G && iova.is_multiple_of(PAGE_1G) {
+            return self
+                .submit_and_wait(&[AmdCommand::invalidate_pages_sized(domain_id, iova, PAGE_1G)]);
+        }
         if pages == PAGES_PER_2M && iova.is_multiple_of(PAGE_2M) {
             return self
                 .submit_and_wait(&[AmdCommand::invalidate_pages_sized(domain_id, iova, PAGE_2M)]);
@@ -793,6 +1005,7 @@ fn drain_unit_events(unit: EventUnitInfo) {
             } => {
                 record_fault(FaultEvent {
                     unit: unit.unit_index,
+                    segment: unit.segment,
                     source_id: device_id,
                     address,
                     is_write,
@@ -815,6 +1028,7 @@ fn drain_unit_events(unit: EventUnitInfo) {
             } => {
                 record_fault(FaultEvent {
                     unit: unit.unit_index,
+                    segment: unit.segment,
                     source_id: device_id,
                     address,
                     is_write: false,
@@ -867,6 +1081,7 @@ impl AmdViBackend {
         groups: &[IommuGroup],
         mode: IommuMode,
         intremap_requested: bool,
+        x2apic_requested: bool,
     ) -> Result<(Self, Vec<AmdGroupTable>), &'static str> {
         if table.ivhds.is_empty() {
             return Err("amdvi: IVRS has no IVHD units");
@@ -896,6 +1111,10 @@ impl AmdViBackend {
         let enable_ir = intremap_requested
             && has_ioapic_special
             && interrupt_controller::msi_destination().is_some();
+        let enable_x2apic = enable_ir
+            && x2apic_requested
+            && interrupt_controller::x2apic_supported()
+            && units.iter().all(|u| u.efr_supports_x2apic());
 
         let ivmds = table.ivmds.clone();
         let mut group_tables: Vec<(u16, usize, Option<AmdPageTable>)> =
@@ -908,10 +1127,12 @@ impl AmdViBackend {
         for group in groups {
             // Leave the IOMMU's own PCI device(s) in passthrough without IR so
             // its own event MSI and config space stay unaffected.
-            let is_iommu_dev = units
-                .iter()
-                .any(|u| group.requester_ids.contains(&u.ivhd.device_id));
-            let Some(unit_idx) = Self::find_unit_for_rids(&units, &group.requester_ids) else {
+            let is_iommu_dev = units.iter().any(|u| {
+                u.ivhd.segment == group.segment && group.requester_ids.contains(&u.ivhd.device_id)
+            });
+            let Some(unit_idx) =
+                Self::find_unit_for_rids(&units, group.segment, &group.requester_ids)
+            else {
                 continue;
             };
             let domain_id = group.id;
@@ -921,8 +1142,9 @@ impl AmdViBackend {
                               dte: DeviceTableEntry|
              -> Result<DeviceTableEntry, &'static str> {
                 if enable_ir && !is_iommu_dev {
-                    let irt = AmdIrt::new().ok_or("amdvi: out of memory for PCI IRT")?;
-                    let dte = dte.with_interrupt_table(irt.phys(), IRT_LEN_POWER);
+                    let irt =
+                        AmdIrt::new(enable_x2apic).ok_or("amdvi: out of memory for PCI IRT")?;
+                    let dte = dte.with_interrupt_table(irt.phys(), irt.len_power());
                     unit.group_irts.push((group.requester_ids.clone(), irt));
                     for &rid in &group.requester_ids {
                         if !ir_rids.contains(&rid) {
@@ -972,6 +1194,7 @@ impl AmdViBackend {
                                     write: ivmd.writable(),
                                 },
                                 true,
+                                true,
                             )?;
                         }
                     }
@@ -989,16 +1212,23 @@ impl AmdViBackend {
             }
         }
 
-        // Program IOAPIC IRTs & DTEs when Interrupt Remapping is enabled.
+        // Program IOAPIC and MSI-capable HPET IRTs & DTEs when Interrupt Remapping is enabled.
         if enable_ir {
             for (idx, unit) in units.iter_mut().enumerate() {
-                unit.setup_ioapic_ir(&mut unit_rids[idx])?;
+                unit.setup_ioapic_ir(enable_x2apic, &mut unit_rids[idx])?;
                 for &(_, ioapic_dev_id, _) in &unit.ioapic_irts {
                     if !unit_ir_rids[idx].contains(&ioapic_dev_id) {
                         unit_ir_rids[idx].push(ioapic_dev_id);
                     }
                 }
+                unit.setup_hpet_ir(enable_x2apic, &mut unit_rids[idx])?;
+                for &(_, hpet_dev_id, _) in &unit.hpet_irts {
+                    if !unit_ir_rids[idx].contains(&hpet_dev_id) {
+                        unit_ir_rids[idx].push(hpet_dev_id);
+                    }
+                }
                 unit.ir_enabled = true;
+                unit.x2apic_mode = enable_x2apic;
             }
         }
 
@@ -1011,6 +1241,14 @@ impl AmdViBackend {
             unit.enable(devices, rids, ir_rids)?;
         }
 
+        // Transition Local APIC into x2APIC MSR mode AFTER GAEn=1 & XTEn=1 are live.
+        if enable_x2apic
+            && units.iter().all(|u| u.x2apic_mode)
+            && let Err(error) = interrupt_controller::enable_x2apic()
+        {
+            crate::kwarn!("iommu: amdvi x2APIC handoff failed: {}", error);
+        }
+
         Ok((Self { units, ivmds }, group_tables))
     }
 
@@ -1018,19 +1256,41 @@ impl AmdViBackend {
         self.units.iter().any(|u| u.ir_enabled)
     }
 
+    pub fn x2apic_enabled(&self) -> bool {
+        self.units.iter().any(|u| u.x2apic_mode) && interrupt_controller::x2apic_enabled()
+    }
+
     pub fn irte_count(&self) -> usize {
         self.units.iter().map(|u| u.irte_count()).sum()
+    }
+
+    pub fn hpet_count(&self) -> usize {
+        self.units.iter().map(|u| u.hpet_irts.len()).sum()
     }
 
     pub fn alloc_msi_irte(
         &mut self,
         device: Address,
-        dest_apic_id: u8,
+        dest_apic_id: u32,
         vector: u8,
     ) -> Option<RemappedMsi> {
         let rid = device.requester_id();
-        let unit_idx = Self::find_unit_for_rids(&self.units, &[rid])?;
+        let unit_idx = Self::find_unit_for_rids(&self.units, device.segment, &[rid])?;
         self.units[unit_idx].alloc_msi_irte(rid, dest_apic_id, vector)
+    }
+
+    pub fn alloc_hpet_irte(
+        &mut self,
+        hpet_id: u8,
+        dest_apic_id: u32,
+        vector: u8,
+    ) -> Option<RemappedMsi> {
+        for unit in &mut self.units {
+            if let Some(msg) = unit.alloc_hpet_irte(hpet_id, dest_apic_id, vector) {
+                return Some(msg);
+            }
+        }
+        None
     }
 
     pub fn free_irte(&mut self, handle: IrHandle) {
@@ -1039,14 +1299,15 @@ impl AmdViBackend {
         }
     }
 
-    fn find_unit_for_rids(units: &[AmdViUnit], rids: &[u16]) -> Option<usize> {
+    fn find_unit_for_rids(units: &[AmdViUnit], segment: u16, rids: &[u16]) -> Option<usize> {
         for (idx, unit) in units.iter().enumerate() {
-            if rids.iter().any(|&rid| unit.ivhd.covers(rid)) {
+            if unit.ivhd.segment == segment && rids.iter().any(|&rid| unit.ivhd.covers(rid)) {
                 return Some(idx);
             }
         }
-        // Fallback to unit 0 if firmware omitted explicit device ranges.
-        (!units.is_empty()).then_some(0)
+        // Fallback to the first unit in the same PCI segment if firmware omitted
+        // explicit device ranges.
+        units.iter().position(|u| u.ivhd.segment == segment)
     }
 
     pub fn ivmd_ranges_for(&self, rids: &[u16]) -> Vec<(u64, u64)> {

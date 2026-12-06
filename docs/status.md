@@ -23,14 +23,16 @@ run inside QEMU. The current codebase includes:
   with `ls`, `cat`, `echo`, `mkdir`, `rm`, `mv`, `stat`; Linux-numbered
   syscalls (`fork` with copy-on-write, `execve`, `wait4`, `mmap`, ...),
   console line editing, and libsaeos, a C library in Rust
-- PCI enumeration (buses behind bridges, BARs, capabilities) with a
-  driver-matching layer; `lspci` and `/proc/pci`
-- DMA buffers and MSI interrupts for drivers
+- Multi-segment PCI enumeration (ACPI `MCFG` ECAM + port fallback, buses behind
+  bridges, BARs, capabilities) with a driver-matching layer; `lspci` and `/proc/pci`
+- DMA buffers (contiguous, scatter-gather, zero-copy streaming) and MSI / MSI-X
+  multi-vector interrupts for drivers
 - Hardware IOMMU for Intel VT-d (`DMAR`) and AMD-Vi (`IVRS`) with per-device
-  IOVA isolation, Queued Invalidation, Interrupt Remapping (PCI MSI + IOAPIC
-  with source-ID validation), 2 MiB huge I/O pages, scatter-gather DMA buffers,
-  fault reporting, `saeos.iommu=` / `saeos.iommu.intremap=` policy control, and
-  `/proc/iommu`
+  IOVA isolation, Queued Invalidation, Interrupt Remapping (xAPIC and x2APIC
+  for PCI MSI/MSI-X, IOAPIC, and MSI-capable HPETs with source-ID validation),
+  2 MiB and 1 GiB huge I/O pages, scatter-gather DMA & framebuffer `mmap`,
+  fault reporting, `saeos.iommu=` / `saeos.iommu.intremap=` / `saeos.x2apic=`
+  policy control, and `/proc/iommu`
 - QEMU E1000 Ethernet, DHCPv4, UDP sockets, DNS lookup, and userspace `ping`
 - Sound: Intel HD Audio and AC'97 drivers behind `/dev/dsp` (the OSS
   interface), with sample-rate conversion, and `play` for WAV files

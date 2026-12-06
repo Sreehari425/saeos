@@ -21,8 +21,11 @@ mod test {
     use crate::arch::x86_64::{interrupt_controller, vectors};
     use crate::boot_test::{read_file, user};
     use crate::drivers::pci::{self, Enable, MappedBar, device::PciDevice};
-    use crate::mm::dma::{DmaAccess, DmaBuffer, DmaConstraints};
+    use crate::mm::dma::{DmaAccess, DmaBuffer, DmaConstraints, StreamingDma};
+    use crate::mm::frame::{self, AllocationConstraints, AllocationOrder, PhysAddr};
+    use crate::mm::paging::phys_to_virt;
     use crate::{scheduler, serial_println, time};
+    use alloc::vec;
     use core::ptr::{read_volatile, write_volatile};
     use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -38,12 +41,18 @@ mod test {
     const DEVICE_BUFFER: u64 = 0x40000;
     const LENGTH: usize = 4096;
     const HUGE_2M: usize = 2 * 1024 * 1024;
+    const HUGE_1G: u64 = 1024 * 1024 * 1024;
+    const PAGES_PER_1G: usize = 262_144;
     const EDU_LIMIT: u64 = 1 << 28;
+    const EDU_LIMIT_1G: u64 = 1 << 36;
     const TIMEOUT_MS: u64 = 2000;
 
     static IR_TEST_BASE: AtomicU64 = AtomicU64::new(0);
     static IR_TEST_HITS: AtomicUsize = AtomicUsize::new(0);
     static IR_SPOOF_HITS: AtomicUsize = AtomicUsize::new(0);
+    static MSIX_E1000E_BASE: AtomicU64 = AtomicU64::new(0);
+    static MSIX_HITS_0: AtomicUsize = AtomicUsize::new(0);
+    static MSIX_HITS_1: AtomicUsize = AtomicUsize::new(0);
 
     fn ir_test_irq(_vector: u8) {
         let base = IR_TEST_BASE.load(Ordering::Relaxed);
@@ -61,6 +70,23 @@ mod test {
             unsafe { write_volatile((base + INTERRUPT_ACKNOWLEDGE) as *mut u32, status) };
         }
         IR_SPOOF_HITS.fetch_add(1, Ordering::Release);
+    }
+
+    fn msix_e1000e_irq_0(_vector: u8) {
+        let base = MSIX_E1000E_BASE.load(Ordering::Relaxed);
+        if base != 0 {
+            // Read ICR (`0xC0`) to clear latched interrupt causes.
+            let _ = unsafe { read_volatile((base + 0x00c0) as *const u32) };
+        }
+        MSIX_HITS_0.fetch_add(1, Ordering::Release);
+    }
+
+    fn msix_e1000e_irq_1(_vector: u8) {
+        let base = MSIX_E1000E_BASE.load(Ordering::Relaxed);
+        if base != 0 {
+            let _ = unsafe { read_volatile((base + 0x00c0) as *const u32) };
+        }
+        MSIX_HITS_1.fetch_add(1, Ordering::Release);
     }
 
     fn write32(base: u64, offset: u64, value: u32) {
@@ -116,18 +142,24 @@ mod test {
     }
 
     pub fn iommu_test() -> bool {
-        let wanted = crate::cmdline::params().get("saeos.test.iommu");
-        let wanted_ir = crate::cmdline::params().get("saeos.test.iommu.intremap");
+        let params = crate::cmdline::params();
+        let wanted = params.get("saeos.test.iommu");
+        let wanted_ir = params.get("saeos.test.iommu.intremap");
+        let wanted_x2apic = params.get("saeos.test.iommu.x2apic");
+        let test_1g = params.get("saeos.test.iommu.1g") == Some("on");
         let backend = iommu::backend();
         let mode = iommu::mode();
         let ir_active = iommu::intremap_enabled();
+        let x2apic_active = iommu::x2apic_enabled();
         let qi_active = iommu::queued_invalidation_enabled();
 
         let proc_bytes = read_file("/proc/iommu").unwrap_or_default();
         let proc_text = core::str::from_utf8(&proc_bytes).unwrap_or("");
         let proc_header_ok = proc_text.contains("backend: ")
             && proc_text.contains("mode: ")
-            && proc_text.contains("intremap: ");
+            && proc_text.contains("intremap: ")
+            && proc_text.contains("x2apic: ")
+            && proc_text.contains("mapped_1g_pages: ");
 
         // Verify expected backend/mode when explicitly requested via cmdline.
         let expected_ok = match wanted {
@@ -153,6 +185,7 @@ mod test {
                 backend == BackendKind::None
                     && mode == IommuMode::Off
                     && !ir_active
+                    && !x2apic_active
                     && proc_text.contains("mode: off")
             }
             Some(other) => {
@@ -174,9 +207,31 @@ mod test {
             }
         };
 
+        let expected_x2apic_ok = match wanted_x2apic {
+            None => true,
+            Some("on") => {
+                x2apic_active
+                    && interrupt_controller::x2apic_enabled()
+                    && proc_text.contains("x2apic: on")
+            }
+            Some("off") => {
+                !x2apic_active
+                    && !interrupt_controller::x2apic_enabled()
+                    && proc_text.contains("x2apic: off")
+            }
+            Some(other) => {
+                serial_println!(
+                    "boot-test: iommu: unknown saeos.test.iommu.x2apic={:?}",
+                    other
+                );
+                false
+            }
+        };
+
         if !check("/proc/iommu readable", proc_header_ok)
             | !check("expected backend/mode", expected_ok)
             | !check("expected intremap state", expected_ir_ok)
+            | !check("expected x2apic state", expected_x2apic_ok)
         {
             return false;
         }
@@ -211,11 +266,12 @@ mod test {
                 true
             };
             serial_println!(
-                "boot-test: iommu backend={} mode={} qi={} ir={} identity={}",
+                "boot-test: iommu backend={} mode={} qi={} ir={} x2apic={} identity={}",
                 backend.as_str(),
                 mode.as_str(),
                 qi_active,
                 ir_active,
+                x2apic_active,
                 identity_ok
             );
             return check("direct/passthrough identity address", identity_ok) & ir_ok;
@@ -226,6 +282,8 @@ mod test {
         };
         let edu_str = alloc::format!("{}", edu.address);
         let listed_ok = check("edu listed in /proc/iommu", proc_text.contains(&edu_str));
+        let ecam_ok = check("MCFG ECAM active on Q35", pci::ecam_segment_count() >= 1);
+        let hpet_ok = exercise_hpet_scope(ir_active);
 
         pci::enable(
             &edu,
@@ -249,6 +307,7 @@ mod test {
         } else {
             true
         };
+        let msix_ok = exercise_msix(ir_active);
 
         // Warm up one scatter-gather vmap page so any persistent PML4-384 page
         // table allocated on first use is settled before measuring reclamation.
@@ -262,15 +321,24 @@ mod test {
         let (translation_ok, unmapped_fault_ok, ro_fault_ok) =
             exercise_strict_isolation(base, edu.address);
         let huge_2m_ok = exercise_huge_2m_pages(base, edu.address);
+        let huge_1g_ok = if test_1g {
+            exercise_huge_1g_pages(base, edu.address)
+        } else {
+            true
+        };
         let scatter_ok = exercise_scatter_gather(base, edu.address);
+        let streaming_ok = exercise_streaming_dma(base, edu.address);
         let frames_after = user::settled_free_frames();
 
         serial_println!(
-            "boot-test: iommu backend={} mode={} qi={} ir={} irtes={} faults={} frames {} -> {}",
+            "boot-test: iommu backend={} mode={} qi={} ir={} x2apic={} ecam={} hpets={} irtes={} faults={} frames {} -> {}",
             backend.as_str(),
             mode.as_str(),
             qi_active,
             ir_active,
+            x2apic_active,
+            pci::ecam_segment_count(),
+            iommu::hpet_count(),
             iommu::irte_count(),
             iommu::fault_count(),
             frames_before,
@@ -278,12 +346,17 @@ mod test {
         );
 
         listed_ok
+            & ecam_ok
+            & hpet_ok
             & ir_ok
+            & msix_ok
             & translation_ok
             & unmapped_fault_ok
             & ro_fault_ok
             & huge_2m_ok
+            & huge_1g_ok
             & scatter_ok
+            & streaming_ok
             & check("IOMMU frames reclaimed", frames_before == frames_after)
     }
 
@@ -385,7 +458,7 @@ mod test {
                 let Some(spoof_vec) = vectors::allocate("iommu-ir-spoof", ir_spoof_irq) else {
                     return check("allocate AMD-Vi spoof test vector", false);
                 };
-                let dest = interrupt_controller::msi_destination().unwrap_or(0);
+                let dest = (interrupt_controller::msi_destination().unwrap_or(0) & 0xff) as u8;
                 let reprogrammed = pci::reprogram_msi_raw(
                     edu,
                     pci::msi::message_address(dest),
@@ -526,6 +599,322 @@ mod test {
         drop(sg);
 
         scattered_ok & cross_ok & write_ok
+    }
+
+    /// Exercise MSI-capable HPET scope discovery (`DMAR` `SCOPE_MSI_CAPABLE_HPET`
+    /// or `IVRS` `Special { variety: 2 }`) and IRTE allocation/teardown.
+    fn exercise_hpet_scope(ir_active: bool) -> bool {
+        if !ir_active || iommu::hpet_count() == 0 {
+            return true;
+        }
+        let dest = interrupt_controller::msi_destination().unwrap_or(0);
+        let before = iommu::irte_count();
+        let Some(msg) = iommu::alloc_hpet_irte(0, dest, 0x6f) else {
+            return check("allocate HPET IRTE", false);
+        };
+        let during = iommu::irte_count();
+        iommu::free_irte(msg.handle);
+        let after = iommu::irte_count();
+        check(
+            "HPET IRTE alloc/free lifecycle",
+            during == before + 1 && after == before,
+        )
+    }
+
+    /// Exercise multi-vector MSI-X + Interrupt Remapping on Q35's built-in
+    /// `e1000e` NIC (`8086:10d3`, cap `0x11`, 5 vectors in BAR3).
+    fn exercise_msix(ir_active: bool) -> bool {
+        let Some(nic) = pci::by_id(0x8086, 0x10d3) else {
+            return true;
+        };
+        pci::enable(
+            &nic,
+            Enable {
+                io: false,
+                memory: true,
+                bus_master: true,
+            },
+        );
+        let Ok(MappedBar::Memory { address: base, .. }) = pci::map_bar(&nic, 0) else {
+            return check("e1000e BAR0 mapped for MSI-X", false);
+        };
+        MSIX_E1000E_BASE.store(base, Ordering::Relaxed);
+        MSIX_HITS_0.store(0, Ordering::Release);
+        MSIX_HITS_1.store(0, Ordering::Release);
+
+        let irtes_before = iommu::irte_count();
+        let Ok(msix) = pci::enable_msix(
+            &nic,
+            &[
+                ("msix-test-0", msix_e1000e_irq_0),
+                ("msix-test-1", msix_e1000e_irq_1),
+            ],
+        ) else {
+            MSIX_E1000E_BASE.store(0, Ordering::Relaxed);
+            return check("enable 2-vector MSI-X on e1000e", false);
+        };
+
+        let enabled_ok = check(
+            "MSI-X enabled with 2 distinct vectors",
+            pci::msix_enabled(&nic)
+                && msix.vector_count() == 2
+                && msix.vector(0).is_some()
+                && msix.vector(1).is_some()
+                && msix.vector(0) != msix.vector(1)
+                && msix.is_remapped(0) == ir_active
+                && msix.is_remapped(1) == ir_active
+                && (!ir_active || iommu::irte_count() == irtes_before + 2),
+        );
+
+        // Program 82574L IVAR (`0x000E4`): map RXQ0 -> MSI-X vector 0 (valid),
+        // TXQ0 -> MSI-X vector 1 (valid), and enable RXQ0 (bit 20) + TXQ0 (bit 22) in IMS.
+        write32(base, 0x00d8, 0xffff_ffff); // IMC: mask all
+        let _ = unsafe { read_volatile((base + 0x00c0) as *const u32) }; // clear ICR
+        let ivar = (1u32 << 3) | ((1u32 | (1 << 3)) << 8);
+        write32(base, 0x00e4, ivar);
+        write32(base, 0x00d0, (1 << 20) | (1 << 22)); // IMS: RXQ0 | TXQ0
+
+        // Raise RXQ0 via ICS (`0x000C8`) -> expect MSI-X entry 0 delivered.
+        write32(base, 0x00c8, 1 << 20);
+        let deadline0 = time::ticks().saturating_add(500);
+        while MSIX_HITS_0.load(Ordering::Acquire) == 0 && time::ticks() < deadline0 {
+            scheduler::sleep_ms(1);
+        }
+        // Raise TXQ0 via ICS -> expect MSI-X entry 1 delivered.
+        write32(base, 0x00c8, 1 << 22);
+        let deadline1 = time::ticks().saturating_add(500);
+        while MSIX_HITS_1.load(Ordering::Acquire) == 0 && time::ticks() < deadline1 {
+            scheduler::sleep_ms(1);
+        }
+
+        let delivered_ok = check(
+            "MSI-X vectors 0 and 1 delivered to CPU",
+            MSIX_HITS_0.load(Ordering::Acquire) >= 1 && MSIX_HITS_1.load(Ordering::Acquire) >= 1,
+        );
+
+        write32(base, 0x00d8, 0xffff_ffff);
+        let _ = unsafe { read_volatile((base + 0x00c0) as *const u32) };
+        drop(msix);
+        MSIX_E1000E_BASE.store(0, Ordering::Relaxed);
+
+        let teardown_ok = check(
+            "MSI-X disabled and IRTEs freed on drop",
+            !pci::msix_enabled(&nic) && (!ir_active || iommu::irte_count() == irtes_before),
+        );
+
+        enabled_ok & delivered_ok & teardown_ok
+    }
+
+    /// Exercise zero-copy [`StreamingDma`] for both a kernel heap slice
+    /// (`map_kernel_slice`) and caller-owned raw frames (`map_frames` with
+    /// non-zero page offset), verifying DMA integrity and IOTLB teardown.
+    fn exercise_streaming_dma(base: u64, edu_addr: pci::config::Address) -> bool {
+        let Ok(dst) = DmaBuffer::new_for_device(edu_addr, LENGTH, DmaConstraints::below(EDU_LIMIT))
+        else {
+            return check("allocate streaming check buffer", false);
+        };
+
+        // 1. Kernel heap Vec<u8> (3 pages) mapped zero-copy via map_kernel_slice.
+        let mut heap_buf = vec![0u8; 3 * LENGTH];
+        for (i, b) in heap_buf.iter_mut().enumerate() {
+            *b = (i.wrapping_mul(37).wrapping_add(13)) as u8;
+        }
+        let Ok(stream_slice) = StreamingDma::map_kernel_slice(
+            edu_addr,
+            &heap_buf,
+            DmaConstraints::below(EDU_LIMIT),
+            DmaAccess::READ_ONLY,
+        ) else {
+            return check("StreamingDma::map_kernel_slice", false);
+        };
+        let off = 2048usize; // straddles page 0 -> page 1
+        let to_dev = run_dma(
+            base,
+            stream_slice.device_address().0 + off as u64,
+            DEVICE_BUFFER,
+            0,
+        );
+        let to_ram = run_dma(base, DEVICE_BUFFER, dst.device_address().0, DMA_TO_RAM);
+        dst.sync_for_cpu();
+        let slice_ok = check(
+            "StreamingDma::map_kernel_slice cross-page DMA read",
+            to_dev && to_ram && &heap_buf[off..off + LENGTH] == dst.as_slice(),
+        );
+        let stale_iova = stream_slice.device_address().0;
+        drop(stream_slice);
+
+        // Verify drop unmapped the streaming IOVA without freeing `heap_buf`.
+        iommu::poll_faults();
+        let before_fault = iommu::fault_count();
+        let _ = run_dma_len(base, stale_iova, DEVICE_BUFFER, 4, 0);
+        let unmapped_ok = check(
+            "StreamingDma drop unmaps IOVA",
+            wait_for_fault(before_fault)
+                && heap_buf[off] == (off.wrapping_mul(37).wrapping_add(13)) as u8,
+        );
+
+        // 2. Caller-owned raw frames with non-zero `offset_in_first` (512 bytes)
+        //    mapped read-write via `StreamingDma::map_frames`.
+        let (Some(f0), Some(f1)) = (frame::alloc_frame_zeroed(), frame::alloc_frame_zeroed())
+        else {
+            return check("allocate raw frames for StreamingDma::map_frames", false);
+        };
+        let frames = [f0, f1];
+        let p0 = phys_to_virt(PhysAddr(f0.0)).0 as *mut u8;
+        let p1 = phys_to_virt(PhysAddr(f1.0)).0 as *mut u8;
+        unsafe {
+            for i in 512..LENGTH {
+                write_volatile(p0.add(i), ((i - 512).wrapping_mul(11) & 0xff) as u8);
+            }
+            for i in 0..512 {
+                write_volatile(
+                    p1.add(i),
+                    ((LENGTH - 512 + i).wrapping_mul(11) & 0xff) as u8,
+                );
+            }
+        }
+        let frames_ok = match StreamingDma::map_frames(
+            edu_addr,
+            &frames,
+            512,
+            LENGTH,
+            DmaConstraints::below(EDU_LIMIT),
+            DmaAccess::READ_WRITE,
+        ) {
+            Ok(stream_frames) => {
+                let r1 = run_dma(base, stream_frames.device_address().0, DEVICE_BUFFER, 0);
+                let r2 = run_dma(base, DEVICE_BUFFER, dst.device_address().0, DMA_TO_RAM);
+                dst.sync_for_cpu();
+                let mut expected_match = r1 && r2;
+                for (i, &b) in dst.as_slice().iter().enumerate() {
+                    if b != (i.wrapping_mul(11) & 0xff) as u8 {
+                        expected_match = false;
+                        break;
+                    }
+                }
+                // Now have device write 0xCC back into the streaming frames.
+                unsafe {
+                    core::ptr::write_bytes(p0.add(512), 0, LENGTH - 512);
+                    core::ptr::write_bytes(p1, 0, 512);
+                }
+                let r3 = run_dma(
+                    base,
+                    DEVICE_BUFFER,
+                    stream_frames.device_address().0,
+                    DMA_TO_RAM,
+                );
+                stream_frames.sync_for_cpu();
+                drop(stream_frames);
+                // Frames must still hold the DMA-written data after drop.
+                let mut writeback_match = r3;
+                unsafe {
+                    for i in 512..LENGTH {
+                        if read_volatile(p0.add(i)) != ((i - 512).wrapping_mul(11) & 0xff) as u8 {
+                            writeback_match = false;
+                            break;
+                        }
+                    }
+                    for i in 0..512 {
+                        if read_volatile(p1.add(i))
+                            != ((LENGTH - 512 + i).wrapping_mul(11) & 0xff) as u8
+                        {
+                            writeback_match = false;
+                            break;
+                        }
+                    }
+                }
+                check(
+                    "StreamingDma::map_frames offset read/write round-trip",
+                    expected_match && writeback_match,
+                )
+            }
+            Err(_) => check("StreamingDma::map_frames", false),
+        };
+        frame::free_frame(f0);
+        frame::free_frame(f1);
+        drop(dst);
+
+        slice_ok & unmapped_ok & frames_ok
+    }
+
+    /// Exercise 1 GiB huge I/O page promotion (`SLPT` PDPT `SP=1` on VT-d,
+    /// `NextLevel=0` PDPT leaf on AMD-Vi), multi-offset DMA round-trips at
+    /// `0`, `512 MiB`, and `1 GiB - 4096`, and clean unmap + reclamation.
+    fn exercise_huge_1g_pages(base: u64, edu_addr: pci::config::Address) -> bool {
+        let Ok(frame) =
+            frame::alloc_contiguous_in_range(AllocationOrder(18), AllocationConstraints::default())
+        else {
+            return check("allocate 1 GiB contiguous buddy block", false);
+        };
+        let Ok(dst) = DmaBuffer::new_for_device(edu_addr, LENGTH, DmaConstraints::below(EDU_LIMIT))
+        else {
+            frame::release_contiguous(frame, AllocationOrder(18));
+            return check("allocate 1 GiB check buffer", false);
+        };
+
+        let mapping = match iommu::map_dma(
+            edu_addr,
+            PhysAddr(frame.0),
+            PAGES_PER_1G,
+            DmaConstraints::below(EDU_LIMIT_1G),
+            DmaAccess::READ_WRITE,
+        ) {
+            Ok(Some(m)) => m,
+            _ => {
+                drop(dst);
+                frame::release_contiguous(frame, AllocationOrder(18));
+                return check("map 1 GiB huge I/O page", false);
+            }
+        };
+
+        let aligned_ok = check(
+            "1 GiB IOVA is 1 GiB aligned",
+            mapping.iova.is_multiple_of(HUGE_1G),
+        );
+        let promoted_ok = check("1 GiB huge I/O page mapped", iommu::mapped_1g_pages() >= 1);
+
+        // Only touch the 3 test pages inside the 1 GiB block to keep TCG fast.
+        let offsets = [0u64, 512 * 1024 * 1024, HUGE_1G - LENGTH as u64];
+        let mut data_ok = true;
+        for (tag, &off) in offsets.iter().enumerate() {
+            let ptr = phys_to_virt(PhysAddr(frame.0 + off)).0 as *mut u8;
+            unsafe {
+                for i in 0..LENGTH {
+                    write_volatile(
+                        ptr.add(i),
+                        (i.wrapping_mul(41).wrapping_add(tag * 23 + 7)) as u8,
+                    );
+                }
+            }
+            core::sync::atomic::fence(Ordering::SeqCst);
+            let to_dev = run_dma(base, mapping.iova + off, DEVICE_BUFFER, 0);
+            let to_ram = run_dma(base, DEVICE_BUFFER, dst.device_address().0, DMA_TO_RAM);
+            dst.sync_for_cpu();
+            if !to_dev || !to_ram {
+                data_ok = false;
+                break;
+            }
+            for (i, &b) in dst.as_slice().iter().enumerate() {
+                if b != (i.wrapping_mul(41).wrapping_add(tag * 23 + 7)) as u8 {
+                    data_ok = false;
+                    break;
+                }
+            }
+            if !data_ok {
+                break;
+            }
+        }
+        let data_ok = check("1 GiB huge page multi-offset DMA round-trip", data_ok);
+
+        iommu::unmap_dma(mapping);
+        drop(dst);
+        frame::release_contiguous(frame, AllocationOrder(18));
+        let unmapped_ok = check(
+            "1 GiB huge page unmapped cleanly",
+            iommu::mapped_1g_pages() == 0,
+        );
+
+        aligned_ok & promoted_ok & data_ok & unmapped_ok
     }
 
     fn exercise_strict_isolation(base: u64, edu_addr: pci::config::Address) -> (bool, bool, bool) {

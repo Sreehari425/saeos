@@ -273,8 +273,10 @@ pub fn kernel_main_high(handoff: Handoff) -> ! {
     // After finish_boot: large files need the page heap (the static heap
     // is 10 MiB).
     fs::init(boot_info);
-    // Scan PCI buses first so IOMMU discovery sees the full bridge topology
-    // before enabling DMA remapping and before any PCI driver probes.
+    // Enable ACPI MCFG ECAM (if present) and scan PCI buses first so IOMMU
+    // discovery sees the full bridge topology before enabling DMA remapping
+    // and before any PCI driver probes.
+    drivers::pci::init_ecam(boot_info.rsdp_addr);
     drivers::pci::scan_bus();
     #[cfg(feature = "iommu")]
     arch::x86_64::iommu::init(boot_info.rsdp_addr, &drivers::pci::devices());

@@ -168,6 +168,11 @@ impl VtdCaps {
         self.cap & (1 << 34) != 0
     }
 
+    /// Second-Level 1 GiB Large Page Support (`CAP.SLLPS` bit 1 = bit 35).
+    pub const fn supports_1g_pages(self) -> bool {
+        self.cap & (1 << 35) != 0
+    }
+
     /// Maximum Address Mask Value (`CAP.MAMV`, bits 53:48).
     pub const fn mamv(self) -> u8 {
         ((self.cap >> 48) & 0x3f) as u8
@@ -328,6 +333,7 @@ impl SlptEntry {
     pub const SNOOP: u64 = 1 << 11;
     const ADDR_MASK: u64 = 0x000f_ffff_ffff_f000;
     const ADDR_2M_MASK: u64 = 0x000f_ffff_ffe0_0000;
+    const ADDR_1G_MASK: u64 = 0x000f_ffff_c000_0000;
 
     pub const fn directory(child_phys: u64) -> Self {
         Self((child_phys & Self::ADDR_MASK) | Self::READ | Self::WRITE)
@@ -362,6 +368,21 @@ impl SlptEntry {
         Self(bits)
     }
 
+    /// 1 GiB Level-2 (PDPT) super-page leaf entry (`SP = 1`).
+    pub const fn leaf_1g(phys: u64, read: bool, write: bool, snoop: bool) -> Self {
+        let mut bits = (phys & Self::ADDR_1G_MASK) | Self::SUPERPAGE;
+        if read {
+            bits |= Self::READ;
+        }
+        if write {
+            bits |= Self::WRITE;
+        }
+        if snoop {
+            bits |= Self::SNOOP;
+        }
+        Self(bits)
+    }
+
     pub const fn is_present(self) -> bool {
         self.0 & (Self::READ | Self::WRITE) != 0
     }
@@ -376,6 +397,10 @@ impl SlptEntry {
 
     pub const fn phys_2m(self) -> u64 {
         self.0 & Self::ADDR_2M_MASK
+    }
+
+    pub const fn phys_1g(self) -> u64 {
+        self.0 & Self::ADDR_1G_MASK
     }
 
     pub const fn readable(self) -> bool {
@@ -539,6 +564,23 @@ impl VtdIrte {
         Self { low, high }
     }
 
+    /// Build a present x2APIC-mode (`EIME = 1`) remapped IRTE carrying the full
+    /// 32-bit x2APIC destination ID in `low[63:32]` with exact Requester-ID
+    /// validation (`SVT = 0b01, SQ = 0`).
+    pub const fn remapped_x2apic(
+        dest_apic_id: u32,
+        vector: u8,
+        level_triggered: bool,
+        source_id: u16,
+    ) -> Self {
+        let mut low = Self::PRESENT | ((vector as u64) << 16) | ((dest_apic_id as u64) << 32);
+        if level_triggered {
+            low |= Self::TRIGGER_LEVEL;
+        }
+        let high = (source_id as u64) | Self::SVT_VERIFY_SID;
+        Self { low, high }
+    }
+
     pub const fn is_present(self) -> bool {
         self.low & Self::PRESENT != 0
     }
@@ -549,6 +591,10 @@ impl VtdIrte {
 
     pub const fn dest_apic_id(self) -> u8 {
         ((self.low >> 40) & 0xff) as u8
+    }
+
+    pub const fn dest_apic_id_x2apic(self) -> u32 {
+        (self.low >> 32) as u32
     }
 
     pub const fn level_triggered(self) -> bool {

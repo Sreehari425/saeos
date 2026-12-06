@@ -248,6 +248,22 @@ mod registers {
             }
         }
 
+        /// Allocate a scatter-gather DMA buffer when `VIRTIO_F_ACCESS_PLATFORM`
+        /// is active under a strict IOMMU (falling back to a contiguous buffer
+        /// otherwise).
+        #[cfg(feature = "virtio-gpu")]
+        pub(crate) fn alloc_dma_scatter(
+            self,
+            len: usize,
+            constraints: crate::mm::dma::DmaConstraints,
+        ) -> Result<crate::mm::dma::DmaBuffer, crate::mm::dma::DmaError> {
+            if self.access_platform {
+                crate::mm::dma::DmaBuffer::new_scatter_for_device(self.address, len, constraints)
+            } else {
+                crate::mm::dma::DmaBuffer::new(len, constraints)
+            }
+        }
+
         #[cfg(feature = "virtio-gpu")]
         pub(crate) fn read_config_u32(
             self,

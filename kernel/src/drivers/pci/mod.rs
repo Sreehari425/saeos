@@ -16,24 +16,52 @@
 
 pub mod config;
 pub mod device;
+pub mod mcfg;
 pub mod msi;
+pub mod msix;
 pub mod scan;
 
 #[cfg(not(host_model))]
 mod kernel {
     use super::config::{
-        Address, CAPABILITY_MSI, COMMAND, COMMAND_BUS_MASTER, COMMAND_IO, COMMAND_MEMORY,
-        ConfigSpace, PortConfig,
+        Address, CAPABILITY_MSI, CAPABILITY_MSIX, COMMAND, COMMAND_BUS_MASTER, COMMAND_IO,
+        COMMAND_MEMORY, ConfigSpace, EcamConfig,
     };
     use super::device::{Bar, PciDevice};
+    use super::mcfg;
     use super::msi::{self, MsiCapability};
-    use crate::arch::x86_64::{interrupt_controller, vectors};
+    use super::msix::{self, MsixCapability};
+    use crate::arch::x86_64::{acpi, interrupt_controller, vectors};
     use crate::sync::SpinMutex;
     use alloc::vec::Vec;
     use core::fmt::Write;
 
-    static CONFIG: PortConfig = PortConfig::new();
+    static CONFIG: EcamConfig = EcamConfig::new();
     static DEVICES: SpinMutex<Vec<PciDevice>> = SpinMutex::new(Vec::new());
+
+    /// Parse ACPI `MCFG` (if present) so PCI configuration space uses
+    /// multi-segment ECAM MMIO with automatic port `0xCF8`/`0xCFC` fallback.
+    pub fn init_ecam(rsdp_addr: Option<u64>) {
+        let Some(rsdp) = rsdp_addr else {
+            return;
+        };
+        if let Some(mcfg_bytes) = unsafe { acpi::find_table(rsdp, b"MCFG") } {
+            match mcfg::parse(&mcfg_bytes) {
+                Ok(segments) if !segments.is_empty() => {
+                    crate::kinfo!("pci: MCFG ECAM active ({} segment(s))", segments.len());
+                    CONFIG.set_segments(segments);
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    crate::kwarn!("pci: MCFG parse failed: {:?}", error);
+                }
+            }
+        }
+    }
+
+    pub fn ecam_segment_count() -> usize {
+        CONFIG.segments().len()
+    }
 
     #[cfg(any(feature = "virtio-gpu", feature = "virtio-rng"))]
     pub fn config_space() -> &'static impl ConfigSpace {
@@ -93,9 +121,29 @@ mod kernel {
         },
     ];
 
-    /// Scan the buses and record every PCI function without probing drivers yet.
+    /// Scan every PCI segment (from ACPI `MCFG`, or segment 0 fallback) and
+    /// record every PCI function without probing drivers yet.
     pub fn scan_bus() {
-        let devices = super::scan::scan(&CONFIG);
+        let segments = CONFIG.segments();
+        let mut devices = if segments.is_empty() {
+            super::scan::scan(&CONFIG)
+        } else {
+            let mut all = Vec::new();
+            for entry in segments {
+                all.extend(super::scan::scan_segment(
+                    &CONFIG,
+                    entry.segment,
+                    entry.start_bus,
+                    entry.end_bus,
+                ));
+            }
+            all.sort_by_key(|device| device.address);
+            all.dedup_by_key(|device| device.address);
+            all
+        };
+        if devices.is_empty() {
+            devices = super::scan::scan(&CONFIG);
+        }
         crate::kinfo!("pci: {} functions", devices.len());
         *DEVICES.lock() = devices;
     }
@@ -300,18 +348,36 @@ mod kernel {
                 );
                 Some(remapped.handle)
             } else {
-                msi::program(&CONFIG, device.address, &capability, destination, vector);
+                msi::program(
+                    &CONFIG,
+                    device.address,
+                    &capability,
+                    destination as u8,
+                    vector,
+                );
                 None
             }
         } else {
-            msi::program(&CONFIG, device.address, &capability, destination, vector);
+            msi::program(
+                &CONFIG,
+                device.address,
+                &capability,
+                destination as u8,
+                vector,
+            );
             None
         };
 
         #[cfg(not(feature = "iommu"))]
         {
             let _ = allow_remap;
-            msi::program(&CONFIG, device.address, &capability, destination, vector);
+            msi::program(
+                &CONFIG,
+                device.address,
+                &capability,
+                destination as u8,
+                vector,
+            );
         }
 
         Ok(Msi {
@@ -344,6 +410,193 @@ mod kernel {
         true
     }
 
+    /// Active multi-vector MSI-X configuration on a PCI device. Dropping it
+    /// masks and disables MSI-X on the device, frees any IOMMU IRTEs, then
+    /// frees all allocated CPU vectors.
+    pub struct Msix {
+        address: Address,
+        capability: MsixCapability,
+        table_virt: u64,
+        vectors: Vec<u8>,
+        #[cfg(feature = "iommu")]
+        ir_handles: Vec<Option<crate::arch::x86_64::iommu::IrHandle>>,
+    }
+
+    impl Msix {
+        pub fn vector(&self, index: usize) -> Option<u8> {
+            self.vectors.get(index).copied()
+        }
+
+        pub fn vector_count(&self) -> usize {
+            self.vectors.len()
+        }
+
+        pub fn is_remapped(&self, index: usize) -> bool {
+            #[cfg(feature = "iommu")]
+            {
+                self.ir_handles
+                    .get(index)
+                    .is_some_and(|handle| handle.is_some())
+            }
+            #[cfg(not(feature = "iommu"))]
+            {
+                let _ = index;
+                false
+            }
+        }
+
+        pub fn read_entry(&self, index: usize) -> Option<(u32, u32, u32, u32)> {
+            if index >= usize::from(self.capability.table_size) {
+                return None;
+            }
+            Some(msix::read_entry(self.table_virt, index as u16))
+        }
+    }
+
+    impl Drop for Msix {
+        fn drop(&mut self) {
+            // Mask function & disable MSI-X before freeing IRTEs or vectors.
+            msix::set_control(&CONFIG, self.address, &self.capability, false, true);
+            for index in 0..self.vectors.len() {
+                msix::write_entry(self.table_virt, index as u16, 0, 0, 0, true);
+            }
+            #[cfg(feature = "iommu")]
+            for handle in self.ir_handles.drain(..).flatten() {
+                crate::arch::x86_64::iommu::free_irte(handle);
+            }
+            for vector in self.vectors.drain(..) {
+                vectors::free(vector);
+            }
+        }
+    }
+
+    /// Configure multi-vector MSI-X on `device`, programming one table entry
+    /// (and IOMMU Interrupt Remapping entry when IR is active) per handler.
+    pub fn enable_msix(
+        device: &PciDevice,
+        handlers: &[(&'static str, vectors::Handler)],
+    ) -> Result<Msix, MsiError> {
+        if handlers.is_empty() {
+            return Err(MsiError::NoCapability);
+        }
+        let offset = device
+            .has_capability(CAPABILITY_MSIX)
+            .ok_or(MsiError::NoCapability)?;
+        let destination = interrupt_controller::msi_destination().ok_or(MsiError::NotApicMode)?;
+        let capability = MsixCapability::read(&CONFIG, device.address, offset);
+        if handlers.len() > usize::from(capability.table_size) {
+            return Err(MsiError::NoFreeVector);
+        }
+
+        // Map the MSI-X table region inside its memory BAR.
+        let Some(Some(Bar::Memory {
+            address: bar_phys,
+            size: bar_size,
+            ..
+        })) = device.bars.get(usize::from(capability.table_bar))
+        else {
+            return Err(MsiError::NoCapability);
+        };
+        let table_end = u64::from(capability.table_offset).saturating_add(capability.table_bytes());
+        if table_end > *bar_size {
+            return Err(MsiError::NoCapability);
+        }
+        let table_virt = crate::mm::paging::map_mmio(
+            crate::mm::PhysAddr(*bar_phys + u64::from(capability.table_offset)),
+            capability.table_bytes().max(4096),
+        )
+        .map_err(|_| MsiError::NoCapability)?
+        .0;
+
+        // Disable legacy MSI if present, then switch MSI-X on while masked.
+        if let Some(msi_off) = device.has_capability(CAPABILITY_MSI) {
+            let msi_cap = MsiCapability::read(&CONFIG, device.address, msi_off);
+            msi::disable(&CONFIG, device.address, &msi_cap);
+        }
+        msix::set_control(&CONFIG, device.address, &capability, true, true);
+
+        // Ensure every entry starts masked.
+        for idx in 0..capability.table_size {
+            msix::write_entry(table_virt, idx, 0, 0, 0, true);
+        }
+
+        let mut allocated_vectors = Vec::with_capacity(handlers.len());
+        #[cfg(feature = "iommu")]
+        let mut ir_handles = Vec::with_capacity(handlers.len());
+
+        for (index, &(owner, handler)) in handlers.iter().enumerate() {
+            let Some(vector) = vectors::allocate(owner, handler) else {
+                msix::set_control(&CONFIG, device.address, &capability, false, true);
+                #[cfg(feature = "iommu")]
+                for handle in ir_handles.into_iter().flatten() {
+                    crate::arch::x86_64::iommu::free_irte(handle);
+                }
+                for vec in allocated_vectors {
+                    vectors::free(vec);
+                }
+                return Err(MsiError::NoFreeVector);
+            };
+            allocated_vectors.push(vector);
+
+            #[cfg(feature = "iommu")]
+            if let Some(remapped) =
+                crate::arch::x86_64::iommu::alloc_msi_irte(device.address, destination, vector)
+            {
+                msix::write_entry(
+                    table_virt,
+                    index as u16,
+                    remapped.address_low,
+                    remapped.address_high,
+                    u32::from(remapped.data),
+                    false,
+                );
+                ir_handles.push(Some(remapped.handle));
+            } else {
+                msix::write_entry(
+                    table_virt,
+                    index as u16,
+                    msi::message_address(destination as u8),
+                    0,
+                    u32::from(vector),
+                    false,
+                );
+                ir_handles.push(None);
+            }
+
+            #[cfg(not(feature = "iommu"))]
+            msix::write_entry(
+                table_virt,
+                index as u16,
+                msi::message_address(destination as u8),
+                0,
+                u32::from(vector),
+                false,
+            );
+        }
+
+        // Unmask function now that every requested vector entry is programmed.
+        msix::set_control(&CONFIG, device.address, &capability, true, false);
+
+        Ok(Msix {
+            address: device.address,
+            capability,
+            table_virt,
+            vectors: allocated_vectors,
+            #[cfg(feature = "iommu")]
+            ir_handles,
+        })
+    }
+
+    /// Whether MSI-X is enabled on `device`.
+    pub fn msix_enabled(device: &PciDevice) -> bool {
+        device
+            .has_capability(CAPABILITY_MSIX)
+            .is_some_and(|offset| {
+                MsixCapability::read(&CONFIG, device.address, offset)
+                    .is_enabled(&CONFIG, device.address)
+            })
+    }
+
     /// Whether MSI is on for `device` (read from the device itself).
     pub fn msi_enabled(device: &PciDevice) -> bool {
         device.has_capability(CAPABILITY_MSI).is_some_and(|offset| {
@@ -362,6 +615,13 @@ mod kernel {
                     " msi on"
                 } else {
                     " msi"
+                });
+            }
+            if device.has_capability(CAPABILITY_MSIX).is_some() {
+                text.push_str(if msix_enabled(device) {
+                    " msix on"
+                } else {
+                    " msix"
                 });
             }
             text.push('\n');

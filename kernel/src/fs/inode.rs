@@ -18,6 +18,10 @@ use core::any::Any;
 /// Page-aligned physical memory mapped into userspace.
 pub struct DeviceMapping {
     pub physical: u64,
+    /// Optional per-page physical frame addresses for scatter-gather device
+    /// mappings. When `Some`, page `i` maps `PhysFrame(frames[i])` instead of
+    /// `PhysFrame(physical + i * PAGE_SIZE)`.
+    pub frames: Option<Vec<u64>>,
     pub write_combining: bool,
     /// Keeps reclaimable backing alive while the page tables reference it.
     pub owner: Option<Arc<dyn Send + Sync>>,

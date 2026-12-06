@@ -2,8 +2,10 @@ use crate::arch::x86_64::cpu;
 use core::ptr::{read_volatile, write_volatile};
 
 const IA32_APIC_BASE_MSR: u32 = 0x1B;
+const IA32_APIC_BASE_MSR_X2APIC: u64 = 1 << 10;
 const IA32_APIC_BASE_MSR_ENABLE: u64 = 1 << 11;
 const IA32_APIC_BASE_MSR_ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
+const X2APIC_MSR_BASE: u32 = 0x800;
 
 // Register Offsets
 const REG_ID: usize = 0x020;
@@ -34,6 +36,7 @@ pub const LVT_TIMER_TSC_DEADLINE: u32 = 2 << 17;
 pub struct LocalApic {
     physical_base_addr: u64,
     mapped_base_addr: u64,
+    x2apic: bool,
 }
 
 impl LocalApic {
@@ -41,6 +44,7 @@ impl LocalApic {
         Self {
             physical_base_addr: 0,
             mapped_base_addr: 0,
+            x2apic: false,
         }
     }
 
@@ -49,20 +53,71 @@ impl LocalApic {
         (cpuid_res.edx & (1 << 9)) != 0
     }
 
+    /// Whether the CPU advertises x2APIC support (`CPUID.(EAX=1):ECX[21]`).
+    pub fn x2apic_supported() -> bool {
+        let cpuid_res = cpu::cpuid(1);
+        (cpuid_res.ecx & (1 << 21)) != 0
+    }
+
+    pub fn is_x2apic(&self) -> bool {
+        self.x2apic
+    }
+
+    #[inline]
+    const fn msr_for(offset: usize) -> u32 {
+        X2APIC_MSR_BASE + ((offset as u32) >> 4)
+    }
+
     #[inline]
     unsafe fn read_reg(&self, offset: usize) -> u32 {
         unsafe {
-            let ptr = (self.mapped_base_addr + offset as u64) as *const u32;
-            read_volatile(ptr)
+            if self.x2apic {
+                cpu::rdmsr(Self::msr_for(offset)) as u32
+            } else {
+                let ptr = (self.mapped_base_addr + offset as u64) as *const u32;
+                read_volatile(ptr)
+            }
         }
     }
 
     #[inline]
     unsafe fn write_reg(&self, offset: usize, value: u32) {
         unsafe {
-            let ptr = (self.mapped_base_addr + offset as u64) as *mut u32;
-            write_volatile(ptr, value);
+            if self.x2apic {
+                cpu::wrmsr(Self::msr_for(offset), u64::from(value));
+            } else {
+                let ptr = (self.mapped_base_addr + offset as u64) as *mut u32;
+                write_volatile(ptr, value);
+            }
         }
+    }
+
+    /// Transition an active xAPIC into x2APIC MSR mode (`IA32_APIC_BASE.EXTD = 1`).
+    /// Must be called with interrupts disabled and after IOMMU x2APIC Interrupt
+    /// Remapping (`EIME=1` / `GAEn=1`) is armed.
+    pub fn enable_x2apic(&mut self) -> Result<u32, &'static str> {
+        if !Self::x2apic_supported() {
+            return Err("CPU does not support x2APIC");
+        }
+        if self.x2apic {
+            return Ok(self.id());
+        }
+        unsafe {
+            let msr = cpu::rdmsr(IA32_APIC_BASE_MSR);
+            cpu::wrmsr(
+                IA32_APIC_BASE_MSR,
+                msr | IA32_APIC_BASE_MSR_ENABLE | IA32_APIC_BASE_MSR_X2APIC,
+            );
+            self.x2apic = true;
+            // Clear ESR and ensure SVR remains software-enabled in x2APIC mode.
+            self.write_reg(REG_ESR, 0);
+            self.write_reg(
+                REG_SVR,
+                SVR_APIC_ENABLE | (SPURIOUS_INTERRUPT_VECTOR as u32),
+            );
+            self.eoi();
+        }
+        Ok(self.id())
     }
 
     pub fn init(&mut self) -> Result<(), &'static str> {
@@ -136,7 +191,13 @@ impl LocalApic {
     }
 
     pub fn id(&self) -> u32 {
-        unsafe { (self.read_reg(REG_ID) >> 24) & 0xFF }
+        unsafe {
+            if self.x2apic {
+                self.read_reg(REG_ID)
+            } else {
+                (self.read_reg(REG_ID) >> 24) & 0xFF
+            }
+        }
     }
 
     pub fn version(&self) -> u32 {

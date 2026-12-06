@@ -1,8 +1,8 @@
 //! Intel VT-d (`DMAR`) hardware DMA Remapping backend.
 
 use super::dmar::{
-    DmarTable, Drhd, Rmrr, SCOPE_IOAPIC, SCOPE_PCI_ENDPOINT, SCOPE_PCI_SUB_HIERARCHY,
-    resolve_scope_sid,
+    DmarTable, Drhd, Rmrr, SCOPE_IOAPIC, SCOPE_MSI_CAPABLE_HPET, SCOPE_PCI_ENDPOINT,
+    SCOPE_PCI_SUB_HIERARCHY, resolve_scope_sid,
 };
 use super::group::IommuGroup;
 use super::vtd_tables::{
@@ -24,6 +24,8 @@ const MAX_WAIT_ITERS: usize = 1_000_000;
 const MAX_FAULT_UNITS: usize = 8;
 const PAGE_2M: u64 = 2 * 1024 * 1024;
 const PAGES_PER_2M: usize = 512;
+const PAGE_1G: u64 = 1024 * 1024 * 1024;
+const PAGES_PER_1G: usize = 262_144;
 /// 4 KiB Invalidation Queue = 256 × 16-byte descriptors (`QS = 0`).
 const QI_RING_ENTRIES: usize = 256;
 /// 4 KiB Interrupt Remapping Table = 256 × 16-byte IRTEs (`S = 7`).
@@ -36,6 +38,7 @@ struct FaultUnitInfo {
     fro: u64,
     nfr: usize,
     unit_index: u8,
+    segment: u16,
 }
 
 struct FaultUnits {
@@ -99,6 +102,7 @@ pub struct Slpt {
     snoop: bool,
     mapped_pages: usize,
     mapped_2m_pages: usize,
+    mapped_1g_pages: usize,
 }
 
 impl Slpt {
@@ -112,6 +116,7 @@ impl Slpt {
             snoop,
             mapped_pages: 0,
             mapped_2m_pages: 0,
+            mapped_1g_pages: 0,
         })
     }
 
@@ -125,6 +130,10 @@ impl Slpt {
 
     pub fn mapped_2m_pages(&self) -> usize {
         self.mapped_2m_pages
+    }
+
+    pub fn mapped_1g_pages(&self) -> usize {
+        self.mapped_1g_pages
     }
 
     fn table_ptr(frame_phys: u64) -> *mut SlptEntry {
@@ -155,14 +164,15 @@ impl Slpt {
     }
 
     /// Map `pages` contiguous 4 KiB pages starting at `iova` -> `phys`,
-    /// automatically promoting 2 MiB-aligned spans to Level-1 superpages when
-    /// `allow_2m` is true.
+    /// automatically promoting 1 GiB-aligned spans (`allow_1g`) to Level-2
+    /// superpages and 2 MiB-aligned spans (`allow_2m`) to Level-1 superpages.
     pub fn map_pages(
         &mut self,
         iova: u64,
         phys: u64,
         pages: usize,
         access: DmaAccess,
+        allow_1g: bool,
         allow_2m: bool,
     ) -> Result<(), &'static str> {
         let top_level = self.aw.levels() - 1;
@@ -171,6 +181,41 @@ impl Slpt {
             let rem = pages - done;
             let cur_iova = iova + (done as u64) * 4096;
             let cur_phys = phys + (done as u64) * 4096;
+
+            if allow_1g
+                && rem >= PAGES_PER_1G
+                && cur_iova.is_multiple_of(PAGE_1G)
+                && cur_phys.is_multiple_of(PAGE_1G)
+            {
+                let mut table_phys = self.root.0;
+                for level in (3..=top_level).rev() {
+                    let idx = Self::level_index(cur_iova, level);
+                    table_phys = match self.ensure_dir_child(table_phys, idx) {
+                        Ok(next) => next,
+                        Err(err) => {
+                            if done > 0 {
+                                let freed = self.unmap_pages(iova, done);
+                                for frame in freed {
+                                    frame::release_contiguous(frame, AllocationOrder::ZERO);
+                                }
+                            }
+                            return Err(err);
+                        }
+                    };
+                }
+                let pdpt_idx = Self::level_index(cur_iova, 2);
+                let slot = unsafe { Self::table_ptr(table_phys).add(pdpt_idx) };
+                let prev = unsafe { read_volatile(slot) };
+                if !prev.is_present() {
+                    let leaf = SlptEntry::leaf_1g(cur_phys, access.read, access.write, self.snoop);
+                    unsafe { write_volatile(slot, leaf) };
+                    flush_if_needed(self.coherent, slot as usize, 8);
+                    self.mapped_1g_pages += 1;
+                    self.mapped_pages += PAGES_PER_1G;
+                    done += PAGES_PER_1G;
+                    continue;
+                }
+            }
 
             if allow_2m
                 && rem >= PAGES_PER_2M
@@ -281,7 +326,7 @@ impl Slpt {
         Ok(())
     }
 
-    /// Unmap `pages` 4 KiB pages starting at `iova` (handling both 2 MiB and
+    /// Unmap `pages` 4 KiB pages starting at `iova` (handling 1 GiB, 2 MiB, and
     /// 4 KiB leaves), pruning any now-empty intermediate page tables. Returns
     /// freed page-table frames to release **after** IOTLB invalidation completes.
     pub fn unmap_pages(&mut self, iova: u64, pages: usize) -> Vec<PhysFrame> {
@@ -294,7 +339,7 @@ impl Slpt {
             let mut path = [(0u64, 0usize); 4];
             let mut table_phys = self.root.0;
             let mut reached = true;
-            let mut superpage = false;
+            let mut super_level: Option<usize> = None;
 
             for level in (1..=top_level).rev() {
                 let idx = Self::level_index(cur_iova, level);
@@ -304,8 +349,8 @@ impl Slpt {
                     reached = false;
                     break;
                 }
-                if level == 1 && entry.is_superpage() {
-                    superpage = true;
+                if (level == 2 || level == 1) && entry.is_superpage() {
+                    super_level = Some(level);
                     break;
                 }
                 table_phys = entry.phys();
@@ -316,26 +361,39 @@ impl Slpt {
                 continue;
             }
 
-            let prune_start = if superpage {
-                let (pd_phys, pd_idx) = path[1];
-                let pd_slot = unsafe { Self::table_ptr(pd_phys).add(pd_idx) };
-                unsafe { write_volatile(pd_slot, SlptEntry::EMPTY) };
-                flush_if_needed(self.coherent, pd_slot as usize, 8);
-                self.mapped_2m_pages = self.mapped_2m_pages.saturating_sub(1);
-                self.mapped_pages = self.mapped_pages.saturating_sub(PAGES_PER_2M);
-                done += PAGES_PER_2M.min(pages - done);
-                1
-            } else {
-                let leaf_idx = Self::level_index(cur_iova, 0);
-                path[0] = (table_phys, leaf_idx);
-                let leaf_slot = unsafe { Self::table_ptr(table_phys).add(leaf_idx) };
-                if unsafe { read_volatile(leaf_slot) }.is_present() {
-                    unsafe { write_volatile(leaf_slot, SlptEntry::EMPTY) };
-                    flush_if_needed(self.coherent, leaf_slot as usize, 8);
-                    self.mapped_pages = self.mapped_pages.saturating_sub(1);
+            let prune_start = match super_level {
+                Some(2) => {
+                    let (pdpt_phys, pdpt_idx) = path[2];
+                    let pdpt_slot = unsafe { Self::table_ptr(pdpt_phys).add(pdpt_idx) };
+                    unsafe { write_volatile(pdpt_slot, SlptEntry::EMPTY) };
+                    flush_if_needed(self.coherent, pdpt_slot as usize, 8);
+                    self.mapped_1g_pages = self.mapped_1g_pages.saturating_sub(1);
+                    self.mapped_pages = self.mapped_pages.saturating_sub(PAGES_PER_1G);
+                    done += PAGES_PER_1G.min(pages - done);
+                    2
                 }
-                done += 1;
-                0
+                Some(1) => {
+                    let (pd_phys, pd_idx) = path[1];
+                    let pd_slot = unsafe { Self::table_ptr(pd_phys).add(pd_idx) };
+                    unsafe { write_volatile(pd_slot, SlptEntry::EMPTY) };
+                    flush_if_needed(self.coherent, pd_slot as usize, 8);
+                    self.mapped_2m_pages = self.mapped_2m_pages.saturating_sub(1);
+                    self.mapped_pages = self.mapped_pages.saturating_sub(PAGES_PER_2M);
+                    done += PAGES_PER_2M.min(pages - done);
+                    1
+                }
+                _ => {
+                    let leaf_idx = Self::level_index(cur_iova, 0);
+                    path[0] = (table_phys, leaf_idx);
+                    let leaf_slot = unsafe { Self::table_ptr(table_phys).add(leaf_idx) };
+                    if unsafe { read_volatile(leaf_slot) }.is_present() {
+                        unsafe { write_volatile(leaf_slot, SlptEntry::EMPTY) };
+                        flush_if_needed(self.coherent, leaf_slot as usize, 8);
+                        self.mapped_pages = self.mapped_pages.saturating_sub(1);
+                    }
+                    done += 1;
+                    0
+                }
             };
 
             // Prune empty non-root page tables upward.
@@ -445,6 +503,8 @@ pub struct VtdUnit {
     pub explicit_bdfs: Vec<u16>,
     /// `(ioapic_madt_id, resolved_source_id)` from `DMAR` `SCOPE_IOAPIC` entries.
     pub ioapic_sids: Vec<(u8, u16)>,
+    /// `(hpet_number, resolved_source_id)` from `DMAR` `SCOPE_MSI_CAPABLE_HPET` entries.
+    pub hpet_sids: Vec<(u8, u16)>,
     pub caps: VtdCaps,
     pub aw: AddressWidth,
     root_table: PhysFrame,
@@ -452,6 +512,7 @@ pub struct VtdUnit {
     context_tables: [Option<PhysFrame>; 256],
     qi: Option<InvalidationQueue>,
     ir: Option<InterruptRemapTable>,
+    x2apic_mode: bool,
     pub fault_vector: Option<u8>,
 }
 
@@ -488,8 +549,10 @@ impl VtdUnit {
             4096,
         );
 
-        let explicit_bdfs = resolve_scopes(&drhd.scopes, devices);
-        let ioapic_sids = resolve_ioapic_scopes(&drhd.scopes, devices);
+        let explicit_bdfs = resolve_scopes(&drhd.scopes, drhd.segment, devices);
+        let ioapic_sids = resolve_special_scopes(&drhd.scopes, drhd.segment, SCOPE_IOAPIC, devices);
+        let hpet_sids =
+            resolve_special_scopes(&drhd.scopes, drhd.segment, SCOPE_MSI_CAPABLE_HPET, devices);
 
         Ok(Self {
             index,
@@ -499,12 +562,14 @@ impl VtdUnit {
             include_pci_all: drhd.include_pci_all(),
             explicit_bdfs,
             ioapic_sids,
+            hpet_sids,
             caps,
             aw,
             root_table,
             context_tables: [None; 256],
             qi: None,
             ir: None,
+            x2apic_mode: false,
             fault_vector: None,
         })
     }
@@ -515,6 +580,10 @@ impl VtdUnit {
 
     pub fn ir_enabled(&self) -> bool {
         self.ir.is_some()
+    }
+
+    pub fn x2apic_enabled(&self) -> bool {
+        self.x2apic_mode
     }
 
     pub fn irte_count(&self) -> usize {
@@ -646,22 +715,23 @@ impl VtdUnit {
         Err("vtd: queued invalidation timed out")
     }
 
-    fn enable_ir(&mut self) -> Result<(), &'static str> {
+    fn enable_ir(&mut self, enable_x2apic: bool) -> Result<(), &'static str> {
         if !self.caps.ir() || self.qi.is_none() {
             return Ok(());
         }
         let Some(_) = interrupt_controller::msi_destination() else {
             return Ok(());
         };
+        let eime = enable_x2apic && self.caps.eim();
 
         let mut irt =
             InterruptRemapTable::new(self.caps.coherent()).ok_or("vtd: out of memory for IRTA")?;
 
-        // Program IRTA register and latch via SIRTP.
+        // Program IRTA register (with EIME=1 for x2APIC) and latch via SIRTP.
         write64(
             self.mmio_base,
             reg::IRTA,
-            irta_reg(irt.table.0, IRTA_SIZE_ORDER, false),
+            irta_reg(irt.table.0, IRTA_SIZE_ORDER, eime),
         );
         let gsts = read32(self.mmio_base, reg::GSTS) & gcmd::PRESERVE_MASK;
         write32(self.mmio_base, reg::GCMD, gsts | gcmd::SIRTP);
@@ -682,12 +752,21 @@ impl VtdUnit {
             let handle = irt
                 .alloc_slot()
                 .ok_or("vtd: out of IRTEs for IOAPIC routes")?;
-            let irte = VtdIrte::remapped(
-                route.dest_apic_id,
-                route.vector,
-                route.level_triggered,
-                ioapic_sid,
-            );
+            let irte = if eime {
+                VtdIrte::remapped_x2apic(
+                    u32::from(route.dest_apic_id),
+                    route.vector,
+                    route.level_triggered,
+                    ioapic_sid,
+                )
+            } else {
+                VtdIrte::remapped(
+                    route.dest_apic_id,
+                    route.vector,
+                    route.level_triggered,
+                    ioapic_sid,
+                )
+            };
             irt.write_entry(handle, irte, self.caps.coherent());
             let (low, high) = remappable_ioapic_rte(
                 handle,
@@ -706,6 +785,7 @@ impl VtdUnit {
         self.wait_gsts(gcmd::IRE, gcmd::IRE)?;
         self.submit_qi(&[QiDescriptor::iec_global()])?;
 
+        self.x2apic_mode = eime;
         self.ir = Some(irt);
         Ok(())
     }
@@ -713,15 +793,20 @@ impl VtdUnit {
     pub fn alloc_msi_irte(
         &mut self,
         source_id: u16,
-        dest_apic_id: u8,
+        dest_apic_id: u32,
         vector: u8,
     ) -> Option<RemappedMsi> {
         let coherent = self.caps.coherent();
+        let x2apic = self.x2apic_mode;
         let unit_index = self.index;
         let handle = {
             let irt = self.ir.as_mut()?;
             let handle = irt.alloc_slot()?;
-            let entry = VtdIrte::remapped(dest_apic_id, vector, false, source_id);
+            let entry = if x2apic {
+                VtdIrte::remapped_x2apic(dest_apic_id, vector, false, source_id)
+            } else {
+                VtdIrte::remapped(dest_apic_id as u8, vector, false, source_id)
+            };
             irt.write_entry(handle, entry, coherent);
             handle
         };
@@ -740,6 +825,20 @@ impl VtdUnit {
         })
     }
 
+    pub fn alloc_hpet_irte(
+        &mut self,
+        hpet_id: u8,
+        dest_apic_id: u32,
+        vector: u8,
+    ) -> Option<RemappedMsi> {
+        let sid = self
+            .hpet_sids
+            .iter()
+            .find(|&&(id, _)| id == hpet_id)
+            .map(|&(_, sid)| sid)?;
+        self.alloc_msi_irte(sid, dest_apic_id, vector)
+    }
+
     pub fn free_irte(&mut self, handle: u16) {
         let coherent = self.caps.coherent();
         if let Some(irt) = self.ir.as_mut() {
@@ -753,7 +852,11 @@ impl VtdUnit {
         }
     }
 
-    fn install_root_and_enable(&mut self, enable_ir: bool) -> Result<(), &'static str> {
+    fn install_root_and_enable(
+        &mut self,
+        enable_ir: bool,
+        enable_x2apic: bool,
+    ) -> Result<(), &'static str> {
         self.disable_if_enabled()?;
 
         // Enable Queued Invalidation before invalidating caches or enabling IR.
@@ -770,35 +873,30 @@ impl VtdUnit {
         self.invalidate_iotlb_global()?;
 
         // Register fault reporting unit & arm fault MSI if APIC mode is active.
-        self.setup_fault_reporting();
+        self.setup_fault_reporting(enable_ir && enable_x2apic && self.caps.eim());
 
         // Enable DMA translation (`TE`).
         let gsts = read32(self.mmio_base, reg::GSTS) & gcmd::PRESERVE_MASK;
         write32(self.mmio_base, reg::GCMD, gsts | gcmd::TE);
         self.wait_gsts(gcmd::TE, gcmd::TE)?;
 
-        // Enable Interrupt Remapping if requested and supported.
+        // Enable Interrupt Remapping (and EIME=1 if x2APIC) if requested and supported.
         if enable_ir {
-            self.enable_ir()?;
+            self.enable_ir(enable_x2apic)?;
         }
         Ok(())
     }
 
-    fn setup_fault_reporting(&mut self) {
-        // Drain/clear any pre-existing fault records and overflow status.
-        drain_unit_faults(FaultUnitInfo {
-            mmio_base: self.mmio_base,
-            fro: self.caps.fault_reg_offset(),
-            nfr: self.caps.num_fault_regs(),
-            unit_index: self.index,
-        });
-
+    fn setup_fault_reporting(&mut self, x2apic_dest: bool) {
         let info = FaultUnitInfo {
             mmio_base: self.mmio_base,
             fro: self.caps.fault_reg_offset(),
             nfr: self.caps.num_fault_regs(),
             unit_index: self.index,
+            segment: self.segment,
         };
+        // Drain/clear any pre-existing fault records and overflow status.
+        drain_unit_faults(info);
         {
             let mut table = FAULT_UNITS.lock();
             if table.count < MAX_FAULT_UNITS {
@@ -812,8 +910,16 @@ impl VtdUnit {
             && let Some(vector) = vectors::allocate("vtd-fault", vtd_fault_irq)
         {
             write32(self.mmio_base, reg::FECTL, fault::FECTL_IM);
-            write32(self.mmio_base, reg::FEADDR, msi::message_address(dest));
-            write32(self.mmio_base, reg::FEUADDR, 0);
+            write32(
+                self.mmio_base,
+                reg::FEADDR,
+                msi::message_address(dest as u8),
+            );
+            write32(
+                self.mmio_base,
+                reg::FEUADDR,
+                if x2apic_dest { dest & 0xffff_ff00 } else { 0 },
+            );
             write32(self.mmio_base, reg::FEDATA, u32::from(vector));
             write32(self.mmio_base, reg::FECTL, 0);
             self.fault_vector = Some(vector);
@@ -877,6 +983,25 @@ impl VtdUnit {
         iova: u64,
         pages: usize,
     ) -> Result<(), &'static str> {
+        // Fast path for a single 1 GiB huge page (`AM = 18`).
+        if pages == PAGES_PER_1G && iova.is_multiple_of(PAGE_1G) && self.caps.mamv() >= 18 {
+            if self.qi.is_some() {
+                return self.submit_qi(&[QiDescriptor::iotlb_page(domain_id, iova, 18)]);
+            }
+            self.flush_write_buffers();
+            let iva_reg = self.caps.iotlb_reg_offset();
+            let iotlb_reg = iva_reg + 0x08;
+            write64(self.mmio_base, iva_reg, iotlb::iva(iova, 18));
+            write64(self.mmio_base, iotlb_reg, iotlb::page_invalidate(domain_id));
+            for _ in 0..MAX_WAIT_ITERS {
+                if read64(self.mmio_base, iotlb_reg) & iotlb::IVT == 0 {
+                    return Ok(());
+                }
+                cpu::pause();
+            }
+            return Err("vtd: 1G IOTLB invalidation timed out");
+        }
+
         // Fast path for a single 2 MiB huge page (`AM = 9`).
         if pages == PAGES_PER_2M && iova.is_multiple_of(PAGE_2M) && self.caps.mamv() >= 9 {
             if self.qi.is_some() {
@@ -978,8 +1103,12 @@ impl VtdUnit {
     }
 }
 
-/// Resolve DMAR `DeviceScope` entries against scanned PCI devices to 16-bit BDFs.
-fn resolve_scopes(scopes: &[super::dmar::DeviceScope], devices: &[PciDevice]) -> Vec<u16> {
+/// Resolve DMAR `DeviceScope` entries in `segment` against scanned PCI devices to 16-bit BDFs.
+fn resolve_scopes(
+    scopes: &[super::dmar::DeviceScope],
+    segment: u16,
+    devices: &[PciDevice],
+) -> Vec<u16> {
     let mut bdfs = Vec::new();
     for scope in scopes {
         if scope.scope_type != SCOPE_PCI_ENDPOINT && scope.scope_type != SCOPE_PCI_SUB_HIERARCHY {
@@ -991,7 +1120,7 @@ fn resolve_scopes(scopes: &[super::dmar::DeviceScope], devices: &[PciDevice]) ->
         let mut bus = scope.start_bus;
         let mut target = None;
         for (i, &(dev, func)) in scope.path.iter().enumerate() {
-            let addr = Address::new(bus, dev, func);
+            let addr = Address::new_in_segment(segment, bus, dev, func);
             if i + 1 == scope.path.len() {
                 target = Some(addr);
             } else if let Some(bridge) = devices
@@ -1013,10 +1142,9 @@ fn resolve_scopes(scopes: &[super::dmar::DeviceScope], devices: &[PciDevice]) ->
             } else if let Some(bridge) = devices.iter().find(|d| d.address == addr && d.is_bridge())
                 && let Some((sec, sub)) = bridge.bridge_buses
             {
-                for dev in devices
-                    .iter()
-                    .filter(|d| (sec..=sub).contains(&d.address.bus))
-                {
+                for dev in devices.iter().filter(|d| {
+                    d.address.segment == segment && (sec..=sub).contains(&d.address.bus)
+                }) {
                     let rid = dev.address.requester_id();
                     if !bdfs.contains(&rid) {
                         bdfs.push(rid);
@@ -1028,18 +1156,21 @@ fn resolve_scopes(scopes: &[super::dmar::DeviceScope], devices: &[PciDevice]) ->
     bdfs
 }
 
-/// Resolve `SCOPE_IOAPIC` entries in a DRHD into `(ioapic_madt_id, source_id)` pairs.
-fn resolve_ioapic_scopes(
+/// Resolve `SCOPE_IOAPIC` or `SCOPE_MSI_CAPABLE_HPET` entries in a DRHD into
+/// `(enumeration_id, source_id)` pairs.
+fn resolve_special_scopes(
     scopes: &[super::dmar::DeviceScope],
+    segment: u16,
+    scope_type: u8,
     devices: &[PciDevice],
 ) -> Vec<(u8, u16)> {
     let mut out = Vec::new();
     for scope in scopes {
-        if scope.scope_type != SCOPE_IOAPIC {
+        if scope.scope_type != scope_type {
             continue;
         }
         let sid = resolve_scope_sid(scope, |bus, dev, func| {
-            let addr = Address::new(bus, dev, func);
+            let addr = Address::new_in_segment(segment, bus, dev, func);
             devices
                 .iter()
                 .find(|d| d.address == addr && d.is_bridge())
@@ -1066,6 +1197,7 @@ fn drain_unit_faults(unit: FaultUnitInfo) {
         if let Some(record) = VtdFaultRecord::decode(low, high) {
             let event = FaultEvent {
                 unit: unit.unit_index,
+                segment: unit.segment,
                 source_id: record.source_id,
                 address: record.fault_info,
                 is_write: record.is_write,
@@ -1110,6 +1242,7 @@ impl VtdBackend {
         groups: &[IommuGroup],
         mode: IommuMode,
         intremap_requested: bool,
+        x2apic_requested: bool,
     ) -> Result<(Self, Vec<VtdGroupTable>), &'static str> {
         if table.drhds.is_empty() {
             return Err("vtd: DMAR has no DRHD units");
@@ -1124,18 +1257,26 @@ impl VtdBackend {
         let rmrrs: Vec<(Rmrr, Vec<u16>)> = table
             .rmrrs
             .iter()
-            .map(|rmrr| (rmrr.clone(), resolve_scopes(&rmrr.scopes, devices)))
+            .map(|rmrr| {
+                (
+                    rmrr.clone(),
+                    resolve_scopes(&rmrr.scopes, rmrr.segment, devices),
+                )
+            })
             .collect();
 
         // Build per-group SLPTs (in Strict mode) and program context entries BEFORE enabling TE.
         let mut group_tables: Vec<(u16, usize, Option<Slpt>)> = Vec::with_capacity(groups.len());
         for group in groups {
-            let Some(unit_idx) = Self::find_unit_for_rids(&units, &group.requester_ids) else {
+            let Some(unit_idx) =
+                Self::find_unit_for_rids(&units, group.segment, &group.requester_ids)
+            else {
                 continue;
             };
             let aw = units[unit_idx].aw;
             let coherent = units[unit_idx].caps.coherent();
             let snoop = units[unit_idx].caps.snoop_control();
+            let allow_1g = units[unit_idx].caps.supports_1g_pages();
             let allow_2m = units[unit_idx].caps.supports_2m_pages();
             let passthrough_ok = units[unit_idx].caps.pass_through();
             let domain_id = group.id;
@@ -1146,7 +1287,9 @@ impl VtdBackend {
                         Slpt::new(aw, coherent, snoop).ok_or("vtd: out of memory for SLPT")?;
                     // Identity-map any RMRR regions applicable to this group's devices.
                     for (rmrr, rids) in &rmrrs {
-                        if group.requester_ids.iter().any(|rid| rids.contains(rid)) {
+                        if rmrr.segment == group.segment
+                            && group.requester_ids.iter().any(|rid| rids.contains(rid))
+                        {
                             let start = rmrr.base_address & !0xfff;
                             let end = rmrr
                                 .end_exclusive()
@@ -1159,6 +1302,7 @@ impl VtdBackend {
                                     start,
                                     pages,
                                     DmaAccess::READ_WRITE,
+                                    allow_1g,
                                     allow_2m,
                                 )?;
                             }
@@ -1190,10 +1334,22 @@ impl VtdBackend {
         let enable_ir = intremap_requested
             && table.intr_remap_supported()
             && units.iter().all(|u| u.caps.qi() && u.caps.ir());
+        let enable_x2apic = enable_ir
+            && x2apic_requested
+            && interrupt_controller::x2apic_supported()
+            && units.iter().all(|u| u.caps.eim());
 
-        // Now install root tables and enable translation (and IR if enabled) on every unit.
+        // Now install root tables and enable translation (and IR/EIME if enabled) on every unit.
         for unit in &mut units {
-            unit.install_root_and_enable(enable_ir)?;
+            unit.install_root_and_enable(enable_ir, enable_x2apic)?;
+        }
+
+        // Transition Local APIC into x2APIC MSR mode AFTER EIME=1 and IRE=1 are live.
+        if enable_x2apic
+            && units.iter().all(|u| u.x2apic_enabled())
+            && let Err(error) = interrupt_controller::enable_x2apic()
+        {
+            crate::kwarn!("iommu: vtd x2APIC handoff failed: {}", error);
         }
 
         Ok((Self { units, rmrrs }, group_tables))
@@ -1207,19 +1363,41 @@ impl VtdBackend {
         self.units.iter().any(|u| u.ir_enabled())
     }
 
+    pub fn x2apic_enabled(&self) -> bool {
+        self.units.iter().any(|u| u.x2apic_enabled()) && interrupt_controller::x2apic_enabled()
+    }
+
     pub fn irte_count(&self) -> usize {
         self.units.iter().map(|u| u.irte_count()).sum()
+    }
+
+    pub fn hpet_count(&self) -> usize {
+        self.units.iter().map(|u| u.hpet_sids.len()).sum()
     }
 
     pub fn alloc_msi_irte(
         &mut self,
         device: Address,
-        dest_apic_id: u8,
+        dest_apic_id: u32,
         vector: u8,
     ) -> Option<RemappedMsi> {
         let rid = device.requester_id();
-        let unit_idx = Self::find_unit_for_rids(&self.units, &[rid])?;
+        let unit_idx = Self::find_unit_for_rids(&self.units, device.segment, &[rid])?;
         self.units[unit_idx].alloc_msi_irte(rid, dest_apic_id, vector)
+    }
+
+    pub fn alloc_hpet_irte(
+        &mut self,
+        hpet_id: u8,
+        dest_apic_id: u32,
+        vector: u8,
+    ) -> Option<RemappedMsi> {
+        for unit in &mut self.units {
+            if let Some(msg) = unit.alloc_hpet_irte(hpet_id, dest_apic_id, vector) {
+                return Some(msg);
+            }
+        }
+        None
     }
 
     pub fn free_irte(&mut self, handle: IrHandle) {
@@ -1228,20 +1406,25 @@ impl VtdBackend {
         }
     }
 
-    fn find_unit_for_rids(units: &[VtdUnit], rids: &[u16]) -> Option<usize> {
-        // Explicit scope match takes priority over INCLUDE_PCI_ALL.
+    fn find_unit_for_rids(units: &[VtdUnit], segment: u16, rids: &[u16]) -> Option<usize> {
+        // Explicit scope match within the same PCI segment takes priority over INCLUDE_PCI_ALL.
         for (idx, unit) in units.iter().enumerate() {
-            if !unit.include_pci_all && rids.iter().any(|rid| unit.explicit_bdfs.contains(rid)) {
+            if unit.segment == segment
+                && !unit.include_pci_all
+                && rids.iter().any(|rid| unit.explicit_bdfs.contains(rid))
+            {
                 return Some(idx);
             }
         }
-        units.iter().position(|unit| unit.include_pci_all)
+        units
+            .iter()
+            .position(|unit| unit.segment == segment && unit.include_pci_all)
     }
 
-    pub fn rmrr_ranges_for(&self, rids: &[u16]) -> Vec<(u64, u64)> {
+    pub fn rmrr_ranges_for(&self, segment: u16, rids: &[u16]) -> Vec<(u64, u64)> {
         let mut ranges = Vec::new();
         for (rmrr, scope_rids) in &self.rmrrs {
-            if rids.iter().any(|rid| scope_rids.contains(rid)) {
+            if rmrr.segment == segment && rids.iter().any(|rid| scope_rids.contains(rid)) {
                 ranges.push((rmrr.base_address, rmrr.end_exclusive()));
             }
         }

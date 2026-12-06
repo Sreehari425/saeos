@@ -317,12 +317,11 @@ unsafe fn parse_madt(address: usize, length: usize) -> Result<InterruptTopology,
     Ok(topology)
 }
 
-/// Locate an ACPI SDT table by its 4-byte signature (e.g. `b"DMAR"`, `b"IVRS"`),
-/// verify its header and checksum, and copy its raw bytes into a `Vec<u8>`.
+/// Locate an ACPI SDT table by its 4-byte signature (e.g. `b"DMAR"`, `b"IVRS"`,
+/// `b"MCFG"`), verify its header and checksum, and copy its raw bytes into a `Vec<u8>`.
 ///
 /// # Safety
 /// `rsdp_addr` must point to a readable ACPI RSDP and its referenced tables.
-#[cfg(feature = "iommu")]
 pub unsafe fn find_table(rsdp_addr: u64, signature: &[u8; 4]) -> Option<alloc::vec::Vec<u8>> {
     // RSDP is at most 36 bytes (ACPI 2.0+).
     let rsdp = mapped_range(rsdp_addr, 36);
