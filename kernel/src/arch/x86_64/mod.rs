@@ -6,6 +6,8 @@ pub mod fpu;
 pub mod gdt;
 pub mod idt;
 pub mod interrupt_controller;
+#[cfg(feature = "iommu")]
+pub mod iommu;
 pub mod irq;
 pub mod pic;
 pub mod qemu;

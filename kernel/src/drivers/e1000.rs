@@ -92,7 +92,7 @@ fn initialize(device: &PciDevice) -> Result<Device, &'static str> {
         return Err("E1000 has no valid unicast MAC address");
     }
     let dma = |size| {
-        DmaBuffer::new(size, DmaConstraints::BELOW_4G)
+        DmaBuffer::new_for_device(device.address, size, DmaConstraints::BELOW_4G)
             .map_err(|_| "could not allocate E1000 DMA memory")
     };
     let mut nic = Device {

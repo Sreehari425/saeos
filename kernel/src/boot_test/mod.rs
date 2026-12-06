@@ -7,6 +7,7 @@
 //! exception handlers).
 
 mod dma_msi;
+mod iommu;
 mod pci;
 mod user;
 
@@ -31,6 +32,7 @@ pub fn run() -> ! {
     let fs_passed = filesystem_test();
     let pci_passed = pci::pci_test();
     let dma_msi_passed = dma_msi::dma_msi_test();
+    let iommu_passed = iommu::iommu_test();
     let gdt_passed = user::gdt_test();
     let fpu_passed = user::fpu_test();
     let space_passed = user::process_space_test();
@@ -49,6 +51,7 @@ pub fn run() -> ! {
         && fs_passed
         && pci_passed
         && dma_msi_passed
+        && iommu_passed
         && gdt_passed
         && fpu_passed
         && space_passed
@@ -60,7 +63,7 @@ pub fn run() -> ! {
         && idle_passed
         && scheduler_passed;
     serial_println!(
-        "boot-test: memory={} irq-locks={} breakpoint={} cache={} klog={} fs={} pci={} dma-msi={} gdt-tss={} fpu={} process-space={} uaccess={} syscalls={} exec-prepare={} user-memory={} wait-event={} idle={} scheduler={} -> {}",
+        "boot-test: memory={} irq-locks={} breakpoint={} cache={} klog={} fs={} pci={} dma-msi={} iommu={} gdt-tss={} fpu={} process-space={} uaccess={} syscalls={} exec-prepare={} user-memory={} wait-event={} idle={} scheduler={} -> {}",
         verdict(mm_passed),
         verdict(irq_passed),
         verdict(breakpoint_passed),
@@ -69,6 +72,7 @@ pub fn run() -> ! {
         verdict(fs_passed),
         verdict(pci_passed),
         verdict(dma_msi_passed),
+        verdict(iommu_passed),
         verdict(gdt_passed),
         verdict(fpu_passed),
         verdict(space_passed),

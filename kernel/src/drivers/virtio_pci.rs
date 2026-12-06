@@ -163,6 +163,7 @@ mod registers {
         address: Address,
         common: u64,
         regions: Layout,
+        access_platform: bool,
     }
 
     impl Transport {
@@ -178,6 +179,7 @@ mod registers {
                 address,
                 common,
                 regions,
+                access_platform: false,
             };
             if !transport.reset() {
                 return Err("VirtIO device reset timed out");
@@ -194,19 +196,26 @@ mod registers {
         }
 
         #[cfg(feature = "virtio-rng")]
-        pub(crate) fn negotiate_version_1(self) -> Result<(), &'static str> {
+        pub(crate) fn negotiate_version_1(&mut self) -> Result<(), &'static str> {
             self.negotiate_features(0).map(|_| ())
         }
 
-        /// Require VERSION_1 and accept the offered subset of low-bank features.
-        pub(crate) fn negotiate_features(self, optional: u32) -> Result<u32, &'static str> {
+        /// Require VERSION_1, accept `VIRTIO_F_ACCESS_PLATFORM` (bit 33) when
+        /// offered (so QEMU `iommu_platform=on` routes DMA through the IOMMU),
+        /// and accept the offered subset of low-bank features.
+        pub(crate) fn negotiate_features(&mut self, optional: u32) -> Result<u32, &'static str> {
+            const F_VERSION_1: u32 = 1 << 0;
+            const F_ACCESS_PLATFORM: u32 = 1 << 1;
+
             let common = self.common;
             write(common, 0x14, ACKNOWLEDGE);
             write(common, 0x14, ACKNOWLEDGE | DRIVER);
             write(common, 0x00, 1u32);
-            if read::<u32>(common, 0x04) & 1 == 0 {
+            let high_offered = read::<u32>(common, 0x04);
+            if high_offered & F_VERSION_1 == 0 {
                 return Err("VirtIO device lacks VERSION_1");
             }
+            let high_accepted = F_VERSION_1 | (high_offered & F_ACCESS_PLATFORM);
             let accepted = if optional == 0 {
                 0
             } else {
@@ -216,12 +225,27 @@ mod registers {
             write(common, 0x08, 0u32);
             write(common, 0x0c, accepted);
             write(common, 0x08, 1u32);
-            write(common, 0x0c, 1u32);
+            write(common, 0x0c, high_accepted);
             write(common, 0x14, ACKNOWLEDGE | DRIVER | FEATURES_OK);
             if read::<u8>(common, 0x14) & FEATURES_OK == 0 {
                 return Err("VirtIO device rejected features");
             }
+            self.access_platform = high_accepted & F_ACCESS_PLATFORM != 0;
             Ok(accepted)
+        }
+
+        /// Allocate a DMA buffer using the IOMMU when `VIRTIO_F_ACCESS_PLATFORM`
+        /// was negotiated, or direct physical memory when the device bypasses it.
+        pub(crate) fn alloc_dma(
+            self,
+            len: usize,
+            constraints: crate::mm::dma::DmaConstraints,
+        ) -> Result<crate::mm::dma::DmaBuffer, crate::mm::dma::DmaError> {
+            if self.access_platform {
+                crate::mm::dma::DmaBuffer::new_for_device(self.address, len, constraints)
+            } else {
+                crate::mm::dma::DmaBuffer::new(len, constraints)
+            }
         }
 
         #[cfg(feature = "virtio-gpu")]

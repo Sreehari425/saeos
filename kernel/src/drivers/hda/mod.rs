@@ -38,6 +38,7 @@ mod kernel {
     const STREAM_TAG: u8 = 1;
 
     struct Hda {
+        pci_address: pci::config::Address,
         controller: Controller,
         plan: OutputPlan,
         stream: Stream,
@@ -47,6 +48,10 @@ mod kernel {
     impl AudioDevice for Hda {
         fn name(&self) -> &'static str {
             "Intel HD Audio"
+        }
+
+        fn pci_address(&self) -> Option<pci::config::Address> {
+            Some(self.pci_address)
         }
 
         fn attach(&mut self, ring: DmaAddress) {
@@ -99,7 +104,7 @@ mod kernel {
         let MappedBar::Memory { address, .. } = pci::map_bar(device, 0)? else {
             return Err("expected a memory BAR");
         };
-        let mut controller = Controller::new(address)?;
+        let mut controller = Controller::new(device.address, address)?;
         if controller.output_streams == 0 {
             return Err("no output streams");
         }
@@ -127,12 +132,14 @@ mod kernel {
         let (found, plan) = chosen.ok_or("no codec with an analog output")?;
         codec::configure(&mut controller, &found, &plan);
         let stream = Stream::new(
+            device.address,
             controller.registers,
             controller.output_stream(0),
             STREAM_TAG,
         )?;
         let format = codec::stream_format(48_000, 2).expect("48 kHz has a format");
         crate::sound::register(Box::new(Hda {
+            pci_address: device.address,
             controller,
             plan,
             stream,

@@ -93,10 +93,16 @@ mod kernel {
         },
     ];
 
-    /// Scan the buses, log what is there, and hand devices to drivers.
-    pub fn init() {
+    /// Scan the buses and record every PCI function without probing drivers yet.
+    pub fn scan_bus() {
         let devices = super::scan::scan(&CONFIG);
         crate::kinfo!("pci: {} functions", devices.len());
+        *DEVICES.lock() = devices;
+    }
+
+    /// Log discovered PCI devices and hand each to the first matching driver.
+    pub fn probe_drivers() {
+        let devices = DEVICES.lock().clone();
         for device in &devices {
             let driver = DRIVERS.iter().find(|driver| (driver.matches)(device));
             let mut line = alloc::format!("pci: {device}");
@@ -113,7 +119,12 @@ mod kernel {
                 None => crate::kinfo!("{} (no driver)", line),
             }
         }
-        *DEVICES.lock() = devices;
+    }
+
+    /// Scan the buses, log what is there, and hand devices to drivers.
+    pub fn init() {
+        scan_bus();
+        probe_drivers();
     }
 
     pub fn devices() -> Vec<PciDevice> {

@@ -103,6 +103,47 @@ Files in [`initramfs/`](../initramfs/) appear at `/` after boot. The
 `/proc/cmdline`. See the [VFS source](../kernel/src/fs/mod.rs) and the
 [command-line parser](../kernel/src/cmdline.rs) for details.
 
+## IOMMU (Intel VT-d and AMD-Vi)
+
+SaeOS supports hardware DMA remapping through both **Intel VT-d** (ACPI `DMAR`)
+and **AMD-Vi** (ACPI `IVRS`), enabled by default via **x86_64 Architecture →
+IOMMU DMA remapping** in `make menuconfig`. When firmware exposes an IOMMU,
+SaeOS enables strict per-device/per-group DMA isolation automatically.
+
+QEMU's default `i440fx` machine has no IOMMU, so `/proc/iommu` reports
+`backend: none` and DMA falls back to direct physical addresses. To test DMA
+remapping in QEMU, boot on `q35` with either `intel-iommu` or `amd-iommu`:
+
+```sh
+# Intel VT-d (BIOS / UEFI)
+make run-debug QEMU_ARGS="-machine q35 -device intel-iommu,intremap=off"
+make run-uefi-debug QEMU_ARGS="-machine q35 -device intel-iommu,intremap=off"
+
+# AMD-Vi (BIOS / UEFI)
+make run-debug QEMU_ARGS="-machine q35 -device amd-iommu,intremap=off,dma-remap=on"
+make run-uefi-debug QEMU_ARGS="-machine q35 -device amd-iommu,intremap=off,dma-remap=on"
+```
+
+- `intremap=off` keeps standard x86 MSI/IOAPIC delivery (only DMA remapping is
+  enabled).
+- `dma-remap=on` is required for QEMU's `amd-iommu`, which leaves DMA remapping
+  off by default.
+- For VirtIO PCI devices (such as `virtio-rng-pci` or `virtio-gpu-pci`), append
+  `,iommu_platform=on` to the device flags so QEMU routes VirtIO DMA through the
+  virtual IOMMU (SaeOS negotiates `VIRTIO_F_ACCESS_PLATFORM` automatically).
+
+Inspect the active backend, hardware units, domains, and recorded faults from
+the shell with `cat /proc/iommu`. Override the runtime policy with `CMDLINE`:
+
+- `saeos.iommu=strict` (default): per-device/per-group IOVA translation and
+  fault isolation.
+- `saeos.iommu=passthrough` (or `pt`): IOMMU active in identity passthrough.
+- `saeos.iommu=off` (or `disabled`): skip IOMMU initialization completely.
+
+Run `make iommu-test` to execute the automated BIOS and UEFI tests covering
+Intel VT-d, AMD-Vi, strict translation, unmapped/read-only DMA fault trapping,
+passthrough, and `off` modes.
+
 ## Framebuffers and VirtIO-GPU in QEMU
 
 Use `make dev-gpu` for UEFI or `make dev-gpu-bios` for BIOS. Both build in

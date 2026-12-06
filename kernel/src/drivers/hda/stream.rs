@@ -56,9 +56,15 @@ pub struct Stream {
 }
 
 impl Stream {
-    pub fn new(registers: Registers, descriptor: u64, tag: u8) -> Result<Self, &'static str> {
-        let list = DmaBuffer::new(PERIODS * ENTRY_BYTES, DmaConstraints::BELOW_4G)
-            .map_err(|_| "no memory for the buffer list")?;
+    pub fn new(
+        pci_address: crate::drivers::pci::config::Address,
+        registers: Registers,
+        descriptor: u64,
+        tag: u8,
+    ) -> Result<Self, &'static str> {
+        let list =
+            DmaBuffer::new_for_device(pci_address, PERIODS * ENTRY_BYTES, DmaConstraints::BELOW_4G)
+                .map_err(|_| "no memory for the buffer list")?;
         Ok(Self {
             registers,
             descriptor,

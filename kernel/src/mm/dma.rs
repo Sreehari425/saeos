@@ -107,27 +107,56 @@ pub fn within_boundary(start: u64, len: u64, boundary: u64) -> bool {
     len == 0 || start / boundary == (start + len - 1) / boundary
 }
 
-/// An address as a device sees it. With no IOMMU, the physical address.
+/// An address as a device sees it: an IOVA when mapped through an IOMMU,
+/// or the physical address otherwise.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct DmaAddress(pub u64);
 
+/// Device read/write permissions for an IOMMU-mapped DMA buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DmaAccess {
+    pub read: bool,
+    pub write: bool,
+}
+
+impl DmaAccess {
+    pub const READ_WRITE: Self = Self {
+        read: true,
+        write: true,
+    };
+    pub const READ_ONLY: Self = Self {
+        read: true,
+        write: false,
+    };
+    pub const WRITE_ONLY: Self = Self {
+        read: false,
+        write: true,
+    };
+}
+
 #[cfg(not(host_model))]
 mod kernel {
-    use super::{DmaAddress, DmaConstraints, DmaError, plan};
+    use super::{DmaAccess, DmaAddress, DmaConstraints, DmaError, plan};
+    #[cfg(feature = "iommu")]
+    use crate::arch::x86_64::iommu::{self, DmaMapping};
+    use crate::drivers::pci::config::Address as PciAddress;
     use crate::mm::frame::{self, AllocationConstraints, AllocationOrder, PhysAddr, PhysFrame};
     use core::sync::atomic::{Ordering, fence};
 
-    /// Physically contiguous memory a device can reach. Freed on drop: stop
-    /// the device first.
+    /// Physically contiguous memory a device can reach. Freed (and unmapped
+    /// from the IOMMU, if mapped) on drop: stop the device first.
     pub struct DmaBuffer {
         frame: PhysFrame,
         order: AllocationOrder,
         len: usize,
+        device_addr: DmaAddress,
+        #[cfg(feature = "iommu")]
+        iommu_mapping: Option<DmaMapping>,
     }
 
     impl DmaBuffer {
-        /// A zeroed buffer of `len` bytes, so no old kernel data reaches a
-        /// device.
+        /// A zeroed physically contiguous buffer of `len` bytes with no IOMMU
+        /// mapping (device address equals physical address).
         pub fn new(len: usize, constraints: DmaConstraints) -> Result<Self, DmaError> {
             let order = AllocationOrder(plan(len, constraints)?);
             let frame = frame::alloc_contiguous_in_range(
@@ -138,18 +167,87 @@ mod kernel {
                 },
             )
             .map_err(|_| DmaError::OutOfMemory)?;
-            let buffer = Self { frame, order, len };
+            let buffer = Self {
+                frame,
+                order,
+                len,
+                device_addr: DmaAddress(frame.0),
+                #[cfg(feature = "iommu")]
+                iommu_mapping: None,
+            };
             unsafe { core::ptr::write_bytes(buffer.pointer(), 0, order.bytes() as usize) };
             Ok(buffer)
+        }
+
+        /// A zeroed DMA buffer mapped read-write for PCI `device` (through its
+        /// IOMMU domain when strict DMA remapping is active, or direct physical
+        /// memory otherwise).
+        pub fn new_for_device(
+            device: PciAddress,
+            len: usize,
+            constraints: DmaConstraints,
+        ) -> Result<Self, DmaError> {
+            Self::new_for_device_with_access(device, len, constraints, DmaAccess::READ_WRITE)
+        }
+
+        /// A zeroed DMA buffer mapped with explicit read/write permissions for
+        /// PCI `device`.
+        pub fn new_for_device_with_access(
+            device: PciAddress,
+            len: usize,
+            constraints: DmaConstraints,
+            access: DmaAccess,
+        ) -> Result<Self, DmaError> {
+            #[cfg(feature = "iommu")]
+            if iommu::translates_device(device) {
+                let order = AllocationOrder(plan(len, constraints)?);
+                // Backing physical frames can live anywhere in RAM; the IOMMU
+                // maps them at an IOVA that satisfies `constraints`.
+                let frame =
+                    frame::alloc_contiguous_in_range(order, AllocationConstraints::default())
+                        .map_err(|_| DmaError::OutOfMemory)?;
+                let ptr = crate::mm::paging::phys_to_virt(PhysAddr(frame.0)).0 as *mut u8;
+                unsafe { core::ptr::write_bytes(ptr, 0, order.bytes() as usize) };
+
+                let pages = order.pages() as usize;
+                match iommu::map_dma(device, PhysAddr(frame.0), pages, constraints, access) {
+                    Ok(Some(mapping)) => {
+                        return Ok(Self {
+                            frame,
+                            order,
+                            len,
+                            device_addr: DmaAddress(mapping.iova),
+                            iommu_mapping: Some(mapping),
+                        });
+                    }
+                    Ok(None) => {
+                        // Device unexpectedly fell out of strict mode: release
+                        // and retry via direct constrained physical allocation.
+                        frame::release_contiguous(frame, order);
+                    }
+                    Err(error) => {
+                        frame::release_contiguous(frame, order);
+                        return Err(error);
+                    }
+                }
+            }
+            #[cfg(not(feature = "iommu"))]
+            let _ = (device, access);
+            Self::new(len, constraints)
         }
 
         fn pointer(&self) -> *mut u8 {
             crate::mm::paging::phys_to_virt(PhysAddr(self.frame.0)).0 as *mut u8
         }
 
-        /// Where the device reads or writes it.
+        /// Underlying physical address of the backing frames (for CPU/mmap uses).
+        pub fn physical_address(&self) -> PhysAddr {
+            PhysAddr(self.frame.0)
+        }
+
+        /// Where the device reads or writes it (IOVA under strict IOMMU, else physical).
         pub fn device_address(&self) -> DmaAddress {
-            DmaAddress(self.frame.0)
+            self.device_addr
         }
 
         pub fn len(&self) -> usize {
@@ -189,6 +287,12 @@ mod kernel {
 
     impl Drop for DmaBuffer {
         fn drop(&mut self) {
+            // Unmap and flush the IOTLB BEFORE returning backing frames to the
+            // buddy allocator, so a device can never access recycled RAM.
+            #[cfg(feature = "iommu")]
+            if let Some(mapping) = self.iommu_mapping.take() {
+                iommu::unmap_dma(mapping);
+            }
             frame::release_contiguous(self.frame, self.order);
         }
     }

@@ -70,6 +70,11 @@ mod kernel {
     /// A playback card, as the core drives it.
     pub trait AudioDevice: Send {
         fn name(&self) -> &'static str;
+        /// PCI function owning this audio card, if any (used to map the shared
+        /// DMA audio ring through the card's IOMMU domain).
+        fn pci_address(&self) -> Option<crate::drivers::pci::config::Address> {
+            None
+        }
         /// Point the card at the ring: `ring::PERIODS` periods of
         /// `ring::PERIOD_BYTES`, 16-bit stereo, at `ring`. Called once.
         fn attach(&mut self, ring: DmaAddress);
@@ -216,8 +221,13 @@ mod kernel {
 
     /// Make `device` the sound card.
     pub fn register(mut device: Box<dyn AudioDevice>) -> Result<(), &'static str> {
-        let buffer = DmaBuffer::new(RING_BYTES, DmaConstraints::BELOW_4G)
-            .map_err(|_| "no memory for the sound ring")?;
+        let buffer = match device.pci_address() {
+            Some(pci_addr) => {
+                DmaBuffer::new_for_device(pci_addr, RING_BYTES, DmaConstraints::BELOW_4G)
+            }
+            None => DmaBuffer::new(RING_BYTES, DmaConstraints::BELOW_4G),
+        }
+        .map_err(|_| "no memory for the sound ring")?;
         device.attach(buffer.device_address());
         let rate = device.set_rate(device.rate_for(Format::DEFAULT.rate));
         let mut card = CARD.lock();

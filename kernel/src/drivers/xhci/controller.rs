@@ -248,14 +248,14 @@ struct Scratchpads {
 }
 
 impl Scratchpads {
-    fn new(count: usize) -> Result<Option<Self>> {
+    fn new(device: crate::drivers::pci::config::Address, count: usize) -> Result<Option<Self>> {
         if count == 0 {
             return Ok(None);
         }
-        let mut table = dma(count * 8)?;
+        let mut table = dma(device, count * 8)?;
         let mut pages = Vec::new();
         for index in 0..count {
-            let page = dma(PAGE)?;
+            let page = dma(device, PAGE)?;
             write_pointer(&mut table, index, page.device_address().0);
             pages.push(page);
         }
@@ -300,13 +300,13 @@ struct Slot {
 }
 
 impl Slot {
-    fn new(context_size: usize) -> Result<Self> {
+    fn new(device: crate::drivers::pci::config::Address, context_size: usize) -> Result<Self> {
         Ok(Self {
             id: 0,
-            input: dma(33 * context_size)?,
-            output: dma(32 * context_size)?,
-            control: Ring::new(true)?,
-            transfer: dma(PAGE)?,
+            input: dma(device, 33 * context_size)?,
+            output: dma(device, 32 * context_size)?,
+            control: Ring::new(device, true)?,
+            transfer: dma(device, PAGE)?,
             endpoints: Vec::new(),
         })
     }
@@ -323,6 +323,7 @@ struct Memory {
 }
 
 pub(super) struct Controller {
+    pci_address: crate::drivers::pci::config::Address,
     regs: Registers,
     memory: ManuallyDrop<Memory>,
 }
@@ -354,16 +355,17 @@ impl Controller {
             return Err("controller does not support 4 KiB pages");
         }
 
-        let mut dcbaa = dma((usize::from(regs.slots) + 1) * 8)?;
-        let scratchpads = Scratchpads::new(regs.scratchpads)?;
+        let mut dcbaa = dma(device.address, (usize::from(regs.slots) + 1) * 8)?;
+        let scratchpads = Scratchpads::new(device.address, regs.scratchpads)?;
         if let Some(scratchpads) = &scratchpads {
             write_pointer(&mut dcbaa, 0, scratchpads.table.device_address().0);
         }
-        let commands = Ring::new(true)?;
-        let events = Ring::new(false)?;
-        let mut event_table = dma(16)?;
+        let commands = Ring::new(device.address, true)?;
+        let events = Ring::new(device.address, false)?;
+        let mut event_table = dma(device.address, 16)?;
         events.describe_event_segment(&mut event_table);
         let controller = Self {
+            pci_address: device.address,
             regs,
             memory: ManuallyDrop::new(Memory {
                 dcbaa,
@@ -375,7 +377,7 @@ impl Controller {
                 active: Vec::new(),
             }),
         };
-        let Self { regs, memory } = &controller;
+        let Self { regs, memory, .. } = &controller;
         pci::enable(
             device,
             Enable {
@@ -561,7 +563,7 @@ impl Controller {
             return Ok(());
         }
 
-        let mut slot = Slot::new(self.regs.context_size)?;
+        let mut slot = Slot::new(self.pci_address, self.regs.context_size)?;
         let enabled = self.command(Trb::new(9, 0, 0, group.slot_type << 16))?;
         slot.id = enabled.slot();
         if slot.id == 0 || slot.id > self.regs.slots {
@@ -677,6 +679,7 @@ impl Controller {
         let interfaces = protocol::interfaces(config, low_speed, enabled)
             .ok_or("invalid USB configuration descriptors")?;
         let mut add_flags = 1;
+        let pci_address = self.pci_address;
         let context_size = self.regs.context_size;
         let slot = self.input_context(0);
         for interface in interfaces.into_iter().flatten() {
@@ -687,7 +690,7 @@ impl Controller {
             add_flags |= 1 << dci;
             let report_size = interface.kind.report_size();
             let length = interface.packet_size.min(8);
-            let ring = Ring::new(true)?;
+            let ring = Ring::new(pci_address, true)?;
             endpoint_context(
                 &mut slot.input,
                 (usize::from(dci) + 1) * context_size,
@@ -703,7 +706,7 @@ impl Controller {
                 report_size,
                 length,
                 ring,
-                report: dma(usize::from(length))?,
+                report: dma(pci_address, usize::from(length))?,
                 pending: None,
                 input: Input::new(interface.kind).unwrap(),
             });

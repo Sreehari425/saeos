@@ -53,12 +53,7 @@ struct ControlQueue {
 
 impl ControlQueue {
     fn start(device: &PciDevice) -> Result<Self, &'static str> {
-        let transport = Transport::open(device)?;
-        let ring = DmaBuffer::new(
-            RESPONSE as usize + MAX_RESPONSE as usize,
-            DmaConstraints::BELOW_4G,
-        )
-        .map_err(|_| "could not allocate VirtIO GPU queue")?;
+        let mut transport = Transport::open(device)?;
         let optional = if cfg!(feature = "virtio-gpu-virgl") {
             F_VIRGL
         } else {
@@ -67,6 +62,12 @@ impl ControlQueue {
         let accepted = transport
             .negotiate_features(optional)
             .inspect_err(|_| transport.mark_failed())?;
+        let ring = transport
+            .alloc_dma(
+                RESPONSE as usize + MAX_RESPONSE as usize,
+                DmaConstraints::BELOW_4G,
+            )
+            .map_err(|_| "could not allocate VirtIO GPU queue")?;
         let notify = transport
             .select_queue(device, CONTROL_QUEUE, 2)
             .inspect_err(|_| transport.mark_failed())?;
@@ -307,14 +308,20 @@ struct LegacyScanout {
 }
 
 impl LegacyScanout {
-    fn new(head: u32, width: usize, height: usize) -> Result<Self, &'static str> {
+    fn new(
+        transport: Transport,
+        head: u32,
+        width: usize,
+        height: usize,
+    ) -> Result<Self, &'static str> {
         let size = width * height * 4;
         let staging = DmaBuffer::new(size, DmaConstraints::BELOW_4G)
             .map_err(|_| "could not allocate VirtIO GPU staging pixels")?;
-        let backing = DmaBuffer::new(size, DmaConstraints::BELOW_4G)
+        let backing = transport
+            .alloc_dma(size, DmaConstraints::BELOW_4G)
             .map_err(|_| "could not allocate VirtIO GPU resource backing")?;
         let mode = Mode {
-            physical: staging.device_address().0,
+            physical: staging.physical_address().0,
             mapped: staging.as_ptr() as u64,
             width,
             height,
@@ -406,8 +413,10 @@ impl Gpu {
             fail_batch_reserve: false,
         };
         let queue = gpu.control.as_mut().unwrap();
+        let transport = queue.transport;
         for (head, width, height) in queue.scanouts(device)? {
-            gpu.legacy.push(LegacyScanout::new(head, width, height)?);
+            gpu.legacy
+                .push(LegacyScanout::new(transport, head, width, height)?);
         }
         for output in &mut gpu.legacy {
             queue.create_2d(
@@ -464,7 +473,12 @@ impl Gpu {
                             .all(|resource| resource.id != *id)
                 })
                 .unwrap();
-            let backing = DmaBuffer::new(update.mode.size(), DmaConstraints::BELOW_4G)
+            let backing = self
+                .control
+                .as_ref()
+                .ok_or(Errno::EIO)?
+                .transport
+                .alloc_dma(update.mode.size(), DmaConstraints::BELOW_4G)
                 .map_err(|_| Errno::ENOMEM)?;
             resources.push(ScanoutResource {
                 head: update.head,

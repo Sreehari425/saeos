@@ -274,6 +274,34 @@ pub unsafe fn wbinvd() {
     unsafe { core::arch::asm!("wbinvd", options(nostack, preserves_flags)) };
 }
 
+/// Cache line size in bytes for `clflush` (CPUID leaf 1 `EBX[15:8] * 8`).
+pub fn clflush_line_size() -> usize {
+    let words = ((cpuid(1).ebx >> 8) & 0xff) as usize;
+    if words == 0 { 64 } else { words * 8 }
+}
+
+/// Flush `[start, start + len)` from the CPU caches to memory so non-coherent
+/// hardware page-table walkers (e.g. VT-d with `ECAP.C == 0`) see updates.
+///
+/// # Safety
+/// The range `[start, start + len)` must be mapped and readable.
+pub unsafe fn clflush_range(start: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let line = clflush_line_size();
+    let end = start.saturating_add(len);
+    let mut address = start & !(line - 1);
+    unsafe {
+        core::arch::asm!("mfence", options(nostack, preserves_flags));
+        while address < end {
+            core::arch::asm!("clflush [{}]", in(reg) address, options(nostack, preserves_flags));
+            address = address.saturating_add(line);
+        }
+        core::arch::asm!("mfence", options(nostack, preserves_flags));
+    }
+}
+
 pub fn has_rdtsc() -> bool {
     let res = cpuid(1);
     (res.edx & (1 << 4)) != 0

@@ -42,9 +42,9 @@ pub(super) struct Ring {
 }
 
 impl Ring {
-    pub fn new(producer: bool) -> Result<Self> {
+    pub fn new(device: crate::drivers::pci::config::Address, producer: bool) -> Result<Self> {
         Ok(Self {
-            buffer: dma(ENTRIES * TRB_BYTES)?,
+            buffer: dma(device, ENTRIES * TRB_BYTES)?,
             cursor: Cursor::new(if producer { ENTRIES - 1 } else { ENTRIES }),
         })
     }

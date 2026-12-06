@@ -9,8 +9,8 @@
 
 use super::config::{
     Address, BAR0, CAPABILITIES, CLASS, COMMAND, COMMAND_IO, COMMAND_MEMORY, ConfigSpace,
-    DEVICE_ID, HEADER_TYPE, INTERRUPT_LINE, INTERRUPT_PIN, NO_DEVICE, PROG_IF, REVISION, STATUS,
-    STATUS_CAPABILITIES, SUBCLASS, VENDOR_ID,
+    DEVICE_ID, HEADER_TYPE, INTERRUPT_LINE, INTERRUPT_PIN, NO_DEVICE, PROG_IF, REVISION,
+    SECONDARY_BUS, STATUS, STATUS_CAPABILITIES, SUBCLASS, SUBORDINATE_BUS, VENDOR_ID,
 };
 use alloc::vec::Vec;
 use core::fmt;
@@ -52,6 +52,8 @@ pub struct PciDevice {
     /// `(capability id, offset)` from the capabilities list (MSI = 0x05,
     /// PCI Express = 0x10, MSI-X = 0x11, ...).
     pub capabilities: Vec<(u8, u8)>,
+    /// For PCI-to-PCI bridges (header type 1), `(secondary_bus, subordinate_bus)`.
+    pub bridge_buses: Option<(u8, u8)>,
 }
 
 /// Header type 1: a PCI-to-PCI bridge.
@@ -199,6 +201,12 @@ pub fn read_device(config: &dyn ConfigSpace, address: Address) -> Option<PciDevi
         interrupt_line: config.read8(address, INTERRUPT_LINE),
         interrupt_pin: config.read8(address, INTERRUPT_PIN),
         capabilities: read_capabilities(config, address),
+        bridge_buses: (header_type == HEADER_BRIDGE).then(|| {
+            (
+                config.read8(address, SECONDARY_BUS),
+                config.read8(address, SUBORDINATE_BUS),
+            )
+        }),
     })
 }
 

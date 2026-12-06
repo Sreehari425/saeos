@@ -60,6 +60,10 @@ mod heap_model;
 pub mod holds;
 #[cfg(test)]
 mod holds_tests;
+#[path = "../../../kernel/src/arch/x86_64/iommu/mod.rs"]
+pub mod iommu;
+#[cfg(test)]
+mod iommu_tests;
 #[path = "../../../kernel/src/klog_ring.rs"]
 pub mod klog_ring;
 #[cfg(test)]

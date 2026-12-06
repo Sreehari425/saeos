@@ -69,10 +69,11 @@ mod driver {
         }
     }
 
-    fn initialize(device: &PciDevice, transport: Transport) -> Result<Device, &'static str> {
+    fn initialize(device: &PciDevice, mut transport: Transport) -> Result<Device, &'static str> {
         transport.negotiate_version_1()?;
         let notify = transport.select_queue(device, 0, 1)?;
-        let dma = DmaBuffer::new(DATA as usize + MAX_SEED, DmaConstraints::BELOW_4G)
+        let dma = transport
+            .alloc_dma(DATA as usize + MAX_SEED, DmaConstraints::BELOW_4G)
             .map_err(|_| "could not allocate VirtIO entropy DMA buffer")?;
         let phys = dma.device_address().0;
         write(dma.as_ptr() as u64, AVAIL, 1u16); // VRING_AVAIL_F_NO_INTERRUPT
@@ -229,6 +230,7 @@ mod tests {
             interrupt_line: 0,
             interrupt_pin: 0,
             capabilities: vec![(CAP_VENDOR, 0x40), (CAP_VENDOR, 0x50)],
+            bridge_buses: None,
         };
         (config, device)
     }

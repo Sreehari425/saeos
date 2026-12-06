@@ -99,16 +99,29 @@ fn read_u16(address: usize) -> u16 {
 }
 
 fn mapped_address(address: u64) -> usize {
+    mapped_range(address, 1)
+}
+
+/// Ensure all 4 KiB pages covering `[address, address + length)` are mapped
+/// read-only in the direct map, returning the virtual start address.
+fn mapped_range(address: u64, length: usize) -> usize {
     if crate::mm::paging::is_active() {
-        let page = address & !0xfff;
-        // Firmware tables in ACPI regions are already direct mapped (then
-        // this reports "already mapped" and the read works); tables in
-        // reserved holes get a read-only page.
-        let _ = crate::mm::paging::map_page(
-            crate::mm::paging::phys_to_virt(crate::mm::PhysAddr(page)),
-            crate::mm::PhysAddr(page),
-            crate::mm::paging::PageFlags::READ_ONLY,
-        );
+        let end = address.saturating_add(length.max(1) as u64);
+        let mut page = address & !0xfff;
+        while page < end {
+            // Firmware tables in ACPI regions are already direct mapped (then
+            // this reports "already mapped" and the read works); tables in
+            // reserved holes get a read-only page.
+            let _ = crate::mm::paging::map_page(
+                crate::mm::paging::phys_to_virt(crate::mm::PhysAddr(page)),
+                crate::mm::PhysAddr(page),
+                crate::mm::paging::PageFlags::READ_ONLY,
+            );
+            let Some(next) = page.checked_add(0x1000) else {
+                break;
+            };
+            page = next;
+        }
         crate::mm::paging::phys_to_virt(crate::mm::PhysAddr(address)).0 as usize
     } else {
         address as usize
@@ -302,4 +315,71 @@ unsafe fn parse_madt(address: usize, length: usize) -> Result<InterruptTopology,
         return Err(AcpiError::InvalidMadt);
     }
     Ok(topology)
+}
+
+/// Locate an ACPI SDT table by its 4-byte signature (e.g. `b"DMAR"`, `b"IVRS"`),
+/// verify its header and checksum, and copy its raw bytes into a `Vec<u8>`.
+///
+/// # Safety
+/// `rsdp_addr` must point to a readable ACPI RSDP and its referenced tables.
+#[cfg(feature = "iommu")]
+pub unsafe fn find_table(rsdp_addr: u64, signature: &[u8; 4]) -> Option<alloc::vec::Vec<u8>> {
+    // RSDP is at most 36 bytes (ACPI 2.0+).
+    let rsdp = mapped_range(rsdp_addr, 36);
+    if !rsdp_valid(rsdp) {
+        return None;
+    }
+
+    let revision = unsafe { (rsdp as *const u8).add(15).read() };
+    let (root_phys, is_xsdt) = if revision >= 2 && read_u64(rsdp + 24) != 0 {
+        (read_u64(rsdp + 24), true)
+    } else {
+        (read_u32(rsdp + 16) as u64, false)
+    };
+    if root_phys == 0 {
+        return None;
+    }
+
+    // Map the 36-byte SDT header first to read the full length, then map all pages.
+    let root_header = mapped_range(root_phys, 36);
+    if !signature_equals(root_header, if is_xsdt { b"XSDT" } else { b"RSDT" }) {
+        return None;
+    }
+    let root_length = read_u32(root_header + 4) as usize;
+    if !(36..=1024 * 1024).contains(&root_length) {
+        return None;
+    }
+    let root_address = mapped_range(root_phys, root_length);
+    if !checksum_ok(root_address, root_length) {
+        return None;
+    }
+
+    let entry_size = if is_xsdt { 8 } else { 4 };
+    let entry_count = (root_length - 36) / entry_size;
+    for index in 0..entry_count {
+        let table_phys = if is_xsdt {
+            read_u64(root_address + 36 + index * 8)
+        } else {
+            read_u32(root_address + 36 + index * 4) as u64
+        };
+        if table_phys == 0 {
+            continue;
+        }
+        let header = mapped_range(table_phys, 36);
+        if !signature_equals(header, signature) {
+            continue;
+        }
+        let length = read_u32(header + 4) as usize;
+        if !(36..=4 * 1024 * 1024).contains(&length) {
+            return None;
+        }
+        let table_virt = mapped_range(table_phys, length);
+        if !checksum_ok(table_virt, length) {
+            return None;
+        }
+        let bytes = unsafe { core::slice::from_raw_parts(table_virt as *const u8, length) };
+        return Some(bytes.to_vec());
+    }
+
+    None
 }

@@ -27,6 +27,7 @@ e1000 = true
 
 [kernel.arch.x86_64]
 apic = true
+iommu = true
 
 [kernel.sound]
 ac97 = true

@@ -65,6 +65,7 @@ const MIN_RATE: u32 = 8_000;
 const NATIVE_RATE: u32 = 48_000;
 
 struct Ac97 {
+    pci_address: pci::config::Address,
     mixer: u16,
     bus_master: u16,
     descriptors: DmaBuffer,
@@ -99,6 +100,10 @@ impl Ac97 {
 impl AudioDevice for Ac97 {
     fn name(&self) -> &'static str {
         "Intel AC'97"
+    }
+
+    fn pci_address(&self) -> Option<pci::config::Address> {
+        Some(self.pci_address)
     }
 
     fn attach(&mut self, ring: DmaAddress) {
@@ -194,9 +199,11 @@ pub fn probe(device: &PciDevice) -> Result<(), &'static str> {
     if !ready {
         return Err("codec not ready");
     }
-    let descriptors = DmaBuffer::new(PERIODS * 8, DmaConstraints::BELOW_4G)
-        .map_err(|_| "no memory for the descriptor list")?;
+    let descriptors =
+        DmaBuffer::new_for_device(device.address, PERIODS * 8, DmaConstraints::BELOW_4G)
+            .map_err(|_| "no memory for the descriptor list")?;
     let mut card = Ac97 {
+        pci_address: device.address,
         mixer,
         bus_master,
         descriptors,

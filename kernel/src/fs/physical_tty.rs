@@ -188,6 +188,7 @@ impl PhysicalTty {
             return;
         }
         let output = alloc::string::String::from_utf8_lossy(bytes);
+        crate::klog::record(format_args!("{output}"));
         if self.backend != Backend::Serial {
             console::write_display(format_args!("{output}"));
         }

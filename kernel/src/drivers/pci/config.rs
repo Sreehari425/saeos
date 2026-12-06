@@ -24,6 +24,22 @@ impl Address {
             function,
         }
     }
+
+    /// 16-bit PCI Requester ID (`bus:dev.fn` = `bus << 8 | dev << 3 | fn`).
+    pub const fn requester_id(self) -> u16 {
+        ((self.bus as u16) << 8)
+            | (((self.device & 0x1f) as u16) << 3)
+            | ((self.function & 0x7) as u16)
+    }
+
+    /// Reconstruct a PCI address from a 16-bit Requester ID.
+    pub const fn from_requester_id(id: u16) -> Self {
+        Self {
+            bus: (id >> 8) as u8,
+            device: ((id >> 3) & 0x1f) as u8,
+            function: (id & 0x7) as u8,
+        }
+    }
 }
 
 impl fmt::Display for Address {
@@ -72,6 +88,8 @@ pub const HEADER_TYPE: u8 = 0x0e;
 pub const BAR0: u8 = 0x10;
 /// Bridges (header type 1): the bus behind them.
 pub const SECONDARY_BUS: u8 = 0x19;
+/// Bridges (header type 1): highest bus number downstream of the bridge.
+pub const SUBORDINATE_BUS: u8 = 0x1a;
 pub const CAPABILITIES: u8 = 0x34;
 pub const INTERRUPT_LINE: u8 = 0x3c;
 pub const INTERRUPT_PIN: u8 = 0x3d;
@@ -87,6 +105,7 @@ pub const STATUS_CAPABILITIES: u16 = 1 << 4;
 
 /// Capability IDs.
 pub const CAPABILITY_MSI: u8 = 0x05;
+pub const CAPABILITY_PCIE: u8 = 0x10;
 
 /// A vendor ID read from an empty slot.
 pub const NO_DEVICE: u16 = 0xffff;

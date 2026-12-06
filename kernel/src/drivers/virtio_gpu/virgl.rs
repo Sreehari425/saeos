@@ -206,7 +206,12 @@ mod smoke {
     pub(in crate::drivers::virtio_gpu) fn check_offscreen(
         gpu: &mut Gpu,
     ) -> Result<(), &'static str> {
-        let mut backing = DmaBuffer::new(SIZE as usize, DmaConstraints::BELOW_4G)
+        let mut backing = gpu
+            .control
+            .as_ref()
+            .unwrap()
+            .transport
+            .alloc_dma(SIZE as usize, DmaConstraints::BELOW_4G)
             .map_err(|_| "could not allocate VirGL readback backing")?;
         let result = run(gpu.control.as_mut().unwrap(), &mut backing);
         if result.is_err() && !gpu.stop_adapter() {

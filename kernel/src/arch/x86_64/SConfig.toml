@@ -11,3 +11,11 @@ default = true
 feature = "apic"
 help = "Enable local APIC and IOAPIC discovery when firmware tables are available."
 
+[[option]]
+id = "iommu"
+name = "IOMMU DMA remapping (Intel VT-d / AMD-Vi)"
+type = "bool"
+default = true
+feature = "iommu"
+help = "Enable Intel VT-d (DMAR) and AMD-Vi (IVRS) hardware DMA remapping when firmware tables are available."
+

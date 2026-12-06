@@ -153,7 +153,10 @@ pub struct Controller {
 
 impl Controller {
     /// Reset the controller and start the command rings.
-    pub fn new(base: u64) -> Result<Self, &'static str> {
+    pub fn new(
+        pci_address: crate::drivers::pci::config::Address,
+        base: u64,
+    ) -> Result<Self, &'static str> {
         let registers = Registers::new(base);
         let capabilities = registers.read16(GCAP);
         // Rings off, then the link through reset.
@@ -174,7 +177,8 @@ impl Controller {
         registers.write16(STATESTS, codecs);
 
         let ring = |size: usize| {
-            DmaBuffer::new(size, DmaConstraints::BELOW_4G).map_err(|_| "no memory for a ring")
+            DmaBuffer::new_for_device(pci_address, size, DmaConstraints::BELOW_4G)
+                .map_err(|_| "no memory for a ring")
         };
         let mut controller = Self {
             registers,

@@ -1,0 +1,348 @@
+//! AMD-Vi (AMD I/O Virtualization Technology) register definitions,
+//! Device Table Entries, I/O Page Table Entries, Command Buffer descriptors,
+//! and Event Log decoders.
+//!
+//! Pure bitfield/descriptor logic, host-tested in `tools/host-tests`.
+
+/// AMD-Vi MMIO register offsets (16 KiB MMIO aperture).
+pub mod reg {
+    pub const MMIO_SIZE: u64 = 0x4000;
+    pub const DEV_TAB_BASE: u64 = 0x0000;
+    pub const CMD_BUF_BASE: u64 = 0x0008;
+    pub const EVT_LOG_BASE: u64 = 0x0010;
+    pub const CONTROL: u64 = 0x0018;
+    pub const EXCL_BASE: u64 = 0x0020;
+    pub const EXCL_LIMIT: u64 = 0x0028;
+    pub const EXT_FEATURES: u64 = 0x0030;
+    pub const CMD_BUF_HEAD: u64 = 0x2000;
+    pub const CMD_BUF_TAIL: u64 = 0x2008;
+    pub const EVT_LOG_HEAD: u64 = 0x2010;
+    pub const EVT_LOG_TAIL: u64 = 0x2018;
+    pub const STATUS: u64 = 0x2020;
+}
+
+/// AMD-Vi `CONTROL` (`0x0018`) register bits.
+pub mod ctrl {
+    pub const IOMMU_EN: u64 = 1 << 0;
+    pub const EVENT_LOG_EN: u64 = 1 << 2;
+    pub const EVENT_INT_EN: u64 = 1 << 3;
+    pub const COM_WAIT_INT_EN: u64 = 1 << 4;
+    pub const COHERENT: u64 = 1 << 10;
+    pub const CMD_BUF_EN: u64 = 1 << 12;
+}
+
+/// AMD-Vi `STATUS` (`0x2020`) register bits.
+pub mod status {
+    pub const EVENT_OVERFLOW: u64 = 1 << 0;
+    pub const EVENT_LOG_INT: u64 = 1 << 1;
+    pub const COM_WAIT_INT: u64 = 1 << 2;
+    pub const EVENT_LOG_RUN: u64 = 1 << 3;
+    pub const CMD_BUF_RUN: u64 = 1 << 4;
+}
+
+/// Encode `DEV_TAB_BASE` (`0x0000`): 4 KiB-aligned `phys`, `size_bytes` a
+/// multiple of 4 KiB up to 2 MiB (`SizeField = (size_bytes / 4096) - 1`).
+pub const fn dev_tab_base_reg(phys: u64, size_bytes: usize) -> u64 {
+    let size_field = ((size_bytes / 4096).saturating_sub(1) as u64) & 0x1ff;
+    (phys & 0x000f_ffff_ffff_f000) | size_field
+}
+
+/// Encode `CMD_BUF_BASE` (`0x0008`) or `EVT_LOG_BASE` (`0x0010`):
+/// `len_power` is `log2(entries)` in `8..=15` (e.g. `8` = 256 entries = 4 KiB).
+pub const fn ring_base_reg(phys: u64, len_power: u8) -> u64 {
+    (phys & 0x000f_ffff_ffff_f000) | (((len_power as u64) & 0xf) << 56)
+}
+
+/// 256-bit (32-byte) AMD-Vi Device Table Entry (DTE).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(C, align(32))]
+pub struct DeviceTableEntry {
+    pub words: [u64; 4],
+}
+
+impl DeviceTableEntry {
+    pub const EMPTY: Self = Self { words: [0; 4] };
+
+    const V: u64 = 1 << 0;
+    const TV: u64 = 1 << 1;
+    const MODE_SHIFT: u64 = 9;
+    const ADDR_MASK: u64 = 0x000f_ffff_ffff_f000;
+    const IR: u64 = 1 << 61;
+    const IW: u64 = 1 << 62;
+
+    // `words[1]` (DTE bits 127:64)
+    /// IoCtl = 0b01: forward legacy I/O space transactions untranslated.
+    const IOCTL_FORWARD: u64 = 0b01 << 35;
+    /// SysMgt = 0b01: forward system management messages untranslated.
+    const SYSMGT_FORWARD: u64 = 0b01 << 40;
+
+    // `words[2]` (DTE bits 191:128)
+    /// IntCtl = 0b01 (bits 189:188): forward unmapped interrupts (MSI) without IRTE lookup.
+    const INTCTL_FORWARD: u64 = 0b01 << 60;
+
+    /// Build a DTE that translates DMA via a `levels`-level (3 or 4) AMD-Vi
+    /// I/O Page Table rooted at `pt_root_phys`.
+    pub const fn translated(pt_root_phys: u64, domain_id: u16, levels: u8) -> Self {
+        let q0 = Self::V
+            | Self::TV
+            | (((levels as u64) & 0x7) << Self::MODE_SHIFT)
+            | (pt_root_phys & Self::ADDR_MASK)
+            | Self::IR
+            | Self::IW;
+        let q1 = (domain_id as u64) | Self::IOCTL_FORWARD | Self::SYSMGT_FORWARD;
+        let q2 = Self::INTCTL_FORWARD;
+        Self {
+            words: [q0, q1, q2, 0],
+        }
+    }
+
+    /// Build a DTE in passthrough mode (`V = 1, TV = 1, Mode = 0, IR = 1, IW = 1`).
+    pub const fn passthrough(domain_id: u16) -> Self {
+        let q0 = Self::V | Self::TV | Self::IR | Self::IW;
+        let q1 = (domain_id as u64) | Self::IOCTL_FORWARD | Self::SYSMGT_FORWARD;
+        let q2 = Self::INTCTL_FORWARD;
+        Self {
+            words: [q0, q1, q2, 0],
+        }
+    }
+
+    /// Build a valid DTE that blocks all DMA (`V = 1, TV = 1, Mode = 0, IR = 0, IW = 0`)
+    /// while still allowing standard interrupts through.
+    pub const fn blocked(domain_id: u16) -> Self {
+        let q0 = Self::V | Self::TV;
+        let q1 = (domain_id as u64) | Self::IOCTL_FORWARD | Self::SYSMGT_FORWARD;
+        let q2 = Self::INTCTL_FORWARD;
+        Self {
+            words: [q0, q1, q2, 0],
+        }
+    }
+
+    pub const fn is_valid(self) -> bool {
+        self.words[0] & Self::V != 0
+    }
+
+    pub const fn translation_valid(self) -> bool {
+        self.words[0] & Self::TV != 0
+    }
+
+    pub const fn mode(self) -> u8 {
+        ((self.words[0] >> Self::MODE_SHIFT) & 0x7) as u8
+    }
+
+    pub const fn pt_root_phys(self) -> u64 {
+        self.words[0] & Self::ADDR_MASK
+    }
+
+    pub const fn domain_id(self) -> u16 {
+        (self.words[1] & 0xffff) as u16
+    }
+
+    pub const fn ir(self) -> bool {
+        self.words[0] & Self::IR != 0
+    }
+
+    pub const fn iw(self) -> bool {
+        self.words[0] & Self::IW != 0
+    }
+}
+
+/// 64-bit AMD-Vi v1 I/O Page Table Entry (directory or 4 KiB leaf).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(transparent)]
+pub struct AmdPte(pub u64);
+
+impl AmdPte {
+    pub const EMPTY: Self = Self(0);
+    pub const PR: u64 = 1 << 0;
+    const NEXT_LEVEL_SHIFT: u64 = 9;
+    const ADDR_MASK: u64 = 0x000f_ffff_ffff_f000;
+    pub const IR: u64 = 1 << 61;
+    pub const IW: u64 = 1 << 62;
+
+    /// Non-leaf page directory entry pointing to a child table at `next_level`
+    /// (`3` for PML4->PDPT, `2` for PDPT->PD, `1` for PD->PT).
+    pub const fn directory(child_phys: u64, next_level: u8) -> Self {
+        Self(
+            Self::PR
+                | (((next_level as u64) & 0x7) << Self::NEXT_LEVEL_SHIFT)
+                | (child_phys & Self::ADDR_MASK)
+                | Self::IR
+                | Self::IW,
+        )
+    }
+
+    /// 4 KiB leaf entry (`NextLevel = 0`).
+    pub const fn leaf(phys: u64, read: bool, write: bool) -> Self {
+        let mut bits = Self::PR | (phys & Self::ADDR_MASK);
+        if read {
+            bits |= Self::IR;
+        }
+        if write {
+            bits |= Self::IW;
+        }
+        Self(bits)
+    }
+
+    pub const fn is_present(self) -> bool {
+        self.0 & Self::PR != 0
+    }
+
+    pub const fn next_level(self) -> u8 {
+        ((self.0 >> Self::NEXT_LEVEL_SHIFT) & 0x7) as u8
+    }
+
+    pub const fn phys(self) -> u64 {
+        self.0 & Self::ADDR_MASK
+    }
+
+    pub const fn readable(self) -> bool {
+        self.0 & Self::IR != 0
+    }
+
+    pub const fn writable(self) -> bool {
+        self.0 & Self::IW != 0
+    }
+}
+
+/// 128-bit AMD-Vi Command Buffer descriptor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(C, align(16))]
+pub struct AmdCommand {
+    pub words: [u32; 4],
+}
+
+impl AmdCommand {
+    pub const OP_COMPLETION_WAIT: u32 = 0x01;
+    pub const OP_INVALIDATE_DEVTAB_ENTRY: u32 = 0x02;
+    pub const OP_INVALIDATE_IOMMU_PAGES: u32 = 0x03;
+    pub const OP_INVALIDATE_IOMMU_ALL: u32 = 0x08;
+
+    /// `COMPLETION_WAIT` with `S = 1` (store `value` to 8-byte-aligned
+    /// `store_phys`) and `F = 1` (flush prior commands).
+    pub const fn completion_wait(store_phys: u64, value: u64) -> Self {
+        let low = ((store_phys as u32) & !0x7) | (1 << 0) | (1 << 2);
+        let high = (((store_phys >> 32) as u32) & 0x000f_ffff) | (Self::OP_COMPLETION_WAIT << 28);
+        Self {
+            words: [low, high, value as u32, (value >> 32) as u32],
+        }
+    }
+
+    /// `INVALIDATE_DEVTAB_ENTRY` for 16-bit PCI Requester ID `device_id`.
+    pub const fn invalidate_devtab_entry(device_id: u16) -> Self {
+        Self {
+            words: [
+                device_id as u32,
+                Self::OP_INVALIDATE_DEVTAB_ENTRY << 28,
+                0,
+                0,
+            ],
+        }
+    }
+
+    /// `INVALIDATE_IOMMU_PAGES` for one 4 KiB page (`iova`) in `domain_id`.
+    pub const fn invalidate_page(domain_id: u16, iova: u64) -> Self {
+        let addr_lo = ((iova as u32) & !0xfff) | (1 << 1); // PDE = 1, S = 0
+        let addr_hi = (iova >> 32) as u32;
+        Self {
+            words: [
+                0,
+                (domain_id as u32) | (Self::OP_INVALIDATE_IOMMU_PAGES << 28),
+                addr_lo,
+                addr_hi,
+            ],
+        }
+    }
+
+    /// `INVALIDATE_IOMMU_PAGES` covering the entire address space of `domain_id`
+    /// (`Address = 0x7FFF_FFFF_FFFF_F000`, `S = 1`, `PDE = 1`).
+    pub const fn invalidate_domain_pages(domain_id: u16) -> Self {
+        let all_addr: u64 = 0x7fff_ffff_ffff_f000;
+        let addr_lo = (all_addr as u32) | (1 << 0) | (1 << 1); // S = 1, PDE = 1
+        let addr_hi = (all_addr >> 32) as u32;
+        Self {
+            words: [
+                0,
+                (domain_id as u32) | (Self::OP_INVALIDATE_IOMMU_PAGES << 28),
+                addr_lo,
+                addr_hi,
+            ],
+        }
+    }
+
+    /// `INVALIDATE_IOMMU_ALL`: flush all internal IOMMU caches.
+    pub const fn invalidate_all() -> Self {
+        Self {
+            words: [0, Self::OP_INVALIDATE_IOMMU_ALL << 28, 0, 0],
+        }
+    }
+
+    pub const fn opcode(self) -> u32 {
+        self.words[1] >> 28
+    }
+}
+
+/// Decoded 128-bit AMD-Vi Event Log entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AmdEvent {
+    IoPageFault {
+        device_id: u16,
+        domain_id: u16,
+        address: u64,
+        is_write: bool,
+        present: bool,
+        flags: u16,
+    },
+    Other {
+        code: u8,
+        device_id: u16,
+        address: u64,
+    },
+}
+
+impl AmdEvent {
+    pub const CODE_ILLEGAL_DEV_TAB_ENTRY: u8 = 0x01;
+    pub const CODE_IO_PAGE_FAULT: u8 = 0x02;
+    pub const CODE_DEV_TAB_HW_ERROR: u8 = 0x03;
+    pub const CODE_PAGE_TAB_HW_ERROR: u8 = 0x04;
+    pub const CODE_ILLEGAL_COMMAND_ERROR: u8 = 0x05;
+
+    pub const fn decode(words: [u32; 4]) -> Self {
+        let code = (words[1] >> 28) as u8;
+        let device_id = (words[0] & 0xffff) as u16;
+        let address = (words[2] as u64) | ((words[3] as u64) << 32);
+        if code == Self::CODE_IO_PAGE_FAULT {
+            let domain_id = (words[1] & 0xffff) as u16;
+            let flags = ((words[1] >> 16) & 0x0fff) as u16;
+            let present = flags & (1 << 4) != 0; // bit 20 in dw1
+            let is_write = flags & (1 << 5) != 0; // bit 21 in dw1
+            Self::IoPageFault {
+                device_id,
+                domain_id,
+                address,
+                is_write,
+                present,
+                flags,
+            }
+        } else {
+            Self::Other {
+                code,
+                device_id,
+                address,
+            }
+        }
+    }
+
+    pub const fn code_str(code: u8) -> &'static str {
+        match code {
+            0x01 => "illegal device table entry",
+            0x02 => "I/O page fault",
+            0x03 => "device table hardware error",
+            0x04 => "page table hardware error",
+            0x05 => "illegal command error",
+            0x06 => "command hardware error",
+            0x07 => "IOTLB invalidation timeout",
+            0x08 => "invalid device request",
+            _ => "other AMD-Vi event",
+        }
+    }
+}

@@ -273,9 +273,12 @@ pub fn kernel_main_high(handoff: Handoff) -> ! {
     // After finish_boot: large files need the page heap (the static heap
     // is 10 MiB).
     fs::init(boot_info);
-    // Find PCI devices (needs the heap; drivers that need interrupts come
-    // after the interrupt controller, which is up now).
-    drivers::pci::init();
+    // Scan PCI buses first so IOMMU discovery sees the full bridge topology
+    // before enabling DMA remapping and before any PCI driver probes.
+    drivers::pci::scan_bus();
+    #[cfg(feature = "iommu")]
+    arch::x86_64::iommu::init(boot_info.rsdp_addr, &drivers::pci::devices());
+    drivers::pci::probe_drivers();
     drivers::fb::finalize(cmdline::params().get("saeos.fb"));
     fs::mount_devices(boot_info);
     drivers::console::set_color(Color::LightGreen, Color::Black);
@@ -328,6 +331,12 @@ pub fn kernel_main_high(handoff: Handoff) -> ! {
             "[OK] {} calibrated @ {}.{:03} MHz.",
             inv_str, mhz, remainder_khz
         );
+    }
+
+    #[cfg(feature = "iommu")]
+    if let Some(summary) = arch::x86_64::iommu::summary() {
+        drivers::console::set_color(Color::LightGreen, Color::Black);
+        println!("[OK] IOMMU active: {}.", summary);
     }
 
     // 3. Memory management and heap were initialized before ACPI/hardware use.

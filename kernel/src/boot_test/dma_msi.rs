@@ -203,12 +203,13 @@ fn interrupts_and_dma(edu: &PciDevice) -> (bool, Option<u8>) {
     let raised = check("raised interrupt", wait_for(1));
 
     // 2. RAM -> device -> RAM.
-    let buffers = DmaBuffer::new(LENGTH, DmaConstraints::below(EDU_LIMIT)).and_then(|source| {
-        Ok((
-            source,
-            DmaBuffer::new(LENGTH, DmaConstraints::below(EDU_LIMIT))?,
-        ))
-    });
+    let buffers = DmaBuffer::new_for_device(edu.address, LENGTH, DmaConstraints::below(EDU_LIMIT))
+        .and_then(|source| {
+            Ok((
+                source,
+                DmaBuffer::new_for_device(edu.address, LENGTH, DmaConstraints::below(EDU_LIMIT))?,
+            ))
+        });
     let copied = match buffers {
         Ok((mut source, destination)) => {
             let zeroed = check(

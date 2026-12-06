@@ -81,8 +81,9 @@ impl Input {
     }
 }
 
-fn dma(length: usize) -> Result<DmaBuffer> {
-    DmaBuffer::new(length, DmaConstraints::BELOW_4G).map_err(|_| "DMA allocation failed")
+fn dma(device: crate::drivers::pci::config::Address, length: usize) -> Result<DmaBuffer> {
+    DmaBuffer::new_for_device(device, length, DmaConstraints::BELOW_4G)
+        .map_err(|_| "DMA allocation failed")
 }
 
 fn deadline(ms: u64) -> u64 {

@@ -30,6 +30,7 @@ virtio_rng = false
 
 [kernel.arch.x86_64]
 apic = false
+iommu = false
 
 [kernel.sound]
 ac97 = false

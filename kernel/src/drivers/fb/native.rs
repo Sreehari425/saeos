@@ -156,7 +156,7 @@ impl Buffer {
             return Err(Errno::EINVAL);
         }
         Ok(DeviceMapping {
-            physical: self.pixels.memory.device_address().0,
+            physical: self.pixels.memory.physical_address().0,
             write_combining: false,
             owner: Some(self.pixels.clone()),
         })
