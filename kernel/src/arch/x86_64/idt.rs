@@ -1,12 +1,12 @@
 use crate::arch::x86_64::apic::lapic::SPURIOUS_INTERRUPT_VECTOR;
 use crate::arch::x86_64::context;
-#[cfg(feature = "keyboard")]
+#[cfg(all(feature = "keyboard", not(feature = "gpm")))]
 use crate::arch::x86_64::cpu;
 use crate::arch::x86_64::gdt;
 #[cfg(feature = "keyboard")]
 use crate::arch::x86_64::interrupt_controller;
 use crate::arch::x86_64::pic;
-#[cfg(feature = "keyboard")]
+#[cfg(all(feature = "keyboard", not(feature = "gpm")))]
 use crate::drivers::keyboard;
 use crate::mm::kvm;
 use crate::serial_println;
@@ -525,9 +525,10 @@ impl core::fmt::Display for PageFaultCause {
 #[cfg(feature = "keyboard")]
 extern "x86-interrupt" fn keyboard_interrupt_handler(_stack_frame: InterruptStackFrame) {
     let _irq = crate::arch::x86_64::irq::enter();
-    let scancode = unsafe { cpu::inb(0x60) };
-
-    keyboard::handle_scancode(scancode);
+    #[cfg(feature = "gpm")]
+    crate::drivers::mouse::keyboard_irq();
+    #[cfg(not(feature = "gpm"))]
+    keyboard::handle_scancode(unsafe { cpu::inb(0x60) });
 
     interrupt_controller::notify_end_of_interrupt(pic::PIC_1_OFFSET + 1);
 }

@@ -345,7 +345,9 @@ pub fn kernel_main_high(handoff: Handoff) -> ! {
     drivers::serial::enable_receive_interrupts();
     scheduler::init();
     random::start();
-    #[cfg(feature = "usb-keyboard")]
+    #[cfg(feature = "gpm")]
+    drivers::mouse::start();
+    #[cfg(any(feature = "usb-keyboard", feature = "usb-mouse"))]
     drivers::xhci::start();
     #[cfg(feature = "net")]
     net::start();

@@ -13,8 +13,14 @@ pub mod framebuffer;
 pub mod hda;
 pub mod keyboard;
 mod keymap;
+#[cfg(feature = "gpm")]
+pub mod mouse;
+#[cfg(feature = "gpm")]
+mod mouse_packet;
 pub mod pci;
 pub mod serial;
+#[cfg(feature = "gpm")]
+mod text_mouse;
 pub mod tty;
 pub mod vga;
 #[cfg(feature = "virtio-gpu")]
@@ -24,7 +30,7 @@ mod virtio_pci;
 #[cfg(feature = "virtio-rng")]
 pub mod virtio_rng;
 
-#[cfg(feature = "usb-keyboard")]
+#[cfg(any(feature = "usb-keyboard", feature = "usb-mouse"))]
 pub mod xhci;
 
 pub use console::{backspace, clear_screen, set_color};

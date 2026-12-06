@@ -6,9 +6,9 @@ use crate::drivers::pci::{self, Enable, MappedBar, device::PciDevice};
 use crate::mm::dma::DmaBuffer;
 use crate::{scheduler, time};
 
-use super::protocol::{self, Interface};
+use super::protocol::{self, Kind};
 use super::ring::{Ring, Trb};
-use super::{Result, deadline, dma, wait};
+use super::{Input, Result, deadline, dma, wait};
 
 // Operational registers and xHCI 4.19 PORTSC fields.
 const USBCMD: usize = 0;
@@ -266,14 +266,37 @@ impl Scratchpads {
     }
 }
 
+struct Endpoint {
+    dci: u8,
+    kind: Kind,
+    report_size: u8,
+    length: u8,
+    ring: Ring,
+    report: DmaBuffer,
+    pending: Option<u64>,
+    input: Input,
+}
+
+impl Endpoint {
+    fn queue(&mut self, regs: &Registers, slot: u8) {
+        let [address] = self.ring.submit([Trb::new(
+            1,
+            self.report.device_address().0,
+            u32::from(self.length),
+            IOC | ISP,
+        )]);
+        self.pending = Some(address);
+        regs.ring(slot, self.dci);
+    }
+}
+
 struct Slot {
     id: u8,
     input: DmaBuffer,
     output: DmaBuffer,
     control: Ring,
-    interrupt: Ring,
     transfer: DmaBuffer,
-    keyboard_dci: u8,
+    endpoints: Vec<Endpoint>,
 }
 
 impl Slot {
@@ -283,9 +306,8 @@ impl Slot {
             input: dma(33 * context_size)?,
             output: dma(32 * context_size)?,
             control: Ring::new(true)?,
-            interrupt: Ring::new(true)?,
             transfer: dma(PAGE)?,
-            keyboard_dci: 0,
+            endpoints: Vec::new(),
         })
     }
 }
@@ -297,6 +319,7 @@ struct Memory {
     events: Ring,
     event_table: DmaBuffer,
     slot: Option<Slot>,
+    active: Vec<(u8, Slot)>,
 }
 
 pub(super) struct Controller {
@@ -349,6 +372,7 @@ impl Controller {
                 events,
                 event_table,
                 slot: None,
+                active: Vec::new(),
             }),
         };
         let Self { regs, memory } = &controller;
@@ -400,15 +424,16 @@ impl Controller {
     fn await_event(&mut self, until: u64, mut accepts: impl FnMut(Trb) -> bool) -> Result<Trb> {
         loop {
             self.check_running()?;
-            if let Some(event) = self.next_event()
-                && accepts(event)
-            {
-                return Ok(event);
+            if let Some(event) = self.next_event() {
+                if accepts(event) {
+                    return Ok(event);
+                }
+                self.input_event(event);
             }
             if time::ticks() >= until {
                 return Err(EVENT_TIMEOUT);
             }
-            // During enumeration only one command or control transfer is active.
+            // Let other tasks run while the controller processes the request.
             scheduler::sleep_ms(1);
         }
     }
@@ -431,14 +456,9 @@ impl Controller {
         Ok(event)
     }
 
-    pub fn find_keyboard(&mut self) -> Result<u8> {
+    pub fn run(&mut self) -> Result<()> {
         for port in 1..=self.regs.ports {
-            if self
-                .regs
-                .port_groups
-                .iter()
-                .any(|group| group.contains(port))
-            {
+            if self.port_group(port).is_some() {
                 let status = self.regs.port(port);
                 if status & PORT_POWER == 0 {
                     self.regs.write(
@@ -449,76 +469,142 @@ impl Controller {
             }
         }
         scheduler::sleep_ms(100);
-        for port in 1..=self.regs.ports {
-            let Some(group) = self
-                .regs
-                .port_groups
+        self.scan_ports(true)?;
+        #[cfg(feature = "usb-keyboard")]
+        if !self.memory.active.iter().any(|(_, slot)| {
+            slot.endpoints
                 .iter()
-                .copied()
-                .find(|g| g.contains(port))
-            else {
+                .any(|endpoint| endpoint.kind == Kind::Keyboard)
+        }) {
+            crate::kinfo!("xhci: no supported USB keyboard found");
+        }
+        let mut next_scan = deadline(100);
+        loop {
+            self.check_running()?;
+            for _ in 0..256 {
+                let Some(event) = self.next_event() else {
+                    break;
+                };
+                self.input_event(event);
+            }
+            if time::ticks() >= next_scan {
+                self.scan_ports(false)?;
+                next_scan = deadline(100);
+            }
+            if self.memory.active.is_empty() {
+                scheduler::sleep_until(next_scan);
+            } else {
+                scheduler::sleep_ms(2);
+            }
+        }
+    }
+
+    fn port_group(&self, port: u8) -> Option<Usb2Ports> {
+        self.regs
+            .port_groups
+            .iter()
+            .copied()
+            .find(|g| g.contains(port))
+    }
+
+    fn scan_ports(&mut self, first: bool) -> Result<()> {
+        for port in 1..=self.regs.ports {
+            let Some(group) = self.port_group(port) else {
                 continue;
             };
+            if let Some(index) = self.memory.active.iter().position(|(p, _)| *p == port) {
+                if self.device_present(port) {
+                    continue;
+                }
+                let id = self.memory.active[index].1.id;
+                self.disable_slot(id)?;
+                let (_, slot) = self.memory.active.swap_remove(index);
+                for endpoint in &slot.endpoints {
+                    crate::kinfo!(
+                        "xhci: USB {} disconnected from root port {}",
+                        endpoint.kind.name(),
+                        port
+                    );
+                }
+            } else if !first && self.regs.port(port) & CONNECT_CHANGED == 0 {
+                continue;
+            }
             let status = self.regs.port(port);
-            if status & CONNECTED == 0 {
-                continue;
-            }
-            self.regs.write(
-                Registers::port_offset(port),
-                (status & PORT_WRITABLE) | PORT_RESET,
-            );
-            if !wait(TIMEOUT_MS, || self.regs.port(port) & PORT_RESET == 0) {
-                crate::kdebug!("xhci: root port {} reset timed out", port);
-                continue;
-            }
-            let status = self.regs.port(port);
-            if status & (CONNECTED | ENABLED) != CONNECTED | ENABLED {
-                continue;
-            }
-            let speed = (status >> 10) & 15;
-            if (group.low_speeds | group.full_speeds) & (1 << speed) == 0 {
-                continue;
-            }
             self.regs.write(
                 Registers::port_offset(port),
                 (status & PORT_WRITABLE) | CONNECT_CHANGED,
             );
-            scheduler::sleep_ms(10); // USB reset recovery.
-            if !self.device_present(port) {
-                continue;
+            if status & CONNECTED != 0 {
+                self.attach(port, group)?;
             }
-            let low_speed = group.low_speeds & (1 << speed) != 0;
-            // A command timeout leaves ring ownership ambiguous. Only skip a
-            // candidate if it can be retired by a completed Disable Slot.
-            let mut slot = Slot::new(self.regs.context_size)?;
-            let enabled = self.command(Trb::new(9, 0, 0, group.slot_type << 16))?;
-            slot.id = enabled.slot();
-            if slot.id == 0 || slot.id > self.regs.slots {
-                return Err("controller returned invalid slot ID");
+        }
+        Ok(())
+    }
+
+    fn attach(&mut self, port: u8, group: Usb2Ports) -> Result<()> {
+        let status = self.regs.port(port);
+        self.regs.write(
+            Registers::port_offset(port),
+            (status & PORT_WRITABLE) | PORT_RESET,
+        );
+        if !wait(TIMEOUT_MS, || self.regs.port(port) & PORT_RESET == 0) {
+            crate::kdebug!("xhci: root port {} reset timed out", port);
+            return Ok(());
+        }
+        let status = self.regs.port(port);
+        let speed = (status >> 10) & 15;
+        if (group.low_speeds | group.full_speeds) & (1 << speed) == 0 {
+            return Ok(());
+        }
+        scheduler::sleep_ms(10); // USB reset recovery.
+        if !self.device_present(port) {
+            return Ok(());
+        }
+
+        let mut slot = Slot::new(self.regs.context_size)?;
+        let enabled = self.command(Trb::new(9, 0, 0, group.slot_type << 16))?;
+        slot.id = enabled.slot();
+        if slot.id == 0 || slot.id > self.regs.slots {
+            return Err("controller returned invalid slot ID");
+        }
+        write_pointer(
+            &mut self.memory.dcbaa,
+            usize::from(slot.id),
+            slot.output.device_address().0,
+        );
+        self.memory.slot = Some(slot);
+        match self.enumerate(port, speed, group.low_speeds & (1 << speed) != 0) {
+            Ok(true) => {
+                let mut slot = self.memory.slot.take().unwrap();
+                for endpoint in &mut slot.endpoints {
+                    endpoint.queue(&self.regs, slot.id);
+                    crate::kinfo!(
+                        "xhci: USB {} ready on root port {}",
+                        endpoint.kind.name(),
+                        port
+                    );
+                }
+                self.memory.active.push((port, slot));
+                return Ok(());
             }
-            write_pointer(
-                &mut self.memory.dcbaa,
-                usize::from(slot.id),
-                slot.output.device_address().0,
-            );
-            self.memory.slot = Some(slot);
-            match self.enumerate(port, speed, low_speed) {
-                Ok(true) => return Ok(port),
-                Ok(false) => {}
-                Err(error) => {
-                    crate::kdebug!("xhci: root port {}: {}", port, error);
-                    // Stop before retrying any commands after a timeout.
-                    if error == EVENT_TIMEOUT {
-                        return Err(error);
-                    }
+            Ok(false) => {}
+            Err(error) => {
+                crate::kdebug!("xhci: root port {}: {}", port, error);
+                // A command timeout leaves ring ownership ambiguous.
+                if error == EVENT_TIMEOUT {
+                    return Err(error);
                 }
             }
-            let slot_id = self.memory.slot.as_ref().unwrap().id;
-            self.command(Trb::new(10, 0, 0, u32::from(slot_id) << 24))?;
-            write_pointer(&mut self.memory.dcbaa, usize::from(slot_id), 0);
-            self.memory.slot = None;
         }
-        Err("no supported USB keyboard found")
+        self.disable_slot(self.memory.slot.as_ref().unwrap().id)?;
+        self.memory.slot = None;
+        Ok(())
+    }
+
+    fn disable_slot(&mut self, id: u8) -> Result<()> {
+        self.command(Trb::new(10, 0, 0, u32::from(id) << 24))?;
+        write_pointer(&mut self.memory.dcbaa, usize::from(id), 0);
+        Ok(())
     }
 
     fn input_context(&mut self, add_flags: u32) -> &mut Slot {
@@ -584,10 +670,60 @@ impl Controller {
             return Err("USB configuration exceeds the descriptor buffer");
         }
         let config = self.control_in(u16::from(protocol::CONFIGURATION) << 8, size)?;
-        let Some(interface) = protocol::keyboard(config, low_speed) else {
+        let enabled = |kind| match kind {
+            Kind::Keyboard => cfg!(feature = "usb-keyboard"),
+            Kind::Mouse => cfg!(feature = "usb-mouse"),
+        };
+        let interfaces = protocol::interfaces(config, low_speed, enabled)
+            .ok_or("invalid USB configuration descriptors")?;
+        let mut add_flags = 1;
+        let context_size = self.regs.context_size;
+        let slot = self.input_context(0);
+        for interface in interfaces.into_iter().flatten() {
+            let dci = interface.endpoint * 2 + 1;
+            if add_flags & (1 << dci) != 0 {
+                return Err("duplicate USB boot HID endpoint");
+            }
+            add_flags |= 1 << dci;
+            let report_size = interface.kind.report_size();
+            let length = interface.packet_size.min(8);
+            let ring = Ring::new(true)?;
+            endpoint_context(
+                &mut slot.input,
+                (usize::from(dci) + 1) * context_size,
+                7,
+                interface.interval,
+                interface.packet_size,
+                ring.base(),
+                u32::from(length),
+            );
+            slot.endpoints.push(Endpoint {
+                dci,
+                kind: interface.kind,
+                report_size,
+                length,
+                ring,
+                report: dma(usize::from(length))?,
+                pending: None,
+                input: Input::new(interface.kind).unwrap(),
+            });
+        }
+        let Some(last) = slot.endpoints.iter().map(|endpoint| endpoint.dci).max() else {
             return Ok(false);
         };
-        self.configure_keyboard(port, speed, interface)?;
+        write_word(&mut slot.input, 0, 1, add_flags);
+        slot_context(&mut slot.input, context_size, port, speed, last);
+        self.context_command(12)?; // Configure Endpoints.
+        let configuration = interfaces
+            .into_iter()
+            .flatten()
+            .next()
+            .unwrap()
+            .configuration;
+        self.control_out(0, 9, u16::from(configuration), 0)?;
+        for interface in interfaces.into_iter().flatten() {
+            self.control_out(0x21, 11, 0, u16::from(interface.number))?; // SET_PROTOCOL(Boot).
+        }
         Ok(true)
     }
 
@@ -655,73 +791,49 @@ impl Controller {
         })
     }
 
-    fn configure_keyboard(&mut self, port: u8, speed: u32, interface: Interface) -> Result<()> {
-        let context_size = self.regs.context_size;
-        let dci = interface.endpoint * 2 + 1;
-        let slot = self.input_context(1 | (1 << dci));
-        slot_context(&mut slot.input, context_size, port, speed, dci);
-        endpoint_context(
-            &mut slot.input,
-            (usize::from(dci) + 1) * context_size,
-            7,
-            interface.interval,
-            interface.packet_size,
-            slot.interrupt.base(),
-            8,
-        );
-        slot.keyboard_dci = dci;
-        self.context_command(12)?; // Configure Endpoint.
-        self.control_out(0, 9, u16::from(interface.configuration), 0)?;
-        self.control_out(0x21, 11, 0, u16::from(interface.number))?; // SET_PROTOCOL(Boot).
-        Ok(())
-    }
-
-    fn queue_report(&mut self) -> u64 {
-        let slot = self.memory.slot.as_mut().unwrap();
-        let [address] =
-            slot.interrupt
-                .submit([Trb::new(1, slot.transfer.device_address().0, 8, IOC | ISP)]);
-        self.regs.ring(slot.id, slot.keyboard_dci);
-        address
-    }
-
     fn device_present(&self, port: u8) -> bool {
         self.regs.port(port) & (CONNECTED | ENABLED | CONNECT_CHANGED) == CONNECTED | ENABLED
     }
 
-    pub fn read_keyboard(&mut self, port: u8, mut on_report: impl FnMut(&[u8])) -> Result<()> {
-        let mut address = self.queue_report();
-        while self.device_present(port) {
-            self.check_running()?;
-            let mut pending = 256;
-            while pending != 0
-                && let Some(event) = self.next_event()
-            {
-                pending -= 1;
-                let slot = self.memory.slot.as_ref().unwrap();
-                if event.kind() != TRANSFER_EVENT
-                    || event.slot() != slot.id
-                    || (event.control >> 16) as u8 & 31 != slot.keyboard_dci
-                    || event.parameter != address
-                {
-                    continue;
-                }
-                if !self.device_present(port) {
-                    return Ok(());
-                }
-                if !matches!(event.completion(), SUCCESS | SHORT_PACKET) {
-                    return Err("USB keyboard interrupt transfer failed");
-                }
-                let residual = event.status & 0xff_ffff;
-                if residual == 0 {
-                    slot.transfer.sync_for_cpu();
-                    on_report(&slot.transfer.as_slice()[..8]);
-                }
-                address = self.queue_report();
-            }
-            scheduler::sleep_ms(2);
+    fn input_event(&mut self, event: Trb) {
+        if event.kind() != TRANSFER_EVENT {
+            return;
         }
-        Ok(())
+        let Some((port, slot)) = self
+            .memory
+            .active
+            .iter_mut()
+            .find(|(_, slot)| slot.id == event.slot())
+        else {
+            return;
+        };
+        if self.regs.port(*port) & (CONNECTED | ENABLED | CONNECT_CHANGED) != CONNECTED | ENABLED {
+            return;
+        }
+        let dci = (event.control >> 16) as u8 & 31;
+        let Some(endpoint) = slot
+            .endpoints
+            .iter_mut()
+            .find(|endpoint| endpoint.dci == dci)
+        else {
+            return;
+        };
+        if endpoint.pending != Some(event.parameter) {
+            return;
+        }
+        endpoint.pending = None;
+        if !matches!(event.completion(), SUCCESS | SHORT_PACKET) {
+            crate::kdebug!("xhci: HID transfer failed on root port {}", port);
+            return;
+        }
+        let residual = event.status & 0xff_ffff;
+        if residual <= u32::from(endpoint.length - endpoint.report_size) {
+            endpoint.report.sync_for_cpu();
+            endpoint
+                .input
+                .report(&endpoint.report.as_slice()[..usize::from(endpoint.report_size)]);
+        }
+        endpoint.queue(&self.regs, slot.id);
     }
 }
 

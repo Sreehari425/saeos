@@ -15,7 +15,7 @@ use crate::drivers::serial::SERIAL1;
 use crate::drivers::vga::Color;
 #[cfg(feature = "vga-text")]
 use crate::drivers::vga::{self, WRITER as VGA_WRITER};
-use crate::sync::SpinMutex;
+use crate::sync::IrqSpinMutex;
 use core::fmt;
 #[cfg(any(feature = "vga-text", feature = "framebuffer", feature = "serial"))]
 use core::fmt::Write;
@@ -30,10 +30,14 @@ pub enum ConsoleKind {
 
 struct ConsoleState {
     kind: ConsoleKind,
+    #[cfg(feature = "gpm")]
+    mouse: super::text_mouse::TextMouse,
 }
 
-static CONSOLE_STATE: SpinMutex<ConsoleState> = SpinMutex::new(ConsoleState {
+static CONSOLE_STATE: IrqSpinMutex<ConsoleState> = IrqSpinMutex::new(ConsoleState {
     kind: ConsoleKind::Vga,
+    #[cfg(feature = "gpm")]
+    mouse: super::text_mouse::TextMouse::new(),
 });
 
 /// A program owns the screen: draw nothing on it. An atomic, so the
@@ -46,13 +50,23 @@ fn drawing() -> bool {
 
 /// A program takes the screen: the console stops drawing on it.
 pub fn take_screen() {
+    #[cfg(feature = "gpm")]
+    let mut state = CONSOLE_STATE.lock();
+    #[cfg(feature = "gpm")]
+    if drawing() {
+        state.with_screen(|mouse, screen| {
+            mouse.overlay(screen);
+            mouse.clear_selection();
+        });
+    }
     GRAPHICS.store(true, Ordering::Release);
 }
 
 /// The program let go: clear the screen and draw again.
 pub fn release_screen() {
+    let mut state = CONSOLE_STATE.lock();
     GRAPHICS.store(false, Ordering::Release);
-    clear_screen();
+    clear_locked(&mut state);
 }
 
 /// For the fatal path: draw again, whatever the screen shows.
@@ -99,10 +113,13 @@ pub fn init(display_mode: DisplayMode) {
 }
 
 pub fn clear_screen() {
-    if !drawing() {
-        return;
+    let mut state = CONSOLE_STATE.lock();
+    if drawing() {
+        clear_locked(&mut state);
     }
-    let state = CONSOLE_STATE.lock();
+}
+
+fn clear_locked(state: &mut ConsoleState) {
     match state.kind {
         #[cfg(feature = "vga-text")]
         ConsoleKind::Vga => VGA_WRITER.lock().clear_screen(),
@@ -111,13 +128,21 @@ pub fn clear_screen() {
         #[cfg(feature = "framebuffer")]
         ConsoleKind::Gop => GOP_WRITER.lock().clear_screen(),
     }
+    #[cfg(feature = "gpm")]
+    state.with_screen(|mouse, screen| {
+        mouse.clear_selection();
+        mouse.overlay(screen);
+    });
 }
 
 pub fn backspace() {
+    #[allow(unused_mut)]
+    let mut state = CONSOLE_STATE.lock();
     if !drawing() {
         return;
     }
-    let state = CONSOLE_STATE.lock();
+    #[cfg(feature = "gpm")]
+    state.before_write();
     match state.kind {
         #[cfg(feature = "vga-text")]
         ConsoleKind::Vga => VGA_WRITER.lock().backspace(),
@@ -126,6 +151,8 @@ pub fn backspace() {
         #[cfg(feature = "framebuffer")]
         ConsoleKind::Gop => GOP_WRITER.lock().backspace(),
     }
+    #[cfg(feature = "gpm")]
+    state.after_write();
 }
 
 pub fn set_color(fg: Color, bg: Color) {
@@ -144,9 +171,14 @@ pub fn set_color(fg: Color, bg: Color) {
 
 #[doc(hidden)]
 pub(crate) fn write_display(args: fmt::Arguments) {
-    let state = CONSOLE_STATE.lock();
+    #[allow(unused_mut)]
+    let mut state = CONSOLE_STATE.lock();
+    if !drawing() {
+        return;
+    }
+    #[cfg(feature = "gpm")]
+    state.before_write();
     match state.kind {
-        _ if !drawing() => {}
         #[cfg(feature = "vga-text")]
         ConsoleKind::Vga => {
             VGA_WRITER.lock().write_fmt(args).unwrap();
@@ -159,6 +191,63 @@ pub(crate) fn write_display(args: fmt::Arguments) {
         ConsoleKind::Gop => {
             GOP_WRITER.lock().write_fmt(args).unwrap();
         }
+    }
+    #[cfg(feature = "gpm")]
+    state.after_write();
+}
+
+#[cfg(feature = "gpm")]
+impl ConsoleState {
+    fn with_screen<T>(
+        &mut self,
+        operation: impl FnOnce(
+            &mut super::text_mouse::TextMouse,
+            &mut dyn super::text_mouse::Screen,
+        ) -> T,
+    ) -> Option<T> {
+        match self.kind {
+            #[cfg(feature = "vga-text")]
+            ConsoleKind::Vga => Some(operation(&mut self.mouse, &mut *VGA_WRITER.lock())),
+            #[cfg(not(feature = "vga-text"))]
+            ConsoleKind::Vga => {
+                let _ = (&mut self.mouse, operation);
+                None
+            }
+            #[cfg(feature = "framebuffer")]
+            ConsoleKind::Gop => Some(operation(&mut self.mouse, &mut *GOP_WRITER.lock())),
+        }
+    }
+
+    fn before_write(&mut self) {
+        self.with_screen(|mouse, screen| {
+            mouse.overlay(screen);
+            mouse.clear_selection();
+        });
+    }
+
+    fn after_write(&mut self) {
+        self.with_screen(|mouse, screen| mouse.overlay(screen));
+    }
+}
+
+#[cfg(feature = "gpm")]
+pub fn mouse_motion(event: super::mouse_packet::Motion, source: usize, previous: u8) {
+    crate::fs::physical_tty::mouse_input(|clipboard| {
+        let mut state = CONSOLE_STATE.lock();
+        drawing()
+            && state
+                .with_screen(|mouse, screen| {
+                    mouse.motion(screen, event, source, previous, clipboard)
+                })
+                .unwrap_or(false)
+    });
+}
+
+#[cfg(feature = "gpm")]
+pub fn mouse_disconnected(source: usize) {
+    let mut state = CONSOLE_STATE.lock();
+    if drawing() {
+        state.with_screen(|mouse, screen| mouse.disconnect(screen, source));
     }
 }
 

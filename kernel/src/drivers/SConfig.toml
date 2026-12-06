@@ -44,6 +44,22 @@ feature = "usb-keyboard"
 help = "Use a directly attached USB boot keyboard on an xHCI controller."
 
 [[option]]
+id = "gpm"
+name = "TTY mouse selection"
+type = "bool"
+default = true
+feature = "gpm"
+help = "Enable the TTY pointer and selection, PS/2 mouse, and optional Microsoft serial mouse on COM2."
+
+[[option]]
+id = "usb_mouse"
+name = "USB mouse input"
+type = "bool"
+default = true
+feature = "usb-mouse"
+help = "Use a directly attached USB boot mouse on an xHCI controller."
+
+[[option]]
 id = "bochs_vbe"
 name = "Bochs VBE display"
 type = "bool"

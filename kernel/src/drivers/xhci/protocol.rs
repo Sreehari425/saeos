@@ -1,5 +1,6 @@
-//! USB descriptors and boot keyboard input, shared with the host tests.
+//! USB boot HID descriptors and keyboard input, shared with the host tests.
 
+#[cfg_attr(not(host_model), cfg(feature = "usb-keyboard"))]
 use super::super::keymap;
 
 pub(super) const CONFIGURATION: u8 = 2;
@@ -14,7 +15,31 @@ pub(super) fn configuration_size(header: &[u8]) -> Option<usize> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Kind {
+    Keyboard,
+    Mouse,
+}
+
+impl Kind {
+    #[cfg(not(host_model))]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Keyboard => "keyboard",
+            Self::Mouse => "mouse",
+        }
+    }
+
+    pub fn report_size(self) -> u8 {
+        match self {
+            Self::Keyboard => 8,
+            Self::Mouse => 3,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Interface {
+    pub kind: Kind,
     pub configuration: u8,
     pub number: u8,
     pub endpoint: u8,
@@ -22,7 +47,11 @@ pub(super) struct Interface {
     pub interval: u8,
 }
 
-pub(super) fn keyboard(config: &[u8], low_speed: bool) -> Option<Interface> {
+pub(super) fn interfaces(
+    config: &[u8],
+    low_speed: bool,
+    enabled: impl Fn(Kind) -> bool,
+) -> Option<[Option<Interface>; 2]> {
     let size = configuration_size(config)?;
     let configuration = *config.get(5)?;
     if configuration == 0 {
@@ -30,7 +59,7 @@ pub(super) fn keyboard(config: &[u8], low_speed: bool) -> Option<Interface> {
     }
     let mut descriptors = config.get(CONFIG_HEADER..size)?;
     let mut interface = None;
-    let mut keyboard = None;
+    let mut found = [None; 2];
     while !descriptors.is_empty() {
         let length = *descriptors.first()? as usize;
         if length < 2 {
@@ -39,20 +68,26 @@ pub(super) fn keyboard(config: &[u8], low_speed: bool) -> Option<Interface> {
         let (descriptor, remaining) = descriptors.split_at_checked(length)?;
         descriptors = remaining;
         match descriptor {
-            // Select alternate setting zero, class HID, subclass Boot, protocol Keyboard.
-            [_, 4, number, 0, _, 3, 1, 1, _, ..] => interface = Some(*number),
+            [_, 4, number, 0, _, 3, 1, protocol @ 1..=2, _, ..] => {
+                let kind = if *protocol == 1 {
+                    Kind::Keyboard
+                } else {
+                    Kind::Mouse
+                };
+                interface = enabled(kind).then_some((*number, kind));
+            }
             [_, 4, ..] => interface = None,
             [_, 5, address, attributes, packet, 0, interval, ..]
                 if address & 0xf0 == 0x80
                     && address & 0x0f != 0
                     && attributes & 3 == 3
-                    && (8..=if low_speed { 8 } else { 64 }).contains(packet)
                     && *interval != 0 =>
             {
-                if keyboard.is_none()
-                    && let Some(number) = interface
+                if let Some((number, kind)) = interface
+                    && (kind.report_size()..=if low_speed { 8 } else { 64 }).contains(packet)
                 {
-                    keyboard = Some(Interface {
+                    found[kind as usize].get_or_insert(Interface {
+                        kind,
                         configuration,
                         number,
                         endpoint: address & 0xf,
@@ -65,24 +100,28 @@ pub(super) fn keyboard(config: &[u8], low_speed: bool) -> Option<Interface> {
             _ => {}
         }
     }
-    keyboard
+    Some(found)
 }
 
 // HID usages 0x04..=0x38 mapped to the shared US layout's Set 1 indices.
+#[cfg_attr(not(host_model), cfg(feature = "usb-keyboard"))]
 const HID_TO_SET1: [u8; 53] = [
     0x1e, 0x30, 0x2e, 0x20, 0x12, 0x21, 0x22, 0x23, 0x17, 0x24, 0x25, 0x26, 0x32, 0x31, 0x18, 0x19,
     0x10, 0x13, 0x1f, 0x14, 0x16, 0x2f, 0x11, 0x2d, 0x15, 0x2c, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
     0x08, 0x09, 0x0a, 0x0b, 0x1c, 0x01, 0x0e, 0x0f, 0x39, 0x0c, 0x0d, 0x1a, 0x1b, 0x2b, 0, 0x27,
     0x28, 0x29, 0x33, 0x34, 0x35,
 ];
+#[cfg_attr(not(host_model), cfg(feature = "usb-keyboard"))]
 const CAPS_LOCK: u8 = 0x39;
 
+#[cfg_attr(not(host_model), cfg(feature = "usb-keyboard"))]
 #[derive(Default)]
 pub(super) struct Keys {
     pressed: [u8; 6],
     caps_lock: bool,
 }
 
+#[cfg_attr(not(host_model), cfg(feature = "usb-keyboard"))]
 impl Keys {
     pub fn report(&mut self, report: &[u8], mut emit: impl FnMut(u8)) {
         let [modifiers, 0, keys @ ..] = report else {

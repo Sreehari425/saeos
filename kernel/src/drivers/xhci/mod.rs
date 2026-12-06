@@ -1,4 +1,4 @@
-//! Polled xHCI driver for a directly attached USB boot keyboard.
+//! Polled xHCI driver for directly attached USB boot HID devices.
 
 mod controller;
 mod protocol;
@@ -7,10 +7,11 @@ mod ring;
 use alloc::vec::Vec;
 
 use crate::drivers::pci::device::PciDevice;
+#[cfg(feature = "usb-keyboard")]
 use crate::fs::physical_tty::{self, Backend};
 use crate::mm::dma::{DmaBuffer, DmaConstraints};
 use crate::scheduler;
-use crate::sync::SpinMutex;
+use crate::sync::IrqSpinMutex;
 use crate::task::ExitStatus;
 use crate::time;
 
@@ -18,7 +19,7 @@ use controller::Controller;
 
 type Result<T> = core::result::Result<T, &'static str>;
 
-static DEVICES: SpinMutex<Vec<PciDevice>> = SpinMutex::new(Vec::new());
+static DEVICES: IrqSpinMutex<Vec<PciDevice>> = IrqSpinMutex::new(Vec::new());
 
 pub fn matches(device: &PciDevice) -> bool {
     (device.class, device.subclass, device.prog_if) == (0x0c, 0x03, 0x30)
@@ -30,35 +31,54 @@ pub fn probe(device: &PciDevice) -> Result<()> {
 }
 
 pub fn start() {
-    if !DEVICES.lock().is_empty() {
-        scheduler::spawn_kernel_task(worker, "usb-keyboard");
+    let count = DEVICES.lock().len();
+    for _ in 0..count {
+        scheduler::spawn_kernel_task(worker, "usb-hid");
     }
 }
 
 fn worker() -> ! {
-    let devices = core::mem::take(&mut *DEVICES.lock());
-    for device in &devices {
-        match run(device) {
-            Ok(()) => break,
-            Err(error) => crate::kinfo!("xhci: {}: {}", device.address, error),
-        }
+    let device = DEVICES.lock().pop().expect("xHCI worker has a controller");
+    if let Err(error) = Controller::new(&device).and_then(|mut controller| controller.run()) {
+        crate::kinfo!("xhci: {}: {}", device.address, error);
     }
-    drop(devices);
+    drop(device);
     scheduler::exit_current(ExitStatus(0));
 }
 
-fn run(device: &PciDevice) -> Result<()> {
-    let mut controller = Controller::new(device)?;
-    let port = controller.find_keyboard()?;
-    crate::kinfo!("xhci: USB keyboard ready on root port {}", port);
-    let mut keys = protocol::Keys::default();
-    controller.read_keyboard(port, |report| {
-        keys.report(report, |byte| {
-            physical_tty::push_input(Backend::Display, byte)
-        });
-    })?;
-    crate::kinfo!("xhci: USB keyboard disconnected from root port {}", port);
-    Ok(())
+enum Input {
+    #[cfg(feature = "usb-keyboard")]
+    Keyboard(protocol::Keys),
+    #[cfg(feature = "usb-mouse")]
+    Mouse(crate::drivers::mouse::Input),
+}
+
+impl Input {
+    fn new(kind: protocol::Kind) -> Option<Self> {
+        match kind {
+            #[cfg(feature = "usb-keyboard")]
+            protocol::Kind::Keyboard => Some(Self::Keyboard(protocol::Keys::default())),
+            #[cfg(feature = "usb-mouse")]
+            protocol::Kind::Mouse => Some(Self::Mouse(crate::drivers::mouse::Input::new())),
+            #[allow(unreachable_patterns)]
+            _ => None,
+        }
+    }
+
+    fn report(&mut self, report: &[u8]) {
+        match self {
+            #[cfg(feature = "usb-keyboard")]
+            Self::Keyboard(keys) => keys.report(report, |byte| {
+                physical_tty::push_input(Backend::Display, byte);
+            }),
+            #[cfg(feature = "usb-mouse")]
+            Self::Mouse(mouse) => {
+                if let Some(motion) = crate::drivers::mouse_packet::usb(report) {
+                    mouse.report(motion);
+                }
+            }
+        }
+    }
 }
 
 fn dma(length: usize) -> Result<DmaBuffer> {

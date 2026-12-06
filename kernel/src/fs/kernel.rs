@@ -87,11 +87,14 @@ pub fn init(boot_info: &BootInfo) {
 
 /// Mount device and kernel filesystems after PCI probes and framebuffer numbering.
 pub fn mount_devices(boot_info: &BootInfo) {
-    let display = cfg!(any(feature = "keyboard", feature = "usb-keyboard"))
-        && match boot_info.display {
-            DisplayMode::VgaText { .. } => cfg!(feature = "vga-text"),
-            DisplayMode::GopFramebuffer(_) => cfg!(feature = "framebuffer"),
-        };
+    let display = cfg!(any(
+        feature = "keyboard",
+        feature = "usb-keyboard",
+        feature = "gpm"
+    )) && match boot_info.display {
+        DisplayMode::VgaText { .. } => cfg!(feature = "vga-text"),
+        DisplayMode::GopFramebuffer(_) => cfg!(feature = "framebuffer"),
+    };
     let params = crate::cmdline::params();
     let shared = match params.get("saeos.tty") {
         Some("shared") => true,

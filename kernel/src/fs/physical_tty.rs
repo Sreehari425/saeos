@@ -11,7 +11,14 @@ use alloc::vec::Vec;
 use core::any::Any;
 use core::sync::atomic::{AtomicU64, Ordering};
 
+#[cfg(host_model)]
 const RAW_CAPACITY: usize = 256;
+#[cfg(not(host_model))]
+const RAW_CAPACITY: usize = if cfg!(feature = "gpm") {
+    crate::drivers::tty::LINE_MAX
+} else {
+    256
+};
 const INTERRUPT_CAPACITY: usize = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -93,6 +100,9 @@ struct State {
     terminal: TerminalState,
     generation: u64,
     raw: VecDeque<u8>,
+    #[cfg(not(host_model))]
+    #[cfg(feature = "gpm")]
+    clipboard: Vec<u8>,
     interrupts: VecDeque<Interrupt>,
     #[cfg(host_model)]
     output: Vec<u8>,
@@ -106,6 +116,9 @@ impl State {
 
     fn detach(&mut self) {
         self.terminal.detach();
+        #[cfg(not(host_model))]
+        #[cfg(feature = "gpm")]
+        self.clipboard.clear();
         self.interrupts.clear();
         self.flush_input();
     }
@@ -149,6 +162,9 @@ impl PhysicalTty {
                 terminal: TerminalState::new(sessions),
                 generation: 0,
                 raw: VecDeque::with_capacity(RAW_CAPACITY),
+                #[cfg(not(host_model))]
+                #[cfg(feature = "gpm")]
+                clipboard: Vec::new(),
                 interrupts: VecDeque::with_capacity(INTERRUPT_CAPACITY),
                 #[cfg(host_model)]
                 output: Vec::new(),
@@ -375,6 +391,35 @@ pub(crate) fn push_input(backend: Backend, byte: u8) {
         if interrupt {
             crate::scheduler::wake_one(&INTERRUPT_WAIT);
         } else {
+            crate::scheduler::wake_one(tty.read_wait());
+        }
+    }
+}
+
+/// Update the local clipboard and queue a complete paste as terminal input.
+#[cfg(not(host_model))]
+#[cfg(feature = "gpm")]
+pub(crate) fn mouse_input(update: impl FnOnce(&mut Vec<u8>) -> bool) {
+    let tty = SYSTEM
+        .lock()
+        .as_ref()
+        .and_then(|ttys| ttys.input(Backend::Display))
+        .cloned();
+    if let Some(tty) = tty {
+        let mut state = tty.state.lock();
+        let State {
+            clipboard,
+            raw,
+            terminal,
+            ..
+        } = &mut *state;
+        if update(clipboard)
+            && terminal.echo()
+            && !clipboard.is_empty()
+            && clipboard.len() <= RAW_CAPACITY - raw.len()
+        {
+            raw.extend(clipboard.iter().copied());
+            drop(state);
             crate::scheduler::wake_one(tty.read_wait());
         }
     }

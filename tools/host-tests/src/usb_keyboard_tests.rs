@@ -1,7 +1,11 @@
 #[path = "../../../kernel/src/drivers/xhci/protocol.rs"]
 mod protocol;
 
-use protocol::{Cursor, Keys, configuration_size, keyboard};
+use protocol::{Cursor, Interface, Keys, Kind, configuration_size, interfaces};
+
+fn keyboard(config: &[u8], low_speed: bool) -> Option<Interface> {
+    interfaces(config, low_speed, |kind| kind == Kind::Keyboard)?[0]
+}
 
 const KEYBOARD: [u8; 25] = [
     9, 2, 25, 0, 1, 1, 0, 0x80, 50, 9, 4, 0, 0, 1, 3, 1, 1, 0, 7, 5, 0x81, 3, 8, 0, 10,
@@ -63,4 +67,24 @@ fn keyboard_decodes_presses_modifiers_and_recovery_from_bad_reports() {
     report(&[0, 0, 8]); // Truncated.
     report(&[0, 0, 42, 40, 43, 41, 0, 0]); // Backspace, Enter, Tab, Escape.
     assert_eq!(input, b"A!aB\x03D\x08\n\t\x1b");
+}
+
+#[test]
+fn accepts_mouse_and_keyboard_interfaces_on_the_same_device() {
+    let mut config = KEYBOARD.to_vec();
+    config.extend_from_slice(&[9, 4, 1, 0, 1, 3, 1, 2, 0, 7, 5, 0x82, 3, 4, 0, 10]);
+    config[2] = config.len() as u8;
+    config[4] = 2;
+    let [keyboard, mouse] = interfaces(&config, true, |_| true).unwrap();
+    assert_eq!(keyboard.unwrap().endpoint, 1);
+    let mouse = mouse.unwrap();
+    assert_eq!(mouse.kind, Kind::Mouse);
+    assert_eq!(mouse.endpoint, 2);
+    assert_eq!(mouse.kind.report_size(), 3);
+    assert_eq!(
+        interfaces(&config, true, |kind| kind == Kind::Keyboard).unwrap()[1],
+        None
+    );
+    config[38] = 2; // A mouse endpoint must fit all three bytes of the boot report.
+    assert_eq!(interfaces(&config, true, |_| true).unwrap()[1], None);
 }

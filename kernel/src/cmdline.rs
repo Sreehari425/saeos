@@ -19,6 +19,8 @@
 //! | `quiet`           | same as `loglevel=warn`                           |
 //! | `init=PATH`       | the program PID 1 runs (`kernel/src/init.rs`) |
 //! | `saeos.kshell`    | run the in-kernel debug shell instead of userspace init |
+//! | `saeos.mouse.serial=com2` | enable a Microsoft-compatible serial mouse on COM2 |
+//! | `saeos.mouse.no-ps2` | skip the PS/2 mouse probe |
 //! | `saeos.tty=shared` | use one mirrored console for keyboard and serial |
 //! | `saeos.fb=boot` or `saeos.fb=BB:DD.F` | choose the display for `/dev/fb0` |
 //! | `-- ARGS...`      | everything after `--` is passed to init as arguments |

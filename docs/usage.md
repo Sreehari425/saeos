@@ -28,6 +28,26 @@ contain a device path, group name, and octal mode. The shipped policy gives
 the `video` group access to `/dev/fb0` and the `sound` group access to
 `/dev/dsp`. Changes to the running ramfs are lost on reboot.
 
+### TTY mouse selection
+
+Move the mouse on the VGA or UEFI framebuffer console. Drag with the left
+button to copy text, then click the middle button to paste into the active
+display TTY. In split mode, the text goes to `/dev/tty1`. Paste is disabled
+while the TTY has echo turned off, such as at a password prompt.
+
+**TTY mouse selection** and **USB mouse input** are enabled by default in
+`make menuconfig`. PS/2 mice use the auxiliary port. USB boot mice connect
+directly to a low- or full-speed xHCI root port. For a Microsoft-compatible
+serial mouse, connect it to COM2, boot with `saeos.mouse.serial=com2`, and
+use the right button to paste. The `saeos.mouse.no-ps2` flag skips the
+auxiliary-port probe.
+
+Launch QEMU with a USB mouse using the debug build.
+
+```sh
+make run-debug QEMU_ARGS='-device qemu-xhci,id=xhci -device usb-mouse,bus=xhci.0,usb_version=1'
+```
+
 ### Console password login
 
 In split mode, `/etc/saeos/ttys` lists the device path, `TERM`, and login

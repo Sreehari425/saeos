@@ -217,6 +217,28 @@ impl Writer {
     }
 }
 
+#[cfg(all(feature = "gpm", feature = "vga-text"))]
+impl super::text_mouse::Screen for Writer {
+    fn size(&self) -> (usize, usize) {
+        (BUFFER_WIDTH, BUFFER_HEIGHT)
+    }
+
+    fn byte(&self, cell: usize) -> u8 {
+        let char_ptr =
+            unsafe { &raw const (*self.buffer).chars[cell / BUFFER_WIDTH][cell % BUFFER_WIDTH] };
+        unsafe { read_volatile(char_ptr) }.ascii_character
+    }
+
+    fn invert(&mut self, cell: usize) {
+        let char_ptr =
+            unsafe { &raw mut (*self.buffer).chars[cell / BUFFER_WIDTH][cell % BUFFER_WIDTH] };
+        let mut character = unsafe { read_volatile(char_ptr) };
+        // Flip the RGB bits of both colors, preserving intensity and blink.
+        character.color_code.0 ^= 0x77;
+        unsafe { write_volatile(char_ptr, character) };
+    }
+}
+
 impl Default for Writer {
     fn default() -> Self {
         Self::new()

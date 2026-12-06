@@ -728,6 +728,8 @@ authors:
 help:
 	@echo "SaeOS build targets:"
 	@echo "  all bios uefi asm asm-bios asm-uefi run run-uefi run-debug run-uefi-debug check"
+	@printf '%s\n' '  Launch the debug build in QEMU with a USB mouse' \
+	    "    make run-debug QEMU_ARGS='-device qemu-xhci,id=xhci -device usb-mouse,bus=xhci.0,usb_version=1'"
 	@echo "  dev-gpu (UEFI) and dev-gpu-bios start a root shell with 2D, VirGL, and console displays"
 	@echo "    Run modetest --list-gpus to inspect GPU outputs or fbtest --device /dev/fb1 to draw. Override GPU_DISPLAY to select the host frontend."
 	@printf '%s\n' '  UEFI example with VirtIO graphics, DHCP networking, and AC97 audio' \

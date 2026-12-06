@@ -180,4 +180,6 @@ fn ssh_user_signature_cannot_replay_across_sessions() {
 #[path = "../../../kernel/src/drivers/keymap.rs"]
 mod keymap;
 #[cfg(test)]
+mod mouse_tests;
+#[cfg(test)]
 mod usb_keyboard_tests;

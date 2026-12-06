@@ -15,6 +15,8 @@ pub struct GopWriter {
     cursor_row: usize,
     fg_color: u32,
     bg_color: u32,
+    #[cfg(feature = "gpm")]
+    text: alloc::vec::Vec<u8>,
 }
 
 unsafe impl Send for GopWriter {}
@@ -31,6 +33,8 @@ impl GopWriter {
             cursor_row: 0,
             fg_color: 0x00FFFFFF, // White
             bg_color: 0x00000000, // Black
+            #[cfg(feature = "gpm")]
+            text: alloc::vec::Vec::new(),
         }
     }
 
@@ -45,6 +49,8 @@ impl GopWriter {
         self.cursor_row = 0;
         self.fg_color = 0x00FFFFFF;
         self.bg_color = 0x00000000;
+        #[cfg(feature = "gpm")]
+        self.text.resize(self.cols() * self.rows(), b' ');
         self.clear_screen();
     }
 
@@ -134,7 +140,7 @@ impl GopWriter {
     }
 
     pub fn write_byte(&mut self, byte: u8) {
-        if !self.is_active() {
+        if !self.is_active() || self.cols() == 0 || self.rows() == 0 {
             return;
         }
 
@@ -155,6 +161,11 @@ impl GopWriter {
                     self.new_line();
                 }
 
+                #[cfg(feature = "gpm")]
+                {
+                    let cell = self.cursor_row * self.cols() + self.cursor_col;
+                    self.text[cell] = byte;
+                }
                 let c = byte as char;
                 self.draw_char(
                     c,
@@ -172,6 +183,13 @@ impl GopWriter {
         if self.cursor_row + 1 < self.rows() {
             self.cursor_row += 1;
         } else {
+            #[cfg(feature = "gpm")]
+            {
+                let cols = self.cols();
+                let last = self.text.len() - cols;
+                self.text.copy_within(cols.., 0);
+                self.text[last..].fill(b' ');
+            }
             // Scroll screen up by 1 text-row (FONT_HEIGHT pixel rows).
             // Copy each scanline in bulk instead of pixel-by-pixel for performance.
             let pixel_rows_to_copy = (self.rows() - 1) * FONT_HEIGHT;
@@ -207,6 +225,11 @@ impl GopWriter {
     pub fn backspace(&mut self) {
         if self.cursor_col > 0 {
             self.cursor_col -= 1;
+            #[cfg(feature = "gpm")]
+            {
+                let cell = self.cursor_row * self.cols() + self.cursor_col;
+                self.text[cell] = b' ';
+            }
             self.draw_char(
                 ' ',
                 self.cursor_col,
@@ -218,6 +241,8 @@ impl GopWriter {
     }
 
     pub fn clear_screen(&mut self) {
+        #[cfg(feature = "gpm")]
+        self.text.fill(b' ');
         for y in 0..self.height {
             for x in 0..self.width {
                 self.draw_pixel(x, y, self.bg_color);
@@ -225,6 +250,32 @@ impl GopWriter {
         }
         self.cursor_col = 0;
         self.cursor_row = 0;
+    }
+}
+
+#[cfg(feature = "gpm")]
+impl super::text_mouse::Screen for GopWriter {
+    fn size(&self) -> (usize, usize) {
+        (self.cols(), self.rows())
+    }
+
+    fn byte(&self, cell: usize) -> u8 {
+        self.text[cell]
+    }
+
+    fn invert(&mut self, cell: usize) {
+        let cols = self.cols();
+        let x = cell % cols * FONT_WIDTH;
+        let y = cell / cols * FONT_HEIGHT;
+        let base = self.mapped_base_addr as *mut u32;
+        for row in y..y + FONT_HEIGHT {
+            for col in x..x + FONT_WIDTH {
+                unsafe {
+                    let pixel = base.add(row * self.stride + col);
+                    write_volatile(pixel, core::ptr::read_volatile(pixel) ^ 0x00ff_ffff);
+                }
+            }
+        }
     }
 }
 

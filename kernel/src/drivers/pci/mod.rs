@@ -49,7 +49,7 @@ mod kernel {
 
     /// Drivers, tried in order; the first that matches claims a device.
     static DRIVERS: &[PciDriver] = &[
-        #[cfg(feature = "usb-keyboard")]
+        #[cfg(any(feature = "usb-keyboard", feature = "usb-mouse"))]
         PciDriver {
             name: "xhci",
             matches: crate::drivers::xhci::matches,
