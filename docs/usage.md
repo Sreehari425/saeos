@@ -182,6 +182,14 @@ Run `make smp-test` to execute the automated BIOS and UEFI SMP test matrix
 shootdowns, Intel VT-d & AMD-Vi x2APIC under `-smp 4`, `saeos.smp=off`,
 `saeos.smp.maxcpus=2`, and Ring 3 `usertest` across 4 CPUs).
 
+For heavy multi-core race hunting, run `make smp-stress` (which sweeps
+`SMP_STRESS_CPUS="2 3 4 7 8 16"` under KVM plus MTTCG and UEFI `> 4 GiB`,
+testing stale-TLB remote reads, cross-core small/page-heap allocators, atomic
+vs racy collision counters, hot spinlock contention, rapid task churn under
+continuous `edu` MSI interrupt pressure, and Ring 3 parallel `fork`/COW/FPU/pipe
+stress). Override `SMP_STRESS_ROUNDS` and `SMP_STRESS_SEED` to soak longer or
+reproduce a specific run.
+
 ## Framebuffers and VirtIO-GPU in QEMU
 
 Use `make dev-gpu` for UEFI or `make dev-gpu-bios` for BIOS. Both build in

@@ -96,6 +96,11 @@ impl<T> IrqSpinMutex<T> {
     }
 
     pub fn lock(&self) -> IrqMutexGuard<'_, T> {
+        debug_assert!(
+            !self.is_held_by_current_cpu() || crate::fatal::panicking(),
+            "IrqSpinMutex recursive self-deadlock on CPU {}",
+            crate::arch::x86_64::percpu::cpu_index()
+        );
         loop {
             if let Some(guard) = self.try_lock() {
                 return guard;
@@ -149,6 +154,11 @@ impl<'a, T> DerefMut for IrqMutexGuard<'a, T> {
 }
 impl<'a, T> Drop for IrqMutexGuard<'a, T> {
     fn drop(&mut self) {
+        debug_assert!(
+            self.owner_cpu.load(Ordering::Acquire) == crate::arch::x86_64::percpu::cpu_index()
+                || crate::fatal::panicking(),
+            "IrqSpinMutex unlocked by non-owner CPU"
+        );
         self.owner_cpu.store(usize::MAX, Ordering::Release);
         self.lock.store(false, Ordering::Release);
         #[cfg(feature = "mm-lock-debug")]
@@ -231,6 +241,10 @@ impl<'a, T> DerefMut for MutexGuard<'a, T> {
 
 impl<'a, T> Drop for MutexGuard<'a, T> {
     fn drop(&mut self) {
+        debug_assert!(
+            self.lock.load(Ordering::Acquire) || crate::fatal::panicking(),
+            "SpinMutex unlocked while not held"
+        );
         self.lock.store(false, Ordering::Release);
     }
 }

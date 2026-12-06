@@ -524,24 +524,27 @@ fn page_dealloc(pointer: usize, layout: Layout) {
         {
             return;
         }
-        let valid = (start..start + pages)
-            .all(|page| unsafe { PAGE_HEAP_BITMAP[page / 64] & (1u64 << (page % 64)) != 0 });
-        if valid {
-            for page in start..start + pages {
-                unsafe {
-                    PAGE_HEAP_BITMAP[page / 64] &= !(1u64 << (page % 64));
-                }
-            }
-        }
-        valid
+        (start..start + pages)
+            .all(|page| unsafe { PAGE_HEAP_BITMAP[page / 64] & (1u64 << (page % 64)) != 0 })
     };
     if !valid {
         return;
     }
+    // Unmap and shoot down all pages BEFORE clearing the bitmap so no
+    // concurrent `page_alloc` on another CPU can reuse this VA span while
+    // its old PTEs are still live.
     for page in start..start + pages {
         let address = VirtAddr((PAGE_HEAP_BASE + page * 4096) as u64);
         if let Ok(physical) = crate::mm::paging::unmap_page(address) {
             crate::mm::frame::free_frame(crate::mm::PhysFrame(physical.0));
+        }
+    }
+    {
+        let _guard = PAGE_HEAP_LOCK.lock();
+        for page in start..start + pages {
+            unsafe {
+                PAGE_HEAP_BITMAP[page / 64] &= !(1u64 << (page % 64));
+            }
         }
     }
     LARGE_ALLOCS.fetch_sub(1, Ordering::Relaxed);

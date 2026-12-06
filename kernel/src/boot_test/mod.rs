@@ -10,6 +10,7 @@ mod dma_msi;
 mod iommu;
 mod pci;
 mod smp;
+mod smp_stress;
 mod user;
 
 use crate::arch::x86_64::{cpu, interrupt_controller, qemu};
@@ -23,6 +24,10 @@ use core::sync::atomic::{AtomicBool, Ordering};
 const SCHEDULER_TIMEOUT_MS: u64 = 30_000;
 
 pub fn run() -> ! {
+    if crate::cmdline::params().get("saeos.test") == Some("smp-stress") {
+        let passed = smp_stress::run();
+        qemu::exit(passed);
+    }
     serial_println!("boot-test: starting.");
     let mm_passed = memory_tests();
     let irq_passed = irq_lock_test();

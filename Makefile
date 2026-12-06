@@ -76,7 +76,7 @@ UEFI_TEST_IMAGE := ./scripts/runner-uefi-x86_64.sh target/$(UEFI_TARGET)/debug/$
 .PHONY: fb-multi-test modeset-test gpu-modeset-test virtio-gpu-virgl-test
 .PHONY: dev-gpu dev-gpu-bios
 .PHONY: authors
-.PHONY: headers_check headers_install clean distclean mrproper nix-gc fmt-check clippy host-test kani kani-mapping kani-buddy verus-check lean-check verify mm-test miri mm-stress mm-stress-uefi mm-guard-test fault-test panic-lock-test boot-test iommu-test smp-test user-test sound-test fb-test virtio-gpu-test badapple-test badapple-data iso iso-test test help
+.PHONY: headers_check headers_install clean distclean mrproper nix-gc fmt-check clippy host-test kani kani-mapping kani-buddy verus-check lean-check verify mm-test miri mm-stress mm-stress-uefi mm-guard-test fault-test panic-lock-test boot-test iommu-test smp-test smp-stress user-test sound-test fb-test virtio-gpu-test badapple-test badapple-data iso iso-test test help
 
 all: bios
 
@@ -291,6 +291,29 @@ smp-test: initramfs-test
 	CMDLINE='$(TEST_CMDLINE) saeos.test.pci=q35 saeos.test.iommu=intel-vtd saeos.test.iommu.intremap=on saeos.test.iommu.x2apic=on saeos.test.smp=4' $(IOMMU_RUN) $(UEFI_TEST_IMAGE) -m 6G -smp 4 $(IOMMU_VTD_DEVICES)
 	cargo build -p $(KERNEL) --target $(UEFI_TARGET) --features $(UEFI_TEST_FEATURES),user-test
 	CMDLINE='init=/test/bin/usertest' QEMU_TEST_EXPECT="$$(printf 'usertest: direction flag kept across interrupts\nusertest: PASS\nuser-mode preemptions: [1-9]')" $(USER_TEST_RUN) $(UEFI_TEST_IMAGE) -m 2G -smp 4
+
+# Dedicated multi-core SMP stress & race-hunting suite across odd/high core
+# counts (KVM + MTTCG + UEFI >4 GiB + Ring 3 parallel fork/COW/FPU/mmap).
+SMP_STRESS_CPUS ?= 2 3 4 7 8 16
+SMP_STRESS_ROUNDS ?= 3
+SMP_STRESS_SEED ?= 0x5ae0554d50000001
+smp-stress: initramfs-test
+	cargo build -p $(KERNEL) --target $(BIOS_TARGET) --features $(BIOS_TEST_FEATURES),boot-test
+	@set -eu; \
+	for n in $(SMP_STRESS_CPUS); do \
+		echo "==> smp-stress BIOS KVM -smp $$n (rounds=$(SMP_STRESS_ROUNDS), seed=$(SMP_STRESS_SEED))"; \
+		CMDLINE="loglevel=info saeos.test=smp-stress saeos.test.smp=$$n saeos.test.smp.rounds=$(SMP_STRESS_ROUNDS) saeos.test.smp.seed=$(SMP_STRESS_SEED)" \
+			$(IOMMU_RUN) $(BIOS_TEST_IMAGE) -m 2G -smp $$n -device $(EDU); \
+	done
+	CMDLINE='loglevel=info saeos.test=smp-stress saeos.test.smp=3 saeos.test.smp.rounds=1 saeos.test.smp.seed=$(SMP_STRESS_SEED)' $(IOMMU_RUN) ./scripts/runner-bios-x86_64.sh target/$(BIOS_TARGET)/debug/$(KERNEL) -accel tcg,thread=multi -m 1G -smp 3 -device $(EDU)
+	CMDLINE='loglevel=info saeos.test=smp-stress saeos.test.smp=4 saeos.test.smp.rounds=1 saeos.test.smp.seed=$(SMP_STRESS_SEED)' $(IOMMU_RUN) ./scripts/runner-bios-x86_64.sh target/$(BIOS_TARGET)/debug/$(KERNEL) -accel tcg,thread=multi -m 1G -smp 4 -device $(EDU)
+	cargo build -p $(KERNEL) --target $(BIOS_TARGET) --features $(BIOS_TEST_FEATURES),user-test
+	CMDLINE='init=/test/bin/usertest -- smp-stress' QEMU_TEST_EXPECT='usertest: smp-stress PASS' $(USER_TEST_RUN) $(BIOS_TEST_IMAGE) -m 2G -smp 4
+	CMDLINE='init=/test/bin/usertest -- smp-stress' QEMU_TEST_EXPECT='usertest: smp-stress PASS' $(USER_TEST_RUN) $(BIOS_TEST_IMAGE) -m 2G -smp 8
+	cargo build -p $(KERNEL) --target $(UEFI_TARGET) --features $(UEFI_TEST_FEATURES),boot-test
+	CMDLINE='loglevel=info saeos.test=smp-stress saeos.test.smp=4 saeos.test.smp.rounds=$(SMP_STRESS_ROUNDS) saeos.test.smp.seed=$(SMP_STRESS_SEED)' $(IOMMU_RUN) $(UEFI_TEST_IMAGE) -m 6G -smp 4 -device $(EDU)
+	cargo build -p $(KERNEL) --target $(UEFI_TARGET) --features $(UEFI_TEST_FEATURES),user-test
+	CMDLINE='init=/test/bin/usertest -- smp-stress' QEMU_TEST_EXPECT='usertest: smp-stress PASS' $(USER_TEST_RUN) $(UEFI_TEST_IMAGE) -m 6G -smp 4
 
 mm-stress: initramfs-test
 	cargo build -p $(KERNEL) --target $(BIOS_TARGET) --features $(BIOS_TEST_FEATURES),boot-test,mm-stress,mm-allocator-stats,paging-debug
@@ -769,7 +792,7 @@ help:
 	@echo "  prep-sshd sets the SaeOS development password; run-sshd starts QEMU with host SSH"
 	@echo "  iso: target/saeos.iso for BIOS and UEFI, CD or USB stick (CMDLINE built in)"
 	@echo "  menuconfig defconfig tinyconfig olddefconfig savedefconfig"
-	@echo "  test boot-test iommu-test smp-test user-test net-test net-peer-test tcp-test ssh-test rng-test usb-keyboard-test sound-test fb-test virtio-gpu-test badapple-test iso-test usb-keyboard-iso host-test miri mm-stress mm-stress-uefi mm-guard-test fault-test panic-lock-test"
+	@echo "  test boot-test iommu-test smp-test smp-stress user-test net-test net-peer-test tcp-test ssh-test rng-test usb-keyboard-test sound-test fb-test virtio-gpu-test badapple-test iso-test usb-keyboard-iso host-test miri mm-stress mm-stress-uefi mm-guard-test fault-test panic-lock-test"
 	@echo "  fb-multi-test modeset-test gpu-modeset-test virtio-gpu-virgl-test (the VirGL test needs a QEMU OpenGL display backend)"
 	@echo "  kani-mapping kani-buddy (bounded Kani checks of production MM code)"
 	@echo "  verify (Kani + Lean + Verus, 8 GiB cap; override with VERIFY_MEMORY_MAX)"

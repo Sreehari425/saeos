@@ -13,6 +13,7 @@ extern crate alloc;
 mod gpu_modeset;
 mod modeset;
 mod pty;
+mod smp_stress;
 mod ssh;
 mod tcp_pty;
 mod terminal_io;
@@ -59,6 +60,7 @@ fn main(args: Args) -> i32 {
         }
         Some(b"tty") => tty(),
         Some(b"pty") => return pty::run(),
+        Some(b"smp-stress") => return smp_stress::run(),
         Some(b"ssh-window") => return ssh::run(true),
         Some(b"ssh-relay") => return ssh::run(false),
         Some(b"terminal-io") => return terminal_io::run(),
