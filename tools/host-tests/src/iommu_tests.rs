@@ -823,3 +823,112 @@ fn multi_segment_iommu_groups_and_hpet_scope() {
     let hpet_sid = resolve_scope_sid(&hpet_scope, |_, _, _| None);
     assert_eq!(hpet_sid, Some(0x00f8));
 }
+
+#[test]
+fn pcie_ats_extended_capability_and_dev_tlb_descriptors() {
+    use crate::pci::ats::{
+        ATS_CAP_PAGE_ALIGNED, ATS_CTRL_ENABLE, AtsCapability, EXT_CAP_ID_ATS,
+        find_extended_capability, set_enabled,
+    };
+    use core::cell::RefCell;
+
+    struct FakeEcam(RefCell<[u8; 4096]>);
+    impl ConfigSpace for FakeEcam {
+        fn read32(&self, _addr: Address, offset: u8) -> u32 {
+            self.read32_ext(_addr, u16::from(offset)).unwrap()
+        }
+        fn write32(&self, _addr: Address, offset: u8, value: u32) {
+            self.write32_ext(_addr, u16::from(offset), value);
+        }
+        fn read32_ext(&self, _addr: Address, offset: u16) -> Option<u32> {
+            let idx = (offset & !3) as usize;
+            let bytes = self.0.borrow();
+            Some(u32::from_le_bytes(bytes[idx..idx + 4].try_into().ok()?))
+        }
+        fn write32_ext(&self, _addr: Address, offset: u16, value: u32) -> bool {
+            let idx = (offset & !3) as usize;
+            self.0.borrow_mut()[idx..idx + 4].copy_from_slice(&value.to_le_bytes());
+            true
+        }
+    }
+
+    let mut raw = [0u8; 4096];
+    // Cap 0 at 0x100: dummy AER (0x0001), version 1, next = 0x140.
+    let aer_hdr: u32 = 0x0001 | (1 << 16) | (0x140 << 20);
+    raw[0x100..0x104].copy_from_slice(&aer_hdr.to_le_bytes());
+    // Cap 1 at 0x140: ATS (0x000F), version 1, next = 0.
+    let ats_hdr: u32 = u32::from(EXT_CAP_ID_ATS) | (1 << 16);
+    raw[0x140..0x144].copy_from_slice(&ats_hdr.to_le_bytes());
+    // ATS Cap (+4): raw queue depth = 0 (encodes 32), Page-Aligned Request = 1.
+    raw[0x144..0x146].copy_from_slice(&ATS_CAP_PAGE_ALIGNED.to_le_bytes());
+    // ATS Ctrl (+6): initially 0 (disabled).
+    raw[0x146..0x148].copy_from_slice(&0u16.to_le_bytes());
+
+    let cfg = FakeEcam(RefCell::new(raw));
+    let addr = Address::new(0, 5, 0);
+    assert_eq!(
+        find_extended_capability(&cfg, addr, EXT_CAP_ID_ATS),
+        Some(0x140)
+    );
+    let cap = AtsCapability::find(&cfg, addr).unwrap();
+    assert_eq!(cap.offset, 0x140);
+    assert_eq!(cap.raw_queue_depth, 0);
+    assert_eq!(cap.invalidate_queue_depth, 32);
+    assert_eq!(cap.max_invs_pend(), 0);
+    assert!(cap.page_aligned_request);
+    assert!(!cap.is_enabled(&cfg, addr));
+
+    assert!(set_enabled(&cfg, addr, &cap, true, 0));
+    assert!(cap.is_enabled(&cfg, addr));
+    assert_eq!(cfg.read16_ext(addr, 0x146), Some(ATS_CTRL_ENABLE));
+    assert!(set_enabled(&cfg, addr, &cap, false, 0));
+    assert!(!cap.is_enabled(&cfg, addr));
+
+    // VT-d ECAP.DI (bit 2), ContextEntry::translated_ats (`T = 0b01`), and QI Dev-TLB (type 0x03).
+    let caps = VtdCaps::new(0, 1 << 2);
+    assert!(caps.device_iotlb());
+    let ctx_ats = ContextEntry::translated_ats(0x2000_0000, 7, AddressWidth::Bits48);
+    assert!(ctx_ats.is_present());
+    assert_eq!(ctx_ats.translation_type(), 0b01);
+    assert_eq!(ctx_ats.slpt_phys(), 0x2000_0000);
+    assert_eq!(ctx_ats.domain_id(), 7);
+
+    let dtlb_4k = QiDescriptor::dev_tlb_page(0x0028, 0, 0x1234_5000);
+    assert_eq!(
+        u64::from(dtlb_4k.descriptor_type()),
+        QiDescriptor::TYPE_DEV_TLB
+    );
+    assert_eq!((dtlb_4k.low >> 32) & 0xffff, 0x0028);
+    assert_eq!(dtlb_4k.high, 0x1234_5000);
+
+    let dtlb_2m = QiDescriptor::dev_tlb_sized(0x0028, 16, 0x0040_0000, 2 * 1024 * 1024);
+    assert_eq!(
+        u64::from(dtlb_2m.descriptor_type()),
+        QiDescriptor::TYPE_DEV_TLB
+    );
+    assert_eq!((dtlb_2m.low >> 16) & 0x1f, 16);
+    assert_eq!(dtlb_2m.high, 0x004f_f000 | (1 << 11));
+
+    let dtlb_all = QiDescriptor::dev_tlb_all(0x0028, 0);
+    assert_eq!(dtlb_all.high, 0x7fff_ffff_ffff_f000 | (1 << 11));
+
+    // AMD-Vi DTE.I (bit 96) & INVALIDATE_IOTLB_PAGES (opcode 0x04).
+    let dte_ats = DeviceTableEntry::translated(0x3000_0000, 5, 4).with_iotlb();
+    assert!(dte_ats.iotlb_enabled());
+    assert_eq!(dte_ats.words[1] & (1 << 32), 1 << 32);
+
+    let amd_4k = AmdCommand::invalidate_iotlb_page(0x0028, 0, 0x1234_5000);
+    assert_eq!(amd_4k.opcode(), AmdCommand::OP_INVALIDATE_IOTLB_PAGES);
+    assert_eq!(amd_4k.words[0], 0x0028);
+    assert_eq!(amd_4k.words[2], 0x1234_5000);
+    assert_eq!(amd_4k.words[3], 0);
+
+    let amd_2m = AmdCommand::invalidate_iotlb_sized(0x0028, 8, 0x0040_0000, 2 * 1024 * 1024);
+    assert_eq!(amd_2m.opcode(), AmdCommand::OP_INVALIDATE_IOTLB_PAGES);
+    assert_eq!(amd_2m.words[0], 0x0028 | (8 << 24));
+    assert_eq!(amd_2m.words[2], 0x004f_f001);
+
+    let amd_all = AmdCommand::invalidate_iotlb_all(0x0028, 0);
+    assert_eq!(amd_all.words[2], 0xffff_f001);
+    assert_eq!(amd_all.words[3], 0x7fff_ffff);
+}

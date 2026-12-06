@@ -99,6 +99,35 @@ pub trait ConfigSpace {
         let new = (old & !(0xffff << shift)) | (u32::from(value) << shift);
         self.write32(address, aligned, new);
     }
+
+    /// Read a 32-bit dword from 4 KiB PCIe extended configuration space
+    /// (`offset` in `0..4096`, 4-byte aligned). Returns `None` when extended
+    /// config space (ECAM) is unavailable for `address`.
+    fn read32_ext(&self, _address: Address, _offset: u16) -> Option<u32> {
+        None
+    }
+
+    /// Write a 32-bit dword in 4 KiB PCIe extended configuration space
+    /// (`offset` in `0..4096`, 4-byte aligned). Returns `false` if unavailable.
+    fn write32_ext(&self, _address: Address, _offset: u16, _value: u32) -> bool {
+        false
+    }
+
+    fn read16_ext(&self, address: Address, offset: u16) -> Option<u16> {
+        let aligned = offset & !3;
+        let shift = (offset & 2) * 8;
+        Some((self.read32_ext(address, aligned)? >> shift) as u16)
+    }
+
+    fn write16_ext(&self, address: Address, offset: u16, value: u16) -> bool {
+        let aligned = offset & !3;
+        let shift = (offset & 2) * 8;
+        let Some(old) = self.read32_ext(address, aligned) else {
+            return false;
+        };
+        let new = (old & !(0xffff << shift)) | (u32::from(value) << shift);
+        self.write32_ext(address, aligned, new)
+    }
 }
 
 // Standard header offsets.
@@ -287,6 +316,41 @@ mod port {
                 return;
             }
             self.port.write32(address, offset, value);
+        }
+
+        fn read32_ext(&self, address: Address, offset: u16) -> Option<u32> {
+            if offset >= 4096 {
+                return None;
+            }
+            if let Some(bus_virt) = self.bus_virt_base(address.segment, address.bus) {
+                let off = super::super::mcfg::McfgSegment::in_bus_offset(
+                    address.device,
+                    address.function,
+                    offset & !3,
+                );
+                return Some(unsafe { core::ptr::read_volatile((bus_virt + off) as *const u32) });
+            }
+            (offset < 256).then(|| self.port.read32(address, offset as u8))
+        }
+
+        fn write32_ext(&self, address: Address, offset: u16, value: u32) -> bool {
+            if offset >= 4096 {
+                return false;
+            }
+            if let Some(bus_virt) = self.bus_virt_base(address.segment, address.bus) {
+                let off = super::super::mcfg::McfgSegment::in_bus_offset(
+                    address.device,
+                    address.function,
+                    offset & !3,
+                );
+                unsafe { core::ptr::write_volatile((bus_virt + off) as *mut u32, value) };
+                return true;
+            }
+            if offset < 256 {
+                self.port.write32(address, offset as u8, value);
+                return true;
+            }
+            false
         }
     }
 }

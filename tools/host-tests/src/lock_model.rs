@@ -16,13 +16,20 @@ pub enum Rank {
     Scheduler = 1,
     /// `AddressSpace.state`.
     AddressSpace = 2,
+    /// Per-domain IOMMU lock (`IovaAllocator` + `SLPT`/`AmdPageTable`): may
+    /// allocate page-table frames and grow `IovaAllocator` `Vec`s, and takes
+    /// `IommuUnit` for IOTLB / Device-TLB flushes.
+    IommuDomain = 3,
     /// The small-object heap.
-    Heap = 3,
+    Heap = 4,
     /// `KERNEL_MAP_LOCK`, serializing the shared kernel page tables.
-    KernelMap = 4,
-    PhysicalAllocator = 5,
+    KernelMap = 5,
+    PhysicalAllocator = 6,
     /// Page-heap and stack-arena bitmaps: leaves, released before mapping.
-    Arena = 6,
+    Arena = 7,
+    /// Per-unit IOMMU hardware lock (QI / Command Ring, IRT, MMIO): strict
+    /// allocation-free leaf lock.
+    IommuUnit = 8,
 }
 
 #[derive(Default)]
@@ -78,6 +85,10 @@ fn kernel_lock_paths_follow_the_documented_order() {
         &[Scheduler, KernelMap, PhysicalAllocator],
         // Large allocation under the scheduler lock reserves page-heap pages.
         &[Scheduler, Arena],
+        // IOMMU map_dma / unmap_dma: per-domain lock -> Heap / PhysicalAllocator / leaf UnitLock.
+        &[IommuDomain, Heap],
+        &[IommuDomain, PhysicalAllocator],
+        &[IommuDomain, IommuUnit],
     ] {
         assert!(path_allowed(&model, path), "{path:?} must be allowed");
     }
@@ -91,6 +102,10 @@ fn kernel_lock_paths_follow_the_documented_order() {
         &[Arena, PhysicalAllocator],
         &[Arena, KernelMap],
         &[KernelMap, KernelMap],
+        &[IommuUnit, IommuDomain],
+        &[IommuUnit, Heap],
+        &[IommuUnit, PhysicalAllocator],
+        &[PhysicalAllocator, IommuDomain],
     ] {
         assert!(!path_allowed(&model, path), "{path:?} must be rejected");
     }

@@ -20,22 +20,23 @@ mod vtd;
 
 #[cfg(not(host_model))]
 mod kernel {
-    use super::amdvi::{AmdPageTable, AmdViBackend};
+    use super::amdvi::{AmdGroupTable, AmdPageTable, AmdViBackend, AmdViUnit};
     use super::dmar;
     use super::group::{AliasHint, IommuGroup, build_groups};
     use super::iova::IovaAllocator;
-    use super::ivrs::{self, IvhdDeviceEntry};
-    use super::vtd::{Slpt, VtdBackend};
-    use crate::arch::x86_64::acpi;
+    use super::ivrs::{self, Ivhd, IvhdDeviceEntry};
+    use super::vtd::{Slpt, VtdBackend, VtdGroupTable, VtdUnit};
+    use crate::arch::x86_64::{acpi, interrupt_controller};
     use crate::drivers::pci::{config::Address, device::PciDevice};
     pub use crate::mm::dma::DmaAccess;
     use crate::mm::dma::{DmaConstraints, DmaError};
     use crate::mm::frame::{self, AllocationOrder, PhysAddr, PhysFrame};
     use crate::sync::IrqSpinMutex;
+    use alloc::boxed::Box;
     use alloc::string::String;
     use alloc::vec::Vec;
     use core::fmt::Write;
-    use core::sync::atomic::{AtomicU64, Ordering};
+    use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
     const FAULT_RING_CAPACITY: usize = 32;
 
@@ -194,48 +195,98 @@ mod kernel {
         }
     }
 
+    struct DomainInner {
+        iova: Option<IovaAllocator>,
+        table: DomainTable,
+    }
+
     struct Domain {
         id: u16,
         segment: u16,
         unit_index: usize,
+        allow_1g: bool,
+        allow_2m: bool,
+        caching_mode: bool,
         members: Vec<Address>,
         requester_ids: Vec<u16>,
-        iova: Option<IovaAllocator>,
+        /// `(rid, mip_or_max_pend)` for PCIe ATS-enabled endpoints in this domain.
+        ats_rids: Vec<(u16, u8)>,
         reserved_regions: usize,
-        table: DomainTable,
+        /// Per-domain lock (`Rank::IommuDomain`): protects `iova` and `table`.
+        inner: IrqSpinMutex<DomainInner>,
     }
 
-    enum Backend {
+    struct VtdUnitRoute {
+        segment: u16,
+        include_pci_all: bool,
+        explicit_bdfs: Vec<u16>,
+    }
+
+    enum BackendUnits {
         None,
-        IntelVtd(VtdBackend),
-        AmdVi(AmdViBackend),
+        IntelVtd {
+            units: Vec<IrqSpinMutex<VtdUnit>>,
+            routes: Vec<VtdUnitRoute>,
+            aw_bits: u8,
+        },
+        AmdVi {
+            units: Vec<IrqSpinMutex<AmdViUnit>>,
+            ivhds: Vec<Ivhd>,
+        },
     }
 
-    struct IommuState {
+    impl BackendUnits {
+        fn find_vtd_unit(routes: &[VtdUnitRoute], segment: u16, rid: u16) -> Option<usize> {
+            for (idx, route) in routes.iter().enumerate() {
+                if route.segment == segment
+                    && !route.include_pci_all
+                    && route.explicit_bdfs.contains(&rid)
+                {
+                    return Some(idx);
+                }
+            }
+            routes
+                .iter()
+                .position(|route| route.segment == segment && route.include_pci_all)
+        }
+
+        fn find_amdvi_unit(ivhds: &[Ivhd], segment: u16, rid: u16) -> Option<usize> {
+            for (idx, ivhd) in ivhds.iter().enumerate() {
+                if ivhd.segment == segment && ivhd.covers(rid) {
+                    return Some(idx);
+                }
+            }
+            ivhds.iter().position(|ivhd| ivhd.segment == segment)
+        }
+    }
+
+    /// Immutable-after-boot IOMMU topology and per-domain / per-unit locks.
+    /// Published once by `iommu::init()` via [`RUNTIME`] (`Release`/`Acquire`).
+    struct IommuRuntime {
         mode: IommuMode,
-        backend: Backend,
+        backend_kind: BackendKind,
+        qi_enabled: bool,
+        ir_enabled: bool,
+        x2apic_enabled: bool,
+        hpet_count: usize,
+        ats_devices: usize,
+        units: BackendUnits,
         domains: Vec<Domain>,
+        ats_invalidations: AtomicU64,
     }
 
-    impl IommuState {
-        const fn empty() -> Self {
-            Self {
-                mode: IommuMode::Strict,
-                backend: Backend::None,
-                domains: Vec::new(),
-            }
-        }
+    static RUNTIME: AtomicPtr<IommuRuntime> = AtomicPtr::new(core::ptr::null_mut());
 
-        fn backend_kind(&self) -> BackendKind {
-            match self.backend {
-                Backend::None => BackendKind::None,
-                Backend::IntelVtd(_) => BackendKind::IntelVtd,
-                Backend::AmdVi(_) => BackendKind::AmdVi,
-            }
-        }
+    #[inline]
+    fn runtime() -> Option<&'static IommuRuntime> {
+        let ptr = RUNTIME.load(Ordering::Acquire);
+        (!ptr.is_null()).then(|| unsafe { &*ptr })
     }
 
-    static STATE: IrqSpinMutex<IommuState> = IrqSpinMutex::new(IommuState::empty());
+    fn publish_runtime(rt: IommuRuntime) {
+        let ptr = Box::into_raw(Box::new(rt));
+        RUNTIME.store(ptr, Ordering::Release);
+    }
 
     fn parse_cmdline_mode() -> IommuMode {
         match crate::cmdline::params().get("saeos.iommu") {
@@ -271,21 +322,55 @@ mod kernel {
         }
     }
 
+    fn parse_cmdline_ats() -> bool {
+        match crate::cmdline::params().get("saeos.iommu.ats") {
+            None | Some("on") | Some("1") | Some("true") => true,
+            Some("off") | Some("0") | Some("false") | Some("disabled") => false,
+            Some(other) => {
+                crate::kwarn!("iommu: unknown saeos.iommu.ats={:?}; using on", other);
+                true
+            }
+        }
+    }
+
     /// Discover firmware IOMMU tables (`DMAR` / `IVRS`), build PCI isolation
-    /// groups, and activate DMA remapping (and Interrupt Remapping / x2APIC
-    /// if supported) before PCI drivers probe.
+    /// groups, and activate DMA remapping (and Interrupt Remapping / x2APIC /
+    /// PCIe ATS if supported) before PCI drivers probe.
     pub fn init(rsdp_addr: Option<u64>, devices: &[PciDevice]) {
         let mode = parse_cmdline_mode();
         let intremap_requested = parse_cmdline_intremap();
         let x2apic_requested = parse_cmdline_x2apic();
-        let mut state = STATE.lock();
-        state.mode = mode;
+        let ats_requested = parse_cmdline_ats();
 
         if mode == IommuMode::Off {
+            publish_runtime(IommuRuntime {
+                mode,
+                backend_kind: BackendKind::None,
+                qi_enabled: false,
+                ir_enabled: false,
+                x2apic_enabled: false,
+                hpet_count: 0,
+                ats_devices: 0,
+                units: BackendUnits::None,
+                domains: Vec::new(),
+                ats_invalidations: AtomicU64::new(0),
+            });
             crate::kinfo!("iommu: disabled via saeos.iommu=off");
             return;
         }
         let Some(rsdp) = rsdp_addr else {
+            publish_runtime(IommuRuntime {
+                mode,
+                backend_kind: BackendKind::None,
+                qi_enabled: false,
+                ir_enabled: false,
+                x2apic_enabled: false,
+                hpet_count: 0,
+                ats_devices: 0,
+                units: BackendUnits::None,
+                domains: Vec::new(),
+                ats_invalidations: AtomicU64::new(0),
+            });
             crate::kinfo!("iommu: no ACPI RSDP; DMA remapping inactive");
             return;
         };
@@ -302,6 +387,7 @@ mod kernel {
                         mode,
                         intremap_requested,
                         x2apic_requested,
+                        ats_requested,
                     ) {
                         Ok((backend, group_tables)) => {
                             let domains = build_vtd_domains(&backend, &groups, group_tables, mode);
@@ -310,15 +396,43 @@ mod kernel {
                             let qi = backend.qi_enabled();
                             let ir = backend.ir_enabled();
                             let x2apic = backend.x2apic_enabled();
+                            let hpet_count = backend.hpet_count();
+                            let ats_devices: usize = domains.iter().map(|d| d.ats_rids.len()).sum();
                             let domain_count = domains.len();
-                            state.backend = Backend::IntelVtd(backend);
-                            state.domains = domains;
+                            let routes: Vec<VtdUnitRoute> = backend
+                                .units
+                                .iter()
+                                .map(|u| VtdUnitRoute {
+                                    segment: u.segment,
+                                    include_pci_all: u.include_pci_all,
+                                    explicit_bdfs: u.explicit_bdfs.clone(),
+                                })
+                                .collect();
+                            let units: Vec<IrqSpinMutex<VtdUnit>> =
+                                backend.units.into_iter().map(IrqSpinMutex::new).collect();
+                            publish_runtime(IommuRuntime {
+                                mode,
+                                backend_kind: BackendKind::IntelVtd,
+                                qi_enabled: qi,
+                                ir_enabled: ir,
+                                x2apic_enabled: x2apic,
+                                hpet_count,
+                                ats_devices,
+                                units: BackendUnits::IntelVtd {
+                                    units,
+                                    routes,
+                                    aw_bits: aw,
+                                },
+                                domains,
+                                ats_invalidations: AtomicU64::new(0),
+                            });
                             crate::kinfo!(
-                                "iommu: intel-vtd active (mode={}, qi={}, ir={}, x2apic={}, {} unit(s), {}-bit AW, {} domains)",
+                                "iommu: intel-vtd active (mode={}, qi={}, ir={}, x2apic={}, ats={}, {} unit(s), {}-bit AW, {} domains)",
                                 mode.as_str(),
                                 if qi { "on" } else { "off" },
                                 if ir { "on" } else { "off" },
                                 if x2apic { "on" } else { "off" },
+                                ats_devices,
                                 unit_count,
                                 aw,
                                 domain_count
@@ -349,6 +463,7 @@ mod kernel {
                         mode,
                         intremap_requested,
                         x2apic_requested,
+                        ats_requested,
                     ) {
                         Ok((backend, group_tables)) => {
                             let domains =
@@ -356,14 +471,31 @@ mod kernel {
                             let unit_count = backend.units.len();
                             let ir = backend.ir_enabled();
                             let x2apic = backend.x2apic_enabled();
+                            let hpet_count = backend.hpet_count();
+                            let ats_devices: usize = domains.iter().map(|d| d.ats_rids.len()).sum();
                             let domain_count = domains.len();
-                            state.backend = Backend::AmdVi(backend);
-                            state.domains = domains;
+                            let ivhds: Vec<Ivhd> =
+                                backend.units.iter().map(|u| u.ivhd.clone()).collect();
+                            let units: Vec<IrqSpinMutex<AmdViUnit>> =
+                                backend.units.into_iter().map(IrqSpinMutex::new).collect();
+                            publish_runtime(IommuRuntime {
+                                mode,
+                                backend_kind: BackendKind::AmdVi,
+                                qi_enabled: false,
+                                ir_enabled: ir,
+                                x2apic_enabled: x2apic,
+                                hpet_count,
+                                ats_devices,
+                                units: BackendUnits::AmdVi { units, ivhds },
+                                domains,
+                                ats_invalidations: AtomicU64::new(0),
+                            });
                             crate::kinfo!(
-                                "iommu: amd-vi active (mode={}, ir={}, x2apic={}, {} unit(s), 48-bit AW, {} domains)",
+                                "iommu: amd-vi active (mode={}, ir={}, x2apic={}, ats={}, {} unit(s), 48-bit AW, {} domains)",
                                 mode.as_str(),
                                 if ir { "on" } else { "off" },
                                 if x2apic { "on" } else { "off" },
+                                ats_devices,
                                 unit_count,
                                 domain_count
                             );
@@ -380,6 +512,18 @@ mod kernel {
             }
         }
 
+        publish_runtime(IommuRuntime {
+            mode,
+            backend_kind: BackendKind::None,
+            qi_enabled: false,
+            ir_enabled: false,
+            x2apic_enabled: false,
+            hpet_count: 0,
+            ats_devices: 0,
+            units: BackendUnits::None,
+            domains: Vec::new(),
+            ats_invalidations: AtomicU64::new(0),
+        });
         crate::kinfo!("iommu: no DMAR or IVRS table found; using direct physical DMA");
     }
 
@@ -418,19 +562,20 @@ mod kernel {
     fn build_vtd_domains(
         backend: &VtdBackend,
         groups: &[IommuGroup],
-        group_tables: Vec<(u16, usize, Option<Slpt>)>,
+        group_tables: Vec<VtdGroupTable>,
         mode: IommuMode,
     ) -> Vec<Domain> {
         let mut domains = Vec::with_capacity(group_tables.len());
-        for (group_id, unit_index, slpt) in group_tables {
+        for (group_id, unit_index, slpt, ats_rids) in group_tables {
             let Some(group) = groups.iter().find(|g| g.id == group_id) else {
                 continue;
             };
             let rmrr_ranges = backend.rmrr_ranges_for(group.segment, &group.requester_ids);
             let reserved_regions = rmrr_ranges.len();
+            let unit = &backend.units[unit_index];
             let (iova, table) = match (mode, slpt) {
                 (IommuMode::Strict, Some(slpt)) => {
-                    let mut alloc = IovaAllocator::new(backend.units[unit_index].aw.bits());
+                    let mut alloc = IovaAllocator::new(unit.aw.bits());
                     for (start, end) in rmrr_ranges {
                         alloc.reserve(start, end);
                     }
@@ -442,11 +587,14 @@ mod kernel {
                 id: group.id,
                 segment: group.segment,
                 unit_index,
+                allow_1g: unit.caps.supports_1g_pages(),
+                allow_2m: unit.caps.supports_2m_pages(),
+                caching_mode: unit.caps.caching_mode(),
                 members: group.members.clone(),
                 requester_ids: group.requester_ids.clone(),
-                iova,
+                ats_rids,
                 reserved_regions,
-                table,
+                inner: IrqSpinMutex::new(DomainInner { iova, table }),
             });
         }
         domains
@@ -455,11 +603,11 @@ mod kernel {
     fn build_amdvi_domains(
         backend: &AmdViBackend,
         groups: &[IommuGroup],
-        group_tables: Vec<(u16, usize, Option<AmdPageTable>)>,
+        group_tables: Vec<AmdGroupTable>,
         mode: IommuMode,
     ) -> Vec<Domain> {
         let mut domains = Vec::with_capacity(group_tables.len());
-        for (group_id, unit_index, pt) in group_tables {
+        for (group_id, unit_index, pt, ats_rids) in group_tables {
             let Some(group) = groups.iter().find(|g| g.id == group_id) else {
                 continue;
             };
@@ -479,11 +627,14 @@ mod kernel {
                 id: group.id,
                 segment: group.segment,
                 unit_index,
+                allow_1g: true,
+                allow_2m: true,
+                caching_mode: false,
                 members: group.members.clone(),
                 requester_ids: group.requester_ids.clone(),
-                iova,
+                ats_rids,
                 reserved_regions,
-                table,
+                inner: IrqSpinMutex::new(DomainInner { iova, table }),
             });
         }
         domains
@@ -491,14 +642,16 @@ mod kernel {
 
     /// Whether `device` is actively translated in strict IOMMU mode.
     pub fn translates_device(device: Address) -> bool {
-        let state = STATE.lock();
-        if state.mode != IommuMode::Strict || state.backend_kind() == BackendKind::None {
+        let Some(rt) = runtime() else {
+            return false;
+        };
+        if rt.mode != IommuMode::Strict || rt.backend_kind == BackendKind::None {
             return false;
         }
-        state
-            .domains
+        rt.domains
             .iter()
-            .any(|d| d.members.contains(&device) && d.iova.is_some())
+            .find(|d| d.members.contains(&device))
+            .is_some_and(|d| d.inner.lock().iova.is_some())
     }
 
     /// Map `pages` contiguous physical frames at `phys` into `device`'s IOMMU
@@ -518,37 +671,25 @@ mod kernel {
         const PAGE_1G: u64 = 1024 * 1024 * 1024;
         const PAGES_PER_1G: usize = 262_144;
 
-        let mut state = STATE.lock();
-        if state.mode != IommuMode::Strict || state.backend_kind() == BackendKind::None {
+        let Some(rt) = runtime() else {
+            return Ok(None);
+        };
+        if rt.mode != IommuMode::Strict || rt.backend_kind == BackendKind::None {
             return Ok(None);
         }
 
-        let Some(domain_idx) = state
-            .domains
-            .iter()
-            .position(|d| d.members.contains(&device))
-        else {
+        let Some(domain) = rt.domains.iter().find(|d| d.members.contains(&device)) else {
             return Ok(None);
         };
 
-        let unit_index = state.domains[domain_idx].unit_index;
-        let (allow_1g, allow_2m) = match &state.backend {
-            Backend::IntelVtd(vtd) => (
-                vtd.units[unit_index].caps.supports_1g_pages(),
-                vtd.units[unit_index].caps.supports_2m_pages(),
-            ),
-            Backend::AmdVi(_) => (true, true),
-            Backend::None => (false, false),
-        };
-
         let mut effective_constraints = constraints;
-        if allow_1g
+        if domain.allow_1g
             && pages >= PAGES_PER_1G
             && phys.0.is_multiple_of(PAGE_1G)
             && constraints.boundary.is_none_or(|b| b >= PAGE_1G)
         {
             effective_constraints.alignment = effective_constraints.alignment.max(PAGE_1G);
-        } else if allow_2m
+        } else if domain.allow_2m
             && pages >= PAGES_PER_2M
             && phys.0.is_multiple_of(PAGE_2M)
             && constraints.boundary.is_none_or(|b| b >= PAGE_2M)
@@ -556,43 +697,56 @@ mod kernel {
             effective_constraints.alignment = effective_constraints.alignment.max(PAGE_2M);
         }
 
-        let (domain_id, iova) = {
-            let domain = &mut state.domains[domain_idx];
-            let Some(allocator) = domain.iova.as_mut() else {
-                return Ok(None);
-            };
-            let iova = allocator
-                .alloc(pages, effective_constraints)
-                .ok_or(DmaError::OutOfMemory)?;
-            (domain.id, iova)
+        // Lock order: `IommuDomain` -> (`Heap` / `PhysicalAllocator`) -> `IommuUnit` (leaf).
+        let mut inner = domain.inner.lock();
+        let Some(allocator) = inner.iova.as_mut() else {
+            return Ok(None);
         };
+        let iova = allocator
+            .alloc(pages, effective_constraints)
+            .ok_or(DmaError::OutOfMemory)?;
 
-        let map_result = match &mut state.domains[domain_idx].table {
-            DomainTable::Vtd(slpt) => {
-                slpt.map_pages(iova, phys.0, pages, access, allow_1g, allow_2m)
-            }
-            DomainTable::AmdVi(pt) => pt.map_pages(iova, phys.0, pages, access, allow_1g, allow_2m),
+        let map_result = match &mut inner.table {
+            DomainTable::Vtd(slpt) => slpt.map_pages(
+                iova,
+                phys.0,
+                pages,
+                access,
+                domain.allow_1g,
+                domain.allow_2m,
+            ),
+            DomainTable::AmdVi(pt) => pt.map_pages(
+                iova,
+                phys.0,
+                pages,
+                access,
+                domain.allow_1g,
+                domain.allow_2m,
+            ),
             DomainTable::Passthrough => return Ok(None),
         };
 
         if let Err(error) = map_result {
-            if let Some(allocator) = state.domains[domain_idx].iova.as_mut() {
+            if let Some(allocator) = inner.iova.as_mut() {
                 allocator.free(iova, pages);
             }
+            drop(inner);
             crate::kerror!("iommu: map_dma({}) failed: {}", device, error);
             return Err(DmaError::OutOfMemory);
         }
 
         // Under VT-d Caching Mode (`CAP.CM == 1`), even non-present -> present
         // mappings require an IOTLB flush so QEMU/virtualized IOMMU drops negative cache entries.
-        if let Backend::IntelVtd(ref mut vtd) = state.backend
-            && vtd.units[unit_index].caps.caching_mode()
+        if domain.caching_mode
+            && let BackendUnits::IntelVtd { units, .. } = &rt.units
         {
-            let _ = vtd.units[unit_index].invalidate_iotlb_pages(domain_id, iova, pages);
+            let _ = units[domain.unit_index]
+                .lock()
+                .invalidate_iotlb_pages(domain.id, iova, pages);
         }
 
         Ok(Some(DmaMapping {
-            domain_id,
+            domain_id: domain.id,
             iova,
             pages,
         }))
@@ -612,52 +766,50 @@ mod kernel {
             return Err(DmaError::TooLarge);
         }
 
-        let mut state = STATE.lock();
-        if state.mode != IommuMode::Strict || state.backend_kind() == BackendKind::None {
+        let Some(rt) = runtime() else {
+            return Ok(None);
+        };
+        if rt.mode != IommuMode::Strict || rt.backend_kind == BackendKind::None {
             return Ok(None);
         }
 
-        let Some(domain_idx) = state
-            .domains
-            .iter()
-            .position(|d| d.members.contains(&device))
-        else {
+        let Some(domain) = rt.domains.iter().find(|d| d.members.contains(&device)) else {
             return Ok(None);
         };
 
-        let (domain_id, unit_index, iova) = {
-            let domain = &mut state.domains[domain_idx];
-            let Some(allocator) = domain.iova.as_mut() else {
-                return Ok(None);
-            };
-            let iova = allocator
-                .alloc(pages, constraints)
-                .ok_or(DmaError::OutOfMemory)?;
-            (domain.id, domain.unit_index, iova)
+        let mut inner = domain.inner.lock();
+        let Some(allocator) = inner.iova.as_mut() else {
+            return Ok(None);
         };
+        let iova = allocator
+            .alloc(pages, constraints)
+            .ok_or(DmaError::OutOfMemory)?;
 
-        let map_result = match &mut state.domains[domain_idx].table {
+        let map_result = match &mut inner.table {
             DomainTable::Vtd(slpt) => slpt.map_scatter(iova, frames, access),
             DomainTable::AmdVi(pt) => pt.map_scatter(iova, frames, access),
             DomainTable::Passthrough => return Ok(None),
         };
 
         if let Err(error) = map_result {
-            if let Some(allocator) = state.domains[domain_idx].iova.as_mut() {
+            if let Some(allocator) = inner.iova.as_mut() {
                 allocator.free(iova, pages);
             }
+            drop(inner);
             crate::kerror!("iommu: map_dma_scatter({}) failed: {}", device, error);
             return Err(DmaError::OutOfMemory);
         }
 
-        if let Backend::IntelVtd(ref mut vtd) = state.backend
-            && vtd.units[unit_index].caps.caching_mode()
+        if domain.caching_mode
+            && let BackendUnits::IntelVtd { units, .. } = &rt.units
         {
-            let _ = vtd.units[unit_index].invalidate_iotlb_pages(domain_id, iova, pages);
+            let _ = units[domain.unit_index]
+                .lock()
+                .invalidate_iotlb_pages(domain.id, iova, pages);
         }
 
         Ok(Some(DmaMapping {
-            domain_id,
+            domain_id: domain.id,
             iova,
             pages,
         }))
@@ -666,159 +818,275 @@ mod kernel {
     /// Allocate an Interrupt Remapping entry for PCI `device` targeting
     /// `(dest_apic_id, vector)`. Returns `None` if Interrupt Remapping is not active.
     pub fn alloc_msi_irte(device: Address, dest_apic_id: u32, vector: u8) -> Option<RemappedMsi> {
-        let mut state = STATE.lock();
-        match &mut state.backend {
-            Backend::IntelVtd(vtd) => vtd.alloc_msi_irte(device, dest_apic_id, vector),
-            Backend::AmdVi(amdvi) => amdvi.alloc_msi_irte(device, dest_apic_id, vector),
-            Backend::None => None,
+        let rt = runtime()?;
+        let rid = device.requester_id();
+        match &rt.units {
+            BackendUnits::IntelVtd { units, routes, .. } => {
+                let unit_idx = BackendUnits::find_vtd_unit(routes, device.segment, rid)?;
+                units[unit_idx]
+                    .lock()
+                    .alloc_msi_irte(rid, dest_apic_id, vector)
+            }
+            BackendUnits::AmdVi { units, ivhds } => {
+                let unit_idx = BackendUnits::find_amdvi_unit(ivhds, device.segment, rid)?;
+                units[unit_idx]
+                    .lock()
+                    .alloc_msi_irte(rid, dest_apic_id, vector)
+            }
+            BackendUnits::None => None,
         }
     }
 
     /// Allocate an Interrupt Remapping entry for an ACPI-declared MSI-capable
     /// HPET (`DMAR` `SCOPE_MSI_CAPABLE_HPET` or `IVRS` `Special { variety: 2 }`).
     pub fn alloc_hpet_irte(hpet_id: u8, dest_apic_id: u32, vector: u8) -> Option<RemappedMsi> {
-        let mut state = STATE.lock();
-        match &mut state.backend {
-            Backend::IntelVtd(vtd) => vtd.alloc_hpet_irte(hpet_id, dest_apic_id, vector),
-            Backend::AmdVi(amdvi) => amdvi.alloc_hpet_irte(hpet_id, dest_apic_id, vector),
-            Backend::None => None,
+        let rt = runtime()?;
+        match &rt.units {
+            BackendUnits::IntelVtd { units, .. } => {
+                for unit in units {
+                    if let Some(msg) = unit.lock().alloc_hpet_irte(hpet_id, dest_apic_id, vector) {
+                        return Some(msg);
+                    }
+                }
+                None
+            }
+            BackendUnits::AmdVi { units, .. } => {
+                for unit in units {
+                    if let Some(msg) = unit.lock().alloc_hpet_irte(hpet_id, dest_apic_id, vector) {
+                        return Some(msg);
+                    }
+                }
+                None
+            }
+            BackendUnits::None => None,
+        }
+    }
+
+    /// Live-retarget an active MSI/MSI-X/HPET Interrupt Remapping entry to
+    /// `(dest_apic_id, vector)` and flush the unit's interrupt cache.
+    pub fn set_irte_affinity(
+        handle: IrHandle,
+        dest_apic_id: u32,
+        vector: u8,
+    ) -> Result<(), &'static str> {
+        let rt = runtime().ok_or("iommu not initialized")?;
+        match &rt.units {
+            BackendUnits::IntelVtd { units, .. } => units
+                .get(handle.unit_index as usize)
+                .ok_or("vtd: invalid unit index")?
+                .lock()
+                .set_irte_affinity(handle.index, dest_apic_id, vector),
+            BackendUnits::AmdVi { units, .. } => units
+                .get(handle.unit_index as usize)
+                .ok_or("amdvi: invalid unit index")?
+                .lock()
+                .set_irte_affinity(handle.device_id, handle.index, dest_apic_id, vector),
+            BackendUnits::None => Err("iommu: no backend active"),
+        }
+    }
+
+    /// Live-retarget an IOAPIC pin managed by Interrupt Remapping to `dest_apic_id`.
+    pub fn set_ioapic_affinity(
+        ioapic_id: u8,
+        pin: u8,
+        dest_apic_id: u32,
+    ) -> Result<(), &'static str> {
+        let rt = runtime().ok_or("iommu not initialized")?;
+        match &rt.units {
+            BackendUnits::IntelVtd { units, .. } => {
+                for unit in units {
+                    if unit
+                        .lock()
+                        .set_ioapic_affinity(ioapic_id, pin, dest_apic_id)?
+                    {
+                        return Ok(());
+                    }
+                }
+                Err("vtd: IOAPIC pin not found in any unit")
+            }
+            BackendUnits::AmdVi { units, .. } => {
+                for unit in units {
+                    if unit
+                        .lock()
+                        .set_ioapic_affinity(ioapic_id, pin, dest_apic_id)?
+                    {
+                        return Ok(());
+                    }
+                }
+                Err("amdvi: IOAPIC pin not found in any unit")
+            }
+            BackendUnits::None => Err("iommu: no backend active"),
         }
     }
 
     /// Release a previously allocated PCI MSI Interrupt Remapping entry.
     pub fn free_irte(handle: IrHandle) {
-        let mut state = STATE.lock();
-        match &mut state.backend {
-            Backend::IntelVtd(vtd) => vtd.free_irte(handle),
-            Backend::AmdVi(amdvi) => amdvi.free_irte(handle),
-            Backend::None => {}
+        let Some(rt) = runtime() else {
+            return;
+        };
+        match &rt.units {
+            BackendUnits::IntelVtd { units, .. } => {
+                if let Some(unit) = units.get(handle.unit_index as usize) {
+                    unit.lock().free_irte(handle.index);
+                }
+            }
+            BackendUnits::AmdVi { units, .. } => {
+                if let Some(unit) = units.get(handle.unit_index as usize) {
+                    unit.lock().free_irte(handle.device_id, handle.index);
+                }
+            }
+            BackendUnits::None => {}
         }
     }
 
-    /// Unmap a previously mapped DMA region, invalidate the IOTLB, reclaim
-    /// any now-empty page-table frames, and return the IOVA interval.
+    /// Unmap a previously mapped DMA region, invalidate the hardware IOTLB (and
+    /// Device-TLBs for any PCIe ATS endpoints in the domain), reclaim any
+    /// now-empty page-table frames, and return the IOVA interval.
     pub fn unmap_dma(mapping: DmaMapping) {
+        let Some(rt) = runtime() else {
+            return;
+        };
+        let Some(domain) = rt.domains.iter().find(|d| d.id == mapping.domain_id) else {
+            return;
+        };
         let freed_tables: Vec<PhysFrame> = {
-            let mut state = STATE.lock();
-            let Some(domain_idx) = state.domains.iter().position(|d| d.id == mapping.domain_id)
-            else {
-                return;
-            };
-            let unit_index = state.domains[domain_idx].unit_index;
-            let freed = match &mut state.domains[domain_idx].table {
+            let mut inner = domain.inner.lock();
+            let freed = match &mut inner.table {
                 DomainTable::Vtd(slpt) => slpt.unmap_pages(mapping.iova, mapping.pages),
                 DomainTable::AmdVi(pt) => pt.unmap_pages(mapping.iova, mapping.pages),
                 DomainTable::Passthrough => Vec::new(),
             };
 
-            // Invalidate hardware IOTLB BEFORE releasing empty page-table frames
-            // or handing back the IOVA range.
-            match &mut state.backend {
-                Backend::IntelVtd(vtd) => {
-                    if let Err(error) = vtd.units[unit_index].invalidate_iotlb_pages(
-                        mapping.domain_id,
-                        mapping.iova,
-                        mapping.pages,
-                    ) {
+            // Invalidate hardware IOTLB (and Device-TLB for ATS endpoints)
+            // BEFORE returning the IOVA interval or releasing empty table frames.
+            let mut ats_flushed = 0u64;
+            match &rt.units {
+                BackendUnits::IntelVtd { units, .. } => {
+                    let mut unit = units[domain.unit_index].lock();
+                    let iotlb_res =
+                        unit.invalidate_iotlb_pages(mapping.domain_id, mapping.iova, mapping.pages);
+                    let dev_tlb_res = if !domain.ats_rids.is_empty() {
+                        unit.invalidate_dev_tlb(&domain.ats_rids, mapping.iova, mapping.pages)
+                    } else {
+                        Ok(0)
+                    };
+                    drop(unit);
+                    if let Err(error) = iotlb_res {
                         crate::kerror!("iommu: vtd invalidate failed: {}", error);
                     }
-                }
-                Backend::AmdVi(amdvi) => {
-                    if let Err(error) = amdvi.units[unit_index].invalidate_pages(
-                        mapping.domain_id,
-                        mapping.iova,
-                        mapping.pages,
-                    ) {
-                        crate::kerror!("iommu: amdvi invalidate failed: {}", error);
+                    match dev_tlb_res {
+                        Ok(n) => ats_flushed = n,
+                        Err(error) => {
+                            crate::kerror!("iommu: vtd dev-tlb invalidate failed: {}", error);
+                        }
                     }
                 }
-                Backend::None => {}
+                BackendUnits::AmdVi { units, .. } => {
+                    let mut unit = units[domain.unit_index].lock();
+                    let iotlb_res =
+                        unit.invalidate_pages(mapping.domain_id, mapping.iova, mapping.pages);
+                    let dev_tlb_res = if !domain.ats_rids.is_empty() {
+                        unit.invalidate_dev_tlb(&domain.ats_rids, mapping.iova, mapping.pages)
+                    } else {
+                        Ok(0)
+                    };
+                    drop(unit);
+                    if let Err(error) = iotlb_res {
+                        crate::kerror!("iommu: amdvi invalidate failed: {}", error);
+                    }
+                    match dev_tlb_res {
+                        Ok(n) => ats_flushed = n,
+                        Err(error) => {
+                            crate::kerror!("iommu: amdvi dev-tlb invalidate failed: {}", error);
+                        }
+                    }
+                }
+                BackendUnits::None => {}
+            }
+            if ats_flushed > 0 {
+                rt.ats_invalidations
+                    .fetch_add(ats_flushed, Ordering::Relaxed);
             }
 
-            if let Some(allocator) = state.domains[domain_idx].iova.as_mut() {
+            if let Some(allocator) = inner.iova.as_mut() {
                 allocator.free(mapping.iova, mapping.pages);
             }
             freed
         };
 
-        // Release pruned page-table frames outside the IOMMU lock.
+        // Release pruned page-table frames outside all IOMMU locks.
         for frame in freed_tables {
             frame::release_contiguous(frame, AllocationOrder::ZERO);
         }
     }
 
     pub fn backend() -> BackendKind {
-        STATE.lock().backend_kind()
+        runtime().map_or(BackendKind::None, |rt| rt.backend_kind)
     }
 
     pub fn mode() -> IommuMode {
-        STATE.lock().mode
+        runtime().map_or(IommuMode::Strict, |rt| rt.mode)
     }
 
     pub fn is_active() -> bool {
-        let state = STATE.lock();
-        state.backend_kind() != BackendKind::None && state.mode != IommuMode::Off
+        runtime()
+            .is_some_and(|rt| rt.backend_kind != BackendKind::None && rt.mode != IommuMode::Off)
     }
 
     pub fn queued_invalidation_enabled() -> bool {
-        let state = STATE.lock();
-        match &state.backend {
-            Backend::IntelVtd(vtd) => vtd.qi_enabled(),
-            Backend::AmdVi(_) | Backend::None => false,
-        }
+        runtime().is_some_and(|rt| rt.qi_enabled)
     }
 
     pub fn intremap_enabled() -> bool {
-        let state = STATE.lock();
-        match &state.backend {
-            Backend::IntelVtd(vtd) => vtd.ir_enabled(),
-            Backend::AmdVi(amdvi) => amdvi.ir_enabled(),
-            Backend::None => false,
-        }
+        runtime().is_some_and(|rt| rt.ir_enabled)
     }
 
     pub fn x2apic_enabled() -> bool {
-        let state = STATE.lock();
-        match &state.backend {
-            Backend::IntelVtd(vtd) => vtd.x2apic_enabled(),
-            Backend::AmdVi(amdvi) => amdvi.x2apic_enabled(),
-            Backend::None => false,
-        }
+        runtime().is_some_and(|rt| rt.x2apic_enabled && interrupt_controller::x2apic_enabled())
     }
 
     pub fn irte_count() -> usize {
-        let state = STATE.lock();
-        match &state.backend {
-            Backend::IntelVtd(vtd) => vtd.irte_count(),
-            Backend::AmdVi(amdvi) => amdvi.irte_count(),
-            Backend::None => 0,
+        let Some(rt) = runtime() else {
+            return 0;
+        };
+        match &rt.units {
+            BackendUnits::IntelVtd { units, .. } => {
+                units.iter().map(|u| u.lock().irte_count()).sum()
+            }
+            BackendUnits::AmdVi { units, .. } => units.iter().map(|u| u.lock().irte_count()).sum(),
+            BackendUnits::None => 0,
         }
     }
 
     pub fn hpet_count() -> usize {
-        let state = STATE.lock();
-        match &state.backend {
-            Backend::IntelVtd(vtd) => vtd.hpet_count(),
-            Backend::AmdVi(amdvi) => amdvi.hpet_count(),
-            Backend::None => 0,
-        }
+        runtime().map_or(0, |rt| rt.hpet_count)
+    }
+
+    pub fn ats_device_count() -> usize {
+        runtime().map_or(0, |rt| rt.ats_devices)
+    }
+
+    pub fn ats_invalidation_count() -> u64 {
+        runtime().map_or(0, |rt| rt.ats_invalidations.load(Ordering::Relaxed))
     }
 
     pub fn mapped_2m_pages() -> usize {
-        let state = STATE.lock();
-        state
-            .domains
+        let Some(rt) = runtime() else {
+            return 0;
+        };
+        rt.domains
             .iter()
-            .map(|d| d.table.mapped_2m_pages())
+            .map(|d| d.inner.lock().table.mapped_2m_pages())
             .sum()
     }
 
     pub fn mapped_1g_pages() -> usize {
-        let state = STATE.lock();
-        state
-            .domains
+        let Some(rt) = runtime() else {
+            return 0;
+        };
+        rt.domains
             .iter()
-            .map(|d| d.table.mapped_1g_pages())
+            .map(|d| d.inner.lock().table.mapped_1g_pages())
             .sum()
     }
 
@@ -842,135 +1110,169 @@ mod kernel {
 
     /// Boot banner summary string, or `None` if no IOMMU hardware is active.
     pub fn summary() -> Option<String> {
-        let state = STATE.lock();
-        match &state.backend {
-            Backend::None => None,
-            Backend::IntelVtd(vtd) => Some(alloc::format!(
-                "Intel VT-d ({}, qi={}, ir={}, x2apic={}, {} unit(s), {}-bit AW, {} domains)",
-                state.mode.as_str(),
-                if vtd.qi_enabled() { "on" } else { "off" },
-                if vtd.ir_enabled() { "on" } else { "off" },
-                if vtd.x2apic_enabled() { "on" } else { "off" },
-                vtd.units.len(),
-                vtd.units[0].aw.bits(),
-                state.domains.len()
+        let rt = runtime()?;
+        match &rt.units {
+            BackendUnits::None => None,
+            BackendUnits::IntelVtd { units, aw_bits, .. } => Some(alloc::format!(
+                "Intel VT-d ({}, qi={}, ir={}, x2apic={}, ats={}, {} unit(s), {}-bit AW, {} domains)",
+                rt.mode.as_str(),
+                if rt.qi_enabled { "on" } else { "off" },
+                if rt.ir_enabled { "on" } else { "off" },
+                if x2apic_enabled() { "on" } else { "off" },
+                rt.ats_devices,
+                units.len(),
+                aw_bits,
+                rt.domains.len()
             )),
-            Backend::AmdVi(amdvi) => Some(alloc::format!(
-                "AMD-Vi ({}, ir={}, x2apic={}, {} unit(s), 48-bit AW, {} domains)",
-                state.mode.as_str(),
-                if amdvi.ir_enabled() { "on" } else { "off" },
-                if amdvi.x2apic_enabled() { "on" } else { "off" },
-                amdvi.units.len(),
-                state.domains.len()
+            BackendUnits::AmdVi { units, .. } => Some(alloc::format!(
+                "AMD-Vi ({}, ir={}, x2apic={}, ats={}, {} unit(s), 48-bit AW, {} domains)",
+                rt.mode.as_str(),
+                if rt.ir_enabled { "on" } else { "off" },
+                if x2apic_enabled() { "on" } else { "off" },
+                rt.ats_devices,
+                units.len(),
+                rt.domains.len()
             )),
         }
     }
 
-    /// `/proc/iommu`: backend, policy mode, QI/IR/x2APIC state, hardware units, domains, and faults.
+    /// `/proc/iommu`: backend, policy mode, QI/IR/x2APIC/ATS state, hardware units, domains, and faults.
     #[cfg(feature = "procfs")]
     pub fn proc_text() -> Vec<u8> {
         poll_faults();
         let mut text = String::new();
-        let state = STATE.lock();
-        let qi = match &state.backend {
-            Backend::IntelVtd(vtd) => vtd.qi_enabled(),
-            _ => false,
+        let Some(rt) = runtime() else {
+            let _ = writeln!(text, "backend: none");
+            let _ = writeln!(text, "mode: strict");
+            return text.into_bytes();
         };
-        let (ir, x2apic, irtes, hpets) = match &state.backend {
-            Backend::IntelVtd(vtd) => (
-                vtd.ir_enabled(),
-                vtd.x2apic_enabled(),
-                vtd.irte_count(),
-                vtd.hpet_count(),
-            ),
-            Backend::AmdVi(amdvi) => (
-                amdvi.ir_enabled(),
-                amdvi.x2apic_enabled(),
-                amdvi.irte_count(),
-                amdvi.hpet_count(),
-            ),
-            Backend::None => (false, false, 0, 0),
-        };
-        let huge_2m: usize = state
-            .domains
-            .iter()
-            .map(|d| d.table.mapped_2m_pages())
-            .sum();
-        let huge_1g: usize = state
-            .domains
-            .iter()
-            .map(|d| d.table.mapped_1g_pages())
-            .sum();
 
-        let _ = writeln!(text, "backend: {}", state.backend_kind().as_str());
-        let _ = writeln!(text, "mode: {}", state.mode.as_str());
+        let irtes = irte_count();
+        let huge_2m = mapped_2m_pages();
+        let huge_1g = mapped_1g_pages();
+
+        let _ = writeln!(text, "backend: {}", rt.backend_kind.as_str());
+        let _ = writeln!(text, "mode: {}", rt.mode.as_str());
         let _ = writeln!(
             text,
             "queued_invalidation: {}",
-            if qi { "on" } else { "off" }
+            if rt.qi_enabled { "on" } else { "off" }
         );
-        let _ = writeln!(text, "intremap: {}", if ir { "on" } else { "off" });
-        let _ = writeln!(text, "x2apic: {}", if x2apic { "on" } else { "off" });
+        let _ = writeln!(
+            text,
+            "intremap: {}",
+            if rt.ir_enabled { "on" } else { "off" }
+        );
+        let _ = writeln!(
+            text,
+            "x2apic: {}",
+            if x2apic_enabled() { "on" } else { "off" }
+        );
         let _ = writeln!(text, "irtes: {}", irtes);
-        let _ = writeln!(text, "hpets: {}", hpets);
+        let _ = writeln!(text, "hpets: {}", rt.hpet_count);
+        let _ = writeln!(text, "ats_devices: {}", rt.ats_devices);
+        let _ = writeln!(text, "ats_invalidations: {}", ats_invalidation_count());
         let _ = writeln!(text, "mapped_2m_pages: {}", huge_2m);
         let _ = writeln!(text, "mapped_1g_pages: {}", huge_1g);
         let _ = writeln!(text, "faults: {}", fault_count());
 
-        match &state.backend {
-            Backend::None => {}
-            Backend::IntelVtd(vtd) => {
-                for unit in &vtd.units {
+        // Copy small unit snapshots out of each leaf `UnitLock` before
+        // formatting into `String` so `UnitLock` never calls into `Heap`.
+        match &rt.units {
+            BackendUnits::None => {}
+            BackendUnits::IntelVtd { units, .. } => {
+                for unit_lock in units {
+                    let snap = {
+                        let u = unit_lock.lock();
+                        (
+                            u.index,
+                            u.register_base,
+                            u.segment,
+                            u.aw.bits(),
+                            u.caps.coherent(),
+                            u.caps.caching_mode(),
+                            u.caps.pass_through(),
+                            u.caps.device_iotlb(),
+                            u.qi_enabled(),
+                            u.ir_enabled(),
+                            u.x2apic_enabled(),
+                            u.caps.supports_2m_pages(),
+                            u.caps.supports_1g_pages(),
+                            u.fault_vector,
+                        )
+                    };
                     let _ = writeln!(
                         text,
-                        "unit {}: intel-vtd base={:#x} seg={} aw={}bit coherent={} cm={} pt={} qi={} ir={} x2apic={} 2m={} 1g={} irq={:?}",
-                        unit.index,
-                        unit.register_base,
-                        unit.segment,
-                        unit.aw.bits(),
-                        unit.caps.coherent(),
-                        unit.caps.caching_mode(),
-                        unit.caps.pass_through(),
-                        unit.qi_enabled(),
-                        unit.ir_enabled(),
-                        unit.x2apic_enabled(),
-                        unit.caps.supports_2m_pages(),
-                        unit.caps.supports_1g_pages(),
-                        unit.fault_vector
+                        "unit {}: intel-vtd base={:#x} seg={} aw={}bit coherent={} cm={} pt={} di={} qi={} ir={} x2apic={} 2m={} 1g={} irq={:?}",
+                        snap.0,
+                        snap.1,
+                        snap.2,
+                        snap.3,
+                        snap.4,
+                        snap.5,
+                        snap.6,
+                        snap.7,
+                        snap.8,
+                        snap.9,
+                        snap.10,
+                        snap.11,
+                        snap.12,
+                        snap.13
                     );
                 }
             }
-            Backend::AmdVi(amdvi) => {
-                for unit in &amdvi.units {
+            BackendUnits::AmdVi { units, .. } => {
+                for unit_lock in units {
+                    let snap = {
+                        let u = unit_lock.lock();
+                        (
+                            u.index,
+                            u.ivhd.iommu_base,
+                            u.ivhd.segment,
+                            u.ivhd.device_id,
+                            u.efr,
+                            u.iotlb_supported(),
+                            u.ir_enabled,
+                            u.x2apic_mode,
+                            u.event_vector,
+                        )
+                    };
                     let _ = writeln!(
                         text,
-                        "unit {}: amd-vi base={:#x} seg={} dev={} aw=48bit efr={:#x} ir={} x2apic={} irq={:?}",
-                        unit.index,
-                        unit.ivhd.iommu_base,
-                        unit.ivhd.segment,
-                        Address::from_requester_id_in_segment(
-                            unit.ivhd.segment,
-                            unit.ivhd.device_id
-                        ),
-                        unit.efr,
-                        unit.ir_enabled,
-                        unit.x2apic_mode,
-                        unit.event_vector
+                        "unit {}: amd-vi base={:#x} seg={} dev={} aw=48bit efr={:#x} iotlb={} ir={} x2apic={} irq={:?}",
+                        snap.0,
+                        snap.1,
+                        snap.2,
+                        Address::from_requester_id_in_segment(snap.2, snap.3),
+                        snap.4,
+                        snap.5,
+                        snap.6,
+                        snap.7,
+                        snap.8
                     );
                 }
             }
         }
 
-        for domain in &state.domains {
+        for domain in &rt.domains {
+            let (pages, pages_2m, pages_1g) = {
+                let inner = domain.inner.lock();
+                (
+                    inner.table.mapped_pages(),
+                    inner.table.mapped_2m_pages(),
+                    inner.table.mapped_1g_pages(),
+                )
+            };
             let _ = write!(
                 text,
-                "domain {}: seg={} unit={} pages={} pages_2m={} pages_1g={} reserved={} devs=",
+                "domain {}: seg={} unit={} pages={} pages_2m={} pages_1g={} ats={} reserved={} devs=",
                 domain.id,
                 domain.segment,
                 domain.unit_index,
-                domain.table.mapped_pages(),
-                domain.table.mapped_2m_pages(),
-                domain.table.mapped_1g_pages(),
+                pages,
+                pages_2m,
+                pages_1g,
+                domain.ats_rids.len(),
                 domain.reserved_regions
             );
             for (i, member) in domain.members.iter().enumerate() {
@@ -995,7 +1297,6 @@ mod kernel {
             }
             text.push('\n');
         }
-        drop(state);
 
         let faults = recent_faults();
         for fault in faults {

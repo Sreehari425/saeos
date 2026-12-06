@@ -188,6 +188,11 @@ impl VtdCaps {
         self.ecap & (1 << 1) != 0
     }
 
+    /// Device-TLB (PCIe ATS) supported (`ECAP.DI`, bit 2).
+    pub const fn device_iotlb(self) -> bool {
+        self.ecap & (1 << 2) != 0
+    }
+
     /// Interrupt Remapping supported (`ECAP.IR`, bit 3).
     pub const fn ir(self) -> bool {
         self.ecap & (1 << 3) != 0
@@ -287,6 +292,15 @@ impl ContextEntry {
     /// Translation Type `0b00`: untranslated requests translated via `slpt_phys`.
     pub const fn translated(slpt_phys: u64, domain_id: u16, aw: AddressWidth) -> Self {
         let low = (slpt_phys & 0x000f_ffff_ffff_f000) | 1;
+        let high = ((domain_id as u64) << 8) | aw.context_aw();
+        Self { low, high }
+    }
+
+    /// Translation Type `0b01`: untranslated requests translated via `slpt_phys`
+    /// AND PCIe ATS Translation Requests / Translated Requests allowed
+    /// (requires `ECAP.DI == 1` and Queued Invalidation).
+    pub const fn translated_ats(slpt_phys: u64, domain_id: u16, aw: AddressWidth) -> Self {
+        let low = (slpt_phys & 0x000f_ffff_ffff_f000) | (0b01 << 2) | 1;
         let high = ((domain_id as u64) << 8) | aw.context_aw();
         Self { low, high }
     }
@@ -435,6 +449,7 @@ pub struct QiDescriptor {
 impl QiDescriptor {
     pub const TYPE_CONTEXT: u64 = 0x01;
     pub const TYPE_IOTLB: u64 = 0x02;
+    pub const TYPE_DEV_TLB: u64 = 0x03;
     pub const TYPE_IEC: u64 = 0x04;
     pub const TYPE_WAIT: u64 = 0x05;
 
@@ -443,6 +458,7 @@ impl QiDescriptor {
     const GRAN_PAGE_OR_DEV: u64 = 0b11 << 4;
     const IOTLB_DW: u64 = 1 << 6;
     const IOTLB_DR: u64 = 1 << 7;
+    const DEV_TLB_SIZE: u64 = 1 << 11;
     const WAIT_SW: u64 = 1 << 5;
     const WAIT_FN: u64 = 1 << 6;
 
@@ -497,6 +513,37 @@ impl QiDescriptor {
                 | Self::IOTLB_DR
                 | ((domain_id as u64) << 16),
             high: (iova & !0xfff) | ((am as u64) & 0x3f),
+        }
+    }
+
+    /// Device-TLB (PCIe ATS) invalidation for one 4 KiB page (`S = 0`) on
+    /// endpoint `source_id` (`mip` = 5-bit `MAX_INVS_PEND`, `0` means 32).
+    pub const fn dev_tlb_page(source_id: u16, mip: u8, iova: u64) -> Self {
+        Self {
+            low: Self::TYPE_DEV_TLB | (((mip as u64) & 0x1f) << 16) | ((source_id as u64) << 32),
+            high: iova & !0xfff,
+        }
+    }
+
+    /// Device-TLB (PCIe ATS) invalidation for a naturally-aligned power-of-two
+    /// span `size_bytes >= 4096` using VT-d `S = 1` lowest-zero-bit encoding.
+    pub const fn dev_tlb_sized(source_id: u16, mip: u8, iova: u64, size_bytes: u64) -> Self {
+        if size_bytes <= 4096 {
+            return Self::dev_tlb_page(source_id, mip, iova);
+        }
+        let encoded = (iova & !(size_bytes - 1)) | ((size_bytes >> 1) - 0x1000);
+        Self {
+            low: Self::TYPE_DEV_TLB | (((mip as u64) & 0x1f) << 16) | ((source_id as u64) << 32),
+            high: (encoded & !0xfff) | Self::DEV_TLB_SIZE,
+        }
+    }
+
+    /// Full Device-TLB invalidation for endpoint `source_id`
+    /// (`Address = 0x7FFF_FFFF_FFFF_F000`, `S = 1`).
+    pub const fn dev_tlb_all(source_id: u16, mip: u8) -> Self {
+        Self {
+            low: Self::TYPE_DEV_TLB | (((mip as u64) & 0x1f) << 16) | ((source_id as u64) << 32),
+            high: 0x7fff_ffff_ffff_f000 | Self::DEV_TLB_SIZE,
         }
     }
 

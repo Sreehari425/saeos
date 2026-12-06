@@ -14,6 +14,7 @@
 //! legacy INTx would need ACPI `_PRT` routing. MSI-X and PCIe extended
 //! configuration space (ECAM) come later.
 
+pub mod ats;
 pub mod config;
 pub mod device;
 pub mod mcfg;
@@ -23,6 +24,7 @@ pub mod scan;
 
 #[cfg(not(host_model))]
 mod kernel {
+    use super::ats::{self, AtsCapability};
     use super::config::{
         Address, CAPABILITY_MSI, CAPABILITY_MSIX, COMMAND, COMMAND_BUS_MASTER, COMMAND_IO,
         COMMAND_MEMORY, ConfigSpace, EcamConfig,
@@ -284,6 +286,34 @@ mod kernel {
                 false
             }
         }
+
+        /// Retarget this active MSI to online logical CPU `cpu_index`.
+        ///
+        /// When routed through an IOMMU IRTE, updates the IRTE and flushes the
+        /// interrupt cache in place (supporting 32-bit x2APIC destinations);
+        /// otherwise reprograms the device's physical MSI message address.
+        pub fn set_affinity(&mut self, cpu_index: usize) -> Result<(), &'static str> {
+            let destination = interrupt_controller::msi_destination_for_cpu(cpu_index)
+                .ok_or("target CPU not online or not in APIC mode")?;
+            #[cfg(feature = "iommu")]
+            if let Some(handle) = self.ir_handle {
+                crate::arch::x86_64::iommu::set_irte_affinity(handle, destination, self.vector)?;
+                vectors::set_target_cpu(self.vector, cpu_index);
+                return Ok(());
+            }
+            if destination > u32::from(u8::MAX) {
+                return Err("APIC ID exceeds 8-bit physical MSI destination without IR");
+            }
+            msi::program(
+                &CONFIG,
+                self.address,
+                &self.capability,
+                destination as u8,
+                self.vector,
+            );
+            vectors::set_target_cpu(self.vector, cpu_index);
+            Ok(())
+        }
     }
 
     impl Drop for Msi {
@@ -307,7 +337,17 @@ mod kernel {
         owner: &'static str,
         handler: vectors::Handler,
     ) -> Result<Msi, MsiError> {
-        enable_msi_inner(device, owner, handler, true)
+        enable_msi_inner(device, owner, handler, 0, true)
+    }
+
+    /// Like [`enable_msi`], targeting online logical CPU `cpu_index`.
+    pub fn enable_msi_on_cpu(
+        device: &PciDevice,
+        owner: &'static str,
+        handler: vectors::Handler,
+        cpu_index: usize,
+    ) -> Result<Msi, MsiError> {
+        enable_msi_inner(device, owner, handler, cpu_index, true)
     }
 
     /// Same as [`enable_msi`], but always programs a direct physical-format MSI
@@ -317,21 +357,24 @@ mod kernel {
         owner: &'static str,
         handler: vectors::Handler,
     ) -> Result<Msi, MsiError> {
-        enable_msi_inner(device, owner, handler, false)
+        enable_msi_inner(device, owner, handler, 0, false)
     }
 
     fn enable_msi_inner(
         device: &PciDevice,
         owner: &'static str,
         handler: vectors::Handler,
+        cpu_index: usize,
         allow_remap: bool,
     ) -> Result<Msi, MsiError> {
         let offset = device
             .has_capability(CAPABILITY_MSI)
             .ok_or(MsiError::NoCapability)?;
-        let destination = interrupt_controller::msi_destination().ok_or(MsiError::NotApicMode)?;
+        let destination = interrupt_controller::msi_destination_for_cpu(cpu_index)
+            .ok_or(MsiError::NotApicMode)?;
         let capability = MsiCapability::read(&CONFIG, device.address, offset);
         let vector = vectors::allocate(owner, handler).ok_or(MsiError::NoFreeVector)?;
+        vectors::set_target_cpu(vector, cpu_index);
 
         #[cfg(feature = "iommu")]
         let ir_handle = if allow_remap {
@@ -451,6 +494,32 @@ mod kernel {
             }
             Some(msix::read_entry(self.table_virt, index as u16))
         }
+
+        /// Retarget MSI-X table entry `index` to online logical CPU `cpu_index`.
+        pub fn set_affinity(&mut self, index: usize, cpu_index: usize) -> Result<(), &'static str> {
+            let vector = *self.vectors.get(index).ok_or("MSI-X index out of range")?;
+            let destination = interrupt_controller::msi_destination_for_cpu(cpu_index)
+                .ok_or("target CPU not online or not in APIC mode")?;
+            #[cfg(feature = "iommu")]
+            if let Some(Some(handle)) = self.ir_handles.get(index).copied() {
+                crate::arch::x86_64::iommu::set_irte_affinity(handle, destination, vector)?;
+                vectors::set_target_cpu(vector, cpu_index);
+                return Ok(());
+            }
+            if destination > u32::from(u8::MAX) {
+                return Err("APIC ID exceeds 8-bit physical MSI-X destination without IR");
+            }
+            msix::write_entry(
+                self.table_virt,
+                index as u16,
+                msi::message_address(destination as u8),
+                0,
+                u32::from(vector),
+                false,
+            );
+            vectors::set_target_cpu(vector, cpu_index);
+            Ok(())
+        }
     }
 
     impl Drop for Msix {
@@ -476,13 +545,32 @@ mod kernel {
         device: &PciDevice,
         handlers: &[(&'static str, vectors::Handler)],
     ) -> Result<Msix, MsiError> {
+        let with_cpu: Vec<(&'static str, vectors::Handler, usize)> = handlers
+            .iter()
+            .map(|&(owner, handler)| (owner, handler, 0usize))
+            .collect();
+        enable_msix_with_affinity(device, &with_cpu)
+    }
+
+    /// Configure multi-vector MSI-X on `device`, routing each `(owner, handler,
+    /// cpu_index)` tuple to its requested online logical CPU.
+    pub fn enable_msix_with_affinity(
+        device: &PciDevice,
+        handlers: &[(&'static str, vectors::Handler, usize)],
+    ) -> Result<Msix, MsiError> {
         if handlers.is_empty() {
             return Err(MsiError::NoCapability);
         }
         let offset = device
             .has_capability(CAPABILITY_MSIX)
             .ok_or(MsiError::NoCapability)?;
-        let destination = interrupt_controller::msi_destination().ok_or(MsiError::NotApicMode)?;
+        // Validate every target CPU is online and in APIC mode up front.
+        let mut destinations = Vec::with_capacity(handlers.len());
+        for &(_, _, cpu_index) in handlers {
+            let dest = interrupt_controller::msi_destination_for_cpu(cpu_index)
+                .ok_or(MsiError::NotApicMode)?;
+            destinations.push(dest);
+        }
         let capability = MsixCapability::read(&CONFIG, device.address, offset);
         if handlers.len() > usize::from(capability.table_size) {
             return Err(MsiError::NoFreeVector);
@@ -524,7 +612,8 @@ mod kernel {
         #[cfg(feature = "iommu")]
         let mut ir_handles = Vec::with_capacity(handlers.len());
 
-        for (index, &(owner, handler)) in handlers.iter().enumerate() {
+        for (index, &(owner, handler, cpu_index)) in handlers.iter().enumerate() {
+            let destination = destinations[index];
             let Some(vector) = vectors::allocate(owner, handler) else {
                 msix::set_control(&CONFIG, device.address, &capability, false, true);
                 #[cfg(feature = "iommu")]
@@ -536,6 +625,7 @@ mod kernel {
                 }
                 return Err(MsiError::NoFreeVector);
             };
+            vectors::set_target_cpu(vector, cpu_index);
             allocated_vectors.push(vector);
 
             #[cfg(feature = "iommu")]
@@ -587,6 +677,29 @@ mod kernel {
         })
     }
 
+    /// Discover the PCIe ATS extended capability (`0x000F`) on `address`, if ECAM
+    /// and ATS are present.
+    pub fn ats_capability(address: Address) -> Option<AtsCapability> {
+        AtsCapability::find(&CONFIG, address)
+    }
+
+    /// Enable PCIe ATS (Device-TLB, `STU = 0` = 4 KiB) on `address`.
+    pub fn enable_ats(address: Address) -> Option<AtsCapability> {
+        let cap = AtsCapability::find(&CONFIG, address)?;
+        ats::set_enabled(&CONFIG, address, &cap, true, 0).then_some(cap)
+    }
+
+    /// Disable PCIe ATS on `address`.
+    pub fn disable_ats(address: Address) -> bool {
+        AtsCapability::find(&CONFIG, address)
+            .is_some_and(|cap| ats::set_enabled(&CONFIG, address, &cap, false, 0))
+    }
+
+    /// Whether PCIe ATS is currently enabled on `address`.
+    pub fn ats_enabled(address: Address) -> bool {
+        AtsCapability::find(&CONFIG, address).is_some_and(|cap| cap.is_enabled(&CONFIG, address))
+    }
+
     /// Whether MSI-X is enabled on `device`.
     pub fn msix_enabled(device: &PciDevice) -> bool {
         device
@@ -622,6 +735,13 @@ mod kernel {
                     " msix on"
                 } else {
                     " msix"
+                });
+            }
+            if let Some(cap) = ats_capability(device.address) {
+                text.push_str(if cap.is_enabled(&CONFIG, device.address) {
+                    " ats on"
+                } else {
+                    " ats"
                 });
             }
             text.push('\n');

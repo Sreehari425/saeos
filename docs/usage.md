@@ -146,9 +146,15 @@ faults from the shell with `cat /proc/iommu`. Override the runtime policy with
 - `saeos.iommu=off` (or `disabled`): skip IOMMU initialization completely.
 - `saeos.iommu.intremap=on|off` (default `on`): enable or disable Interrupt
   Remapping independently of DMA remapping.
+- `saeos.iommu.ats=on|off` (default `on`): enable or disable PCIe Address
+  Translation Services (Device-TLB) for ATS-capable endpoints when the IOMMU
+  advertises `ECAP.DI` (VT-d) or `IVHD.IotlbSup` (AMD-Vi).
 - `saeos.x2apic=on|off` (default `on`): enable or disable x2APIC Local APIC MSR
   mode + x2APIC Interrupt Remapping (requires `intremap=on` and IOMMU EIM / XT
   support).
+
+Check per-CPU interrupt delivery counts and target CPU affinity with
+`cat /proc/interrupts`.
 
 Run `make iommu-test` to execute the automated BIOS and UEFI tests covering
 Intel VT-d (QI + IR + x2APIC EIM + SID spoofing protection), AMD-Vi (IR +

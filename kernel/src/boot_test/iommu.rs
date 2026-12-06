@@ -18,16 +18,19 @@
 #[cfg(feature = "iommu")]
 mod test {
     use crate::arch::x86_64::iommu::{self, BackendKind, IommuMode, vtd_tables};
-    use crate::arch::x86_64::{interrupt_controller, vectors};
+    use crate::arch::x86_64::{interrupt_controller, percpu, vectors};
     use crate::boot_test::{read_file, user};
-    use crate::drivers::pci::{self, Enable, MappedBar, device::PciDevice};
+    use crate::drivers::pci::{self, Enable, MappedBar, config::Address, device::PciDevice};
     use crate::mm::dma::{DmaAccess, DmaBuffer, DmaConstraints, StreamingDma};
     use crate::mm::frame::{self, AllocationConstraints, AllocationOrder, PhysAddr};
     use crate::mm::paging::phys_to_virt;
+    use crate::sync::IrqSpinMutex;
+    use crate::task::ExitStatus;
     use crate::{scheduler, serial_println, time};
     use alloc::vec;
+    use alloc::vec::Vec;
     use core::ptr::{read_volatile, write_volatile};
-    use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
     const INTERRUPT_STATUS: u64 = 0x24;
     const INTERRUPT_RAISE: u64 = 0x60;
@@ -49,10 +52,18 @@ mod test {
 
     static IR_TEST_BASE: AtomicU64 = AtomicU64::new(0);
     static IR_TEST_HITS: AtomicUsize = AtomicUsize::new(0);
+    static IR_LAST_CPU: AtomicUsize = AtomicUsize::new(usize::MAX);
     static IR_SPOOF_HITS: AtomicUsize = AtomicUsize::new(0);
     static MSIX_E1000E_BASE: AtomicU64 = AtomicU64::new(0);
     static MSIX_HITS_0: AtomicUsize = AtomicUsize::new(0);
     static MSIX_HITS_1: AtomicUsize = AtomicUsize::new(0);
+    static MSIX_LAST_CPU_0: AtomicUsize = AtomicUsize::new(usize::MAX);
+    static MSIX_LAST_CPU_1: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+    static SMP_IOMMU_DEVS: IrqSpinMutex<Vec<Address>> = IrqSpinMutex::new(Vec::new());
+    static SMP_IOMMU_NEXT_ID: AtomicUsize = AtomicUsize::new(0);
+    static SMP_IOMMU_DONE: AtomicUsize = AtomicUsize::new(0);
+    static SMP_IOMMU_FAILED: AtomicBool = AtomicBool::new(false);
 
     fn ir_test_irq(_vector: u8) {
         let base = IR_TEST_BASE.load(Ordering::Relaxed);
@@ -60,6 +71,7 @@ mod test {
             let status = unsafe { read_volatile((base + INTERRUPT_STATUS) as *const u32) };
             unsafe { write_volatile((base + INTERRUPT_ACKNOWLEDGE) as *mut u32, status) };
         }
+        IR_LAST_CPU.store(percpu::cpu_index(), Ordering::Release);
         IR_TEST_HITS.fetch_add(1, Ordering::Release);
     }
 
@@ -78,6 +90,7 @@ mod test {
             // Read ICR (`0xC0`) to clear latched interrupt causes.
             let _ = unsafe { read_volatile((base + 0x00c0) as *const u32) };
         }
+        MSIX_LAST_CPU_0.store(percpu::cpu_index(), Ordering::Release);
         MSIX_HITS_0.fetch_add(1, Ordering::Release);
     }
 
@@ -86,6 +99,7 @@ mod test {
         if base != 0 {
             let _ = unsafe { read_volatile((base + 0x00c0) as *const u32) };
         }
+        MSIX_LAST_CPU_1.store(percpu::cpu_index(), Ordering::Release);
         MSIX_HITS_1.fetch_add(1, Ordering::Release);
     }
 
@@ -146,6 +160,7 @@ mod test {
         let wanted = params.get("saeos.test.iommu");
         let wanted_ir = params.get("saeos.test.iommu.intremap");
         let wanted_x2apic = params.get("saeos.test.iommu.x2apic");
+        let wanted_ats = params.get("saeos.test.iommu.ats");
         let test_1g = params.get("saeos.test.iommu.1g") == Some("on");
         let backend = iommu::backend();
         let mode = iommu::mode();
@@ -159,6 +174,8 @@ mod test {
             && proc_text.contains("mode: ")
             && proc_text.contains("intremap: ")
             && proc_text.contains("x2apic: ")
+            && proc_text.contains("ats_devices: ")
+            && proc_text.contains("ats_invalidations: ")
             && proc_text.contains("mapped_1g_pages: ");
 
         // Verify expected backend/mode when explicitly requested via cmdline.
@@ -308,6 +325,7 @@ mod test {
             true
         };
         let msix_ok = exercise_msix(ir_active);
+        let smp_affinity_ok = exercise_smp_irq_affinity(base, &edu, ir_active);
 
         // Warm up one scatter-gather vmap page so any persistent PML4-384 page
         // table allocated on first use is settled before measuring reclamation.
@@ -328,15 +346,23 @@ mod test {
         };
         let scatter_ok = exercise_scatter_gather(base, edu.address);
         let streaming_ok = exercise_streaming_dma(base, edu.address);
+        let ats_ok = exercise_ats(wanted_ats);
         let frames_after = user::settled_free_frames();
 
+        // Run multi-core concurrent per-domain DMA + live affinity rotation
+        // stress after the single-CPU frame check (so worker task Vec growth
+        // does not perturb `frames_before == frames_after`).
+        let smp_stress_ok = exercise_smp_iommu_stress(base, &edu, ir_active);
+
         serial_println!(
-            "boot-test: iommu backend={} mode={} qi={} ir={} x2apic={} ecam={} hpets={} irtes={} faults={} frames {} -> {}",
+            "boot-test: iommu backend={} mode={} qi={} ir={} x2apic={} ats={} ats_inv={} ecam={} hpets={} irtes={} faults={} frames {} -> {}",
             backend.as_str(),
             mode.as_str(),
             qi_active,
             ir_active,
             x2apic_active,
+            iommu::ats_device_count(),
+            iommu::ats_invalidation_count(),
             pci::ecam_segment_count(),
             iommu::hpet_count(),
             iommu::irte_count(),
@@ -350,6 +376,7 @@ mod test {
             & hpet_ok
             & ir_ok
             & msix_ok
+            & smp_affinity_ok
             & translation_ok
             & unmapped_fault_ok
             & ro_fault_ok
@@ -357,6 +384,8 @@ mod test {
             & huge_1g_ok
             & scatter_ok
             & streaming_ok
+            & ats_ok
+            & smp_stress_ok
             & check("IOMMU frames reclaimed", frames_before == frames_after)
     }
 
@@ -703,6 +732,369 @@ mod test {
         );
 
         enabled_ok & delivered_ok & teardown_ok
+    }
+
+    /// Exercise live SMP IRQ affinity retargeting across online APs:
+    /// 1. `e1000e` 2-vector MSI-X steered from CPU 0 -> CPU 1 & CPU (N-1) -> CPU 2.
+    /// 2. `edu` single-vector PCI MSI steered from CPU 0 -> CPU 1.
+    /// 3. `/proc/interrupts` per-CPU column accounting.
+    fn exercise_smp_irq_affinity(base: u64, edu: &PciDevice, ir_active: bool) -> bool {
+        let online = percpu::online_count();
+        if online < 2 {
+            return true;
+        }
+
+        // 1. Live MSI-X affinity steering on Q35 `e1000e` (`8086:10d3`).
+        let msix_affinity_ok = if let Some(nic) = pci::by_id(0x8086, 0x10d3) {
+            pci::enable(
+                &nic,
+                Enable {
+                    io: false,
+                    memory: true,
+                    bus_master: true,
+                },
+            );
+            if let Ok(MappedBar::Memory { address: nbase, .. }) = pci::map_bar(&nic, 0) {
+                MSIX_E1000E_BASE.store(nbase, Ordering::Relaxed);
+                MSIX_HITS_0.store(0, Ordering::Release);
+                MSIX_HITS_1.store(0, Ordering::Release);
+                MSIX_LAST_CPU_0.store(usize::MAX, Ordering::Release);
+                MSIX_LAST_CPU_1.store(usize::MAX, Ordering::Release);
+
+                match pci::enable_msix(
+                    &nic,
+                    &[
+                        ("msix-aff-0", msix_e1000e_irq_0),
+                        ("msix-aff-1", msix_e1000e_irq_1),
+                    ],
+                ) {
+                    Ok(mut msix) => {
+                        let vec0 = msix.vector(0).unwrap_or(0);
+                        let vec1 = msix.vector(1).unwrap_or(0);
+                        write32(nbase, 0x00d8, 0xffff_ffff);
+                        let _ = unsafe { read_volatile((nbase + 0x00c0) as *const u32) };
+                        let ivar = (1u32 << 3) | ((1u32 | (1 << 3)) << 8);
+                        write32(nbase, 0x00e4, ivar);
+                        write32(nbase, 0x00d0, (1 << 20) | (1 << 22));
+
+                        let fire_and_wait =
+                            |bit: u32, counter: &AtomicUsize, last_cpu: &AtomicUsize| -> usize {
+                                let before = counter.load(Ordering::Acquire);
+                                last_cpu.store(usize::MAX, Ordering::Release);
+                                write32(nbase, 0x00c8, bit);
+                                let deadline = time::ticks().saturating_add(500);
+                                while counter.load(Ordering::Acquire) == before
+                                    && time::ticks() < deadline
+                                {
+                                    scheduler::sleep_ms(1);
+                                }
+                                last_cpu.load(Ordering::Acquire)
+                            };
+
+                        // Initially both vectors land on BSP (CPU 0).
+                        let cpu0_a = fire_and_wait(1 << 20, &MSIX_HITS_0, &MSIX_LAST_CPU_0);
+                        let cpu0_b = fire_and_wait(1 << 22, &MSIX_HITS_1, &MSIX_LAST_CPU_1);
+                        let bsp_ok = check(
+                            "MSI-X initial affinity lands on CPU 0",
+                            cpu0_a == 0
+                                && cpu0_b == 0
+                                && vectors::count_on_cpu(vec0, 0) >= 1
+                                && vectors::count_on_cpu(vec1, 0) >= 1,
+                        );
+
+                        // Live-retarget vec0 -> CPU 1, vec1 -> CPU (online - 1).
+                        let hi_cpu = online - 1;
+                        let retarget_ok = check(
+                            "MSI-X set_affinity to APs",
+                            msix.set_affinity(0, 1).is_ok() && msix.set_affinity(1, hi_cpu).is_ok(),
+                        );
+                        let cpu1_a = fire_and_wait(1 << 20, &MSIX_HITS_0, &MSIX_LAST_CPU_0);
+                        let cpu1_b = fire_and_wait(1 << 22, &MSIX_HITS_1, &MSIX_LAST_CPU_1);
+                        let ap_ok = check(
+                            "MSI-X retargeted interrupts land on target APs",
+                            cpu1_a == 1
+                                && cpu1_b == hi_cpu
+                                && vectors::count_on_cpu(vec0, 1) >= 1
+                                && vectors::count_on_cpu(vec1, hi_cpu) >= 1,
+                        );
+
+                        // Live-retarget vec0 again -> CPU 2 if >= 3 CPUs online.
+                        let third_ok = if online >= 3 {
+                            let set2 = msix.set_affinity(0, 2).is_ok();
+                            let cpu2 = fire_and_wait(1 << 20, &MSIX_HITS_0, &MSIX_LAST_CPU_0);
+                            check(
+                                "MSI-X live second retarget lands on CPU 2",
+                                set2 && cpu2 == 2 && vectors::count_on_cpu(vec0, 2) >= 1,
+                            )
+                        } else {
+                            true
+                        };
+
+                        // Verify per-CPU /proc/interrupts formatting while vectors are active.
+                        let proc_int_bytes = read_file("/proc/interrupts").unwrap_or_default();
+                        let proc_int = core::str::from_utf8(&proc_int_bytes).unwrap_or("");
+                        let proc_ok = check(
+                            "/proc/interrupts shows per-CPU columns",
+                            proc_int.contains("CPU0")
+                                && proc_int.contains("CPU1")
+                                && proc_int.contains("msix-aff-0")
+                                && proc_int.contains("msix-aff-1"),
+                        );
+
+                        write32(nbase, 0x00d8, 0xffff_ffff);
+                        let _ = unsafe { read_volatile((nbase + 0x00c0) as *const u32) };
+                        drop(msix);
+                        MSIX_E1000E_BASE.store(0, Ordering::Relaxed);
+                        bsp_ok & retarget_ok & ap_ok & third_ok & proc_ok
+                    }
+                    Err(_) => {
+                        MSIX_E1000E_BASE.store(0, Ordering::Relaxed);
+                        check("enable e1000e MSI-X for SMP affinity", false)
+                    }
+                }
+            } else {
+                check("map e1000e BAR0 for SMP affinity", false)
+            }
+        } else {
+            true
+        };
+
+        // 2. Live single-vector PCI MSI affinity steering on `edu`.
+        IR_TEST_BASE.store(base, Ordering::Relaxed);
+        IR_TEST_HITS.store(0, Ordering::Release);
+        IR_LAST_CPU.store(usize::MAX, Ordering::Release);
+        let msi_affinity_ok = match pci::enable_msi(edu, "edu-smp-aff", ir_test_irq) {
+            Ok(mut msi) => {
+                let vec = msi.vector();
+                let remapped_ok = msi.is_remapped() == ir_active;
+                let fire = || -> usize {
+                    let before = IR_TEST_HITS.load(Ordering::Acquire);
+                    IR_LAST_CPU.store(usize::MAX, Ordering::Release);
+                    write32(base, INTERRUPT_RAISE, 0x1);
+                    let deadline = time::ticks().saturating_add(500);
+                    while IR_TEST_HITS.load(Ordering::Acquire) == before && time::ticks() < deadline
+                    {
+                        scheduler::sleep_ms(1);
+                    }
+                    IR_LAST_CPU.load(Ordering::Acquire)
+                };
+                let c0 = fire();
+                let set1 = msi.set_affinity(1).is_ok();
+                let c1 = fire();
+                let ok = check(
+                    "PCI MSI set_affinity steers edu IRQ from CPU 0 to CPU 1",
+                    remapped_ok
+                        && c0 == 0
+                        && set1
+                        && c1 == 1
+                        && vectors::count_on_cpu(vec, 0) >= 1
+                        && vectors::count_on_cpu(vec, 1) >= 1,
+                );
+                drop(msi);
+                ok
+            }
+            Err(_) => check("enable edu MSI for SMP affinity", false),
+        };
+        IR_TEST_BASE.store(0, Ordering::Relaxed);
+
+        msix_affinity_ok & msi_affinity_ok
+    }
+
+    /// Exercise PCIe ATS (Device-TLB) discovery, enablement, live Device-TLB
+    /// invalidation on unmap, and (when `virtio-rng` is built in) live ATS DMA.
+    fn exercise_ats(wanted_ats: Option<&str>) -> bool {
+        let ats_devs = iommu::ats_device_count();
+        let wanted_ok = match wanted_ats {
+            None => true,
+            Some("on") => check("expected PCIe ATS active", ats_devs >= 1),
+            Some("off") => check("expected PCIe ATS disabled", ats_devs == 0),
+            Some(other) => {
+                serial_println!("boot-test: iommu: unknown saeos.test.iommu.ats={:?}", other);
+                false
+            }
+        };
+        if ats_devs == 0 {
+            return wanted_ok;
+        }
+
+        // Find any strict-translated PCI device with ATS enabled (e.g. virtio-rng-pci).
+        let devices = pci::devices();
+        let Some(ats_dev) = devices.iter().find(|d| pci::ats_enabled(d.address)) else {
+            return wanted_ok & check("ATS enabled on at least one PCIe device", false);
+        };
+
+        let proc_pci_bytes = read_file("/proc/pci").unwrap_or_default();
+        let proc_pci = core::str::from_utf8(&proc_pci_bytes).unwrap_or("");
+        let proc_ok = check("/proc/pci reports ats on", proc_pci.contains("ats on"));
+
+        // Map and drop a DMA buffer on the ATS device -> must emit Device-TLB
+        // invalidation(s) (`QiDescriptor::TYPE_DEV_TLB` / `OP_INVALIDATE_IOTLB_PAGES`).
+        iommu::poll_faults();
+        let faults_before = iommu::fault_count();
+        let inv_before = iommu::ats_invalidation_count();
+        let buf_ok =
+            match DmaBuffer::new_for_device(ats_dev.address, LENGTH, DmaConstraints::BELOW_4G) {
+                Ok(buf) => {
+                    drop(buf);
+                    iommu::poll_faults();
+                    check(
+                        "ATS Device-TLB invalidation fired on unmap with 0 faults",
+                        iommu::ats_invalidation_count() > inv_before
+                            && iommu::fault_count() == faults_before,
+                    )
+                }
+                Err(_) => check("allocate DMA buffer on ATS device", false),
+            };
+
+        #[cfg(feature = "virtio-rng")]
+        let rng_ok = if crate::drivers::virtio_rng::available() {
+            let mut entropy = [0u8; 32];
+            let deadline = time::ticks().saturating_add(1_000);
+            let mut got = 0usize;
+            while got == 0 && time::ticks() < deadline {
+                got = crate::drivers::virtio_rng::poll(&mut entropy);
+                if got == 0 {
+                    scheduler::sleep_ms(2);
+                }
+            }
+            iommu::poll_faults();
+            check(
+                "virtio-rng live ATS translated DMA produced entropy",
+                got > 0 && iommu::fault_count() == faults_before,
+            )
+        } else {
+            true
+        };
+        #[cfg(not(feature = "virtio-rng"))]
+        let rng_ok = true;
+
+        wanted_ok & proc_ok & buf_ok & rng_ok
+    }
+
+    fn smp_iommu_worker() -> ! {
+        let id = SMP_IOMMU_NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let devs = SMP_IOMMU_DEVS.lock().clone();
+        if !devs.is_empty() {
+            let mut heap_buf = vec![0x3cu8; 2 * LENGTH];
+            for iter in 0..24usize {
+                let dev = devs[(id + iter) % devs.len()];
+                match DmaBuffer::new_for_device(dev, LENGTH, DmaConstraints::below(EDU_LIMIT)) {
+                    Ok(mut buf) => {
+                        buf.as_mut_slice()[0] = (id ^ iter) as u8;
+                        buf.sync_for_device();
+                        drop(buf);
+                    }
+                    Err(_) => {
+                        SMP_IOMMU_FAILED.store(true, Ordering::Release);
+                        break;
+                    }
+                }
+                heap_buf[0] = (iter & 0xff) as u8;
+                match StreamingDma::map_kernel_slice(
+                    dev,
+                    &heap_buf,
+                    DmaConstraints::below(EDU_LIMIT),
+                    DmaAccess::READ_ONLY,
+                ) {
+                    Ok(stream) => drop(stream),
+                    Err(_) => {
+                        SMP_IOMMU_FAILED.store(true, Ordering::Release);
+                        break;
+                    }
+                }
+            }
+        }
+        SMP_IOMMU_DONE.fetch_add(1, Ordering::AcqRel);
+        scheduler::exit(ExitStatus(0))
+    }
+
+    /// Multi-core IOMMU stress test: concurrently hammers per-domain `map_dma` /
+    /// `StreamingDma` / `unmap_dma` across distinct IOMMU domains from all online
+    /// CPUs while rotating live remapped `edu` MSI affinity across CPUs `0..online`.
+    fn exercise_smp_iommu_stress(base: u64, edu: &PciDevice, ir_active: bool) -> bool {
+        let online = percpu::online_count();
+        if online < 2 {
+            return true;
+        }
+
+        let mut devs = vec![edu.address];
+        if let Some(nic) = pci::by_id(0x8086, 0x10d3)
+            && iommu::translates_device(nic.address)
+        {
+            devs.push(nic.address);
+        }
+        if let Some(rng) = pci::by_id(0x1af4, 0x1044)
+            && iommu::translates_device(rng.address)
+        {
+            devs.push(rng.address);
+        }
+
+        iommu::poll_faults();
+        let faults_before = iommu::fault_count();
+        let stacks_before = crate::mm::kvm::stacks_in_use();
+
+        *SMP_IOMMU_DEVS.lock() = devs;
+        SMP_IOMMU_NEXT_ID.store(0, Ordering::Release);
+        SMP_IOMMU_DONE.store(0, Ordering::Release);
+        SMP_IOMMU_FAILED.store(false, Ordering::Release);
+
+        IR_TEST_BASE.store(base, Ordering::Relaxed);
+        IR_TEST_HITS.store(0, Ordering::Release);
+        let Ok(mut msi) = pci::enable_msi(edu, "edu-smp-stress", ir_test_irq) else {
+            IR_TEST_BASE.store(0, Ordering::Relaxed);
+            return check("enable edu MSI for SMP IOMMU stress", false);
+        };
+
+        for _ in 0..online {
+            scheduler::spawn_kernel_task(smp_iommu_worker, "iommu-smp-worker");
+        }
+
+        // Rotate `edu` MSI affinity across every online CPU while workers hammer DMA.
+        let mut affinity_ok = msi.is_remapped() == ir_active;
+        let mut cpus_hit_mask: u64 = 0;
+        for round in 0..(online * 2) {
+            let target_cpu = round % online;
+            if msi.set_affinity(target_cpu).is_err() {
+                affinity_ok = false;
+                break;
+            }
+            let before = IR_TEST_HITS.load(Ordering::Acquire);
+            IR_LAST_CPU.store(usize::MAX, Ordering::Release);
+            write32(base, INTERRUPT_RAISE, 0x1);
+            let deadline = time::ticks().saturating_add(500);
+            while IR_TEST_HITS.load(Ordering::Acquire) == before && time::ticks() < deadline {
+                scheduler::sleep_ms(1);
+            }
+            let landed = IR_LAST_CPU.load(Ordering::Acquire);
+            if landed != target_cpu {
+                affinity_ok = false;
+                break;
+            }
+            cpus_hit_mask |= 1u64 << landed;
+        }
+
+        let deadline = time::ticks().saturating_add(10_000);
+        while SMP_IOMMU_DONE.load(Ordering::Acquire) < online && time::ticks() < deadline {
+            scheduler::sleep_ms(2);
+        }
+
+        drop(msi);
+        IR_TEST_BASE.store(0, Ordering::Relaxed);
+        SMP_IOMMU_DEVS.lock().clear();
+        let _ = user::settled_free_frames();
+        let stacks_after = crate::mm::kvm::stacks_in_use();
+        iommu::poll_faults();
+
+        let expected_mask = (1u64 << online) - 1;
+        check(
+            "SMP multi-domain IOMMU stress & live affinity rotation",
+            SMP_IOMMU_DONE.load(Ordering::Acquire) == online
+                && !SMP_IOMMU_FAILED.load(Ordering::Acquire)
+                && affinity_ok
+                && cpus_hit_mask == expected_mask
+                && iommu::fault_count() == faults_before
+                && stacks_before == stacks_after,
+        )
     }
 
     /// Exercise zero-copy [`StreamingDma`] for both a kernel heap slice

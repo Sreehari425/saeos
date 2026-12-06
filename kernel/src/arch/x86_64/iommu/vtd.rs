@@ -478,6 +478,21 @@ impl InterruptRemapTable {
         }
     }
 
+    fn read_entry(&self, handle: u16) -> Option<VtdIrte> {
+        if (handle as usize) >= IRTE_COUNT {
+            return None;
+        }
+        let slot = unsafe {
+            (phys_to_virt(PhysAddr(self.table.0)).0 as *const VtdIrte).add(handle as usize)
+        };
+        Some(unsafe {
+            VtdIrte {
+                low: read_volatile(&raw const (*slot).low),
+                high: read_volatile(&raw const (*slot).high),
+            }
+        })
+    }
+
     fn write_entry(&self, handle: u16, entry: VtdIrte, coherent: bool) {
         let slot = unsafe {
             (phys_to_virt(PhysAddr(self.table.0)).0 as *mut VtdIrte).add(handle as usize)
@@ -487,6 +502,19 @@ impl InterruptRemapTable {
             write_volatile(&raw mut (*slot).high, entry.high);
             fence(Ordering::SeqCst);
             write_volatile(&raw mut (*slot).low, entry.low);
+        }
+        flush_if_needed(coherent, slot as usize, 16);
+        fence(Ordering::SeqCst);
+    }
+
+    /// Atomically update only the 64-bit `low` half (vector + destination) of
+    /// a present IRTE without disturbing `high` (`SID`/`SVT`).
+    fn write_low(&self, handle: u16, low: u64, coherent: bool) {
+        let slot = unsafe {
+            (phys_to_virt(PhysAddr(self.table.0)).0 as *mut VtdIrte).add(handle as usize)
+        };
+        unsafe {
+            write_volatile(&raw mut (*slot).low, low);
         }
         flush_if_needed(coherent, slot as usize, 16);
         fence(Ordering::SeqCst);
@@ -505,6 +533,8 @@ pub struct VtdUnit {
     pub ioapic_sids: Vec<(u8, u16)>,
     /// `(hpet_number, resolved_source_id)` from `DMAR` `SCOPE_MSI_CAPABLE_HPET` entries.
     pub hpet_sids: Vec<(u8, u16)>,
+    /// `(ioapic_id, pin, irte_handle)` installed during `enable_ir` for live retargeting.
+    ioapic_handles: Vec<(u8, u8, u16)>,
     pub caps: VtdCaps,
     pub aw: AddressWidth,
     root_table: PhysFrame,
@@ -563,6 +593,7 @@ impl VtdUnit {
             explicit_bdfs,
             ioapic_sids,
             hpet_sids,
+            ioapic_handles: Vec::new(),
             caps,
             aw,
             root_table,
@@ -741,6 +772,7 @@ impl VtdUnit {
         // Convert every active IOAPIC route governed by this unit to remappable
         // format before turning IRE on (CPU IF=0 here, so completely atomic).
         let routes = interrupt_controller::ioapic_routes();
+        let mut ioapic_handles = Vec::new();
         for route in routes {
             let Some(&(_, ioapic_sid)) = self
                 .ioapic_sids
@@ -776,6 +808,7 @@ impl VtdUnit {
                 route.masked,
             );
             interrupt_controller::write_ioapic_rte_raw(route.ioapic_id, route.pin, low, high);
+            ioapic_handles.push((route.ioapic_id, route.pin, handle));
         }
 
         // Enable Interrupt Remapping (`IRE = 1`) with Compatibility Format
@@ -786,6 +819,7 @@ impl VtdUnit {
         self.submit_qi(&[QiDescriptor::iec_global()])?;
 
         self.x2apic_mode = eime;
+        self.ioapic_handles = ioapic_handles;
         self.ir = Some(irt);
         Ok(())
     }
@@ -850,6 +884,68 @@ impl VtdUnit {
         {
             crate::kerror!("iommu: vtd IEC flush on free failed: {}", error);
         }
+    }
+
+    /// Live-update the destination APIC ID (and vector) of an active IRTE in
+    /// place via a single atomic 64-bit `low` write + index-selective IEC flush.
+    pub fn set_irte_affinity(
+        &mut self,
+        handle: u16,
+        dest_apic_id: u32,
+        vector: u8,
+    ) -> Result<(), &'static str> {
+        let coherent = self.caps.coherent();
+        let x2apic = self.x2apic_mode;
+        if !x2apic && dest_apic_id > u32::from(u8::MAX) {
+            return Err("vtd: xAPIC IRTE destination exceeds 8-bit APIC ID");
+        }
+        let irt = self.ir.as_ref().ok_or("vtd: IR not enabled")?;
+        let existing = irt
+            .read_entry(handle)
+            .filter(|entry| entry.is_present())
+            .ok_or("vtd: IRTE handle not present")?;
+        let updated = if x2apic {
+            VtdIrte::remapped_x2apic(
+                dest_apic_id,
+                vector,
+                existing.level_triggered(),
+                existing.source_id(),
+            )
+        } else {
+            VtdIrte::remapped(
+                dest_apic_id as u8,
+                vector,
+                existing.level_triggered(),
+                existing.source_id(),
+            )
+        };
+        irt.write_low(handle, updated.low, coherent);
+        self.submit_qi(&[QiDescriptor::iec_index(handle, 0)])
+    }
+
+    /// Live-retarget an IOAPIC pin owned by this unit to `dest_apic_id`.
+    pub fn set_ioapic_affinity(
+        &mut self,
+        ioapic_id: u8,
+        pin: u8,
+        dest_apic_id: u32,
+    ) -> Result<bool, &'static str> {
+        let Some(&(_, _, handle)) = self
+            .ioapic_handles
+            .iter()
+            .find(|&&(id, p, _)| id == ioapic_id && p == pin)
+        else {
+            return Ok(false);
+        };
+        let vector = self
+            .ir
+            .as_ref()
+            .and_then(|irt| irt.read_entry(handle))
+            .filter(|e| e.is_present())
+            .ok_or("vtd: IOAPIC IRTE not present")?
+            .vector();
+        self.set_irte_affinity(handle, dest_apic_id, vector)?;
+        Ok(true)
     }
 
     fn install_root_and_enable(
@@ -1027,15 +1123,11 @@ impl VtdUnit {
         }
 
         if self.qi.is_some() {
-            let mut descs = Vec::with_capacity(pages);
-            for page in 0..pages {
-                descs.push(QiDescriptor::iotlb_page(
-                    domain_id,
-                    iova + (page as u64) * 4096,
-                    0,
-                ));
+            let mut descs = [QiDescriptor::default(); 16];
+            for (page, slot) in descs[..pages].iter_mut().enumerate() {
+                *slot = QiDescriptor::iotlb_page(domain_id, iova + (page as u64) * 4096, 0);
             }
-            return self.submit_qi(&descs);
+            return self.submit_qi(&descs[..pages]);
         }
 
         self.flush_write_buffers();
@@ -1061,6 +1153,40 @@ impl VtdUnit {
             }
         }
         Ok(())
+    }
+
+    /// Issue Device-TLB (PCIe ATS) invalidation descriptors via QI for every
+    /// `(source_id, mip)` endpoint in `ats_rids`. Stack-allocated (zero heap).
+    pub fn invalidate_dev_tlb(
+        &mut self,
+        ats_rids: &[(u16, u8)],
+        iova: u64,
+        pages: usize,
+    ) -> Result<u64, &'static str> {
+        if ats_rids.is_empty() || self.qi.is_none() || !self.caps.device_iotlb() {
+            return Ok(0);
+        }
+        let mut issued = 0u64;
+        for &(rid, mip) in ats_rids {
+            if pages == PAGES_PER_1G && iova.is_multiple_of(PAGE_1G) {
+                self.submit_qi(&[QiDescriptor::dev_tlb_sized(rid, mip, iova, PAGE_1G)])?;
+                issued += 1;
+            } else if pages == PAGES_PER_2M && iova.is_multiple_of(PAGE_2M) {
+                self.submit_qi(&[QiDescriptor::dev_tlb_sized(rid, mip, iova, PAGE_2M)])?;
+                issued += 1;
+            } else if pages > 16 {
+                self.submit_qi(&[QiDescriptor::dev_tlb_all(rid, mip)])?;
+                issued += 1;
+            } else {
+                let mut descs = [QiDescriptor::default(); 16];
+                for (page, slot) in descs[..pages].iter_mut().enumerate() {
+                    *slot = QiDescriptor::dev_tlb_page(rid, mip, iova + (page as u64) * 4096);
+                }
+                self.submit_qi(&descs[..pages])?;
+                issued += pages as u64;
+            }
+        }
+        Ok(issued)
     }
 
     /// Program the Context Entry for 16-bit Requester ID `rid`.
@@ -1232,8 +1358,10 @@ pub struct VtdBackend {
     pub rmrrs: Vec<(Rmrr, Vec<u16>)>,
 }
 
-/// Per-group table setup returned by [`VtdBackend::init`]: `(group_id, unit_index, slpt)`.
-pub type VtdGroupTable = (u16, usize, Option<Slpt>);
+/// Per-group table setup returned by [`VtdBackend::init`]:
+/// `(group_id, unit_index, slpt, ats_rids)` where `ats_rids` lists `(rid, mip)`
+/// pairs for PCIe ATS-enabled endpoints in this group.
+pub type VtdGroupTable = (u16, usize, Option<Slpt>, Vec<(u16, u8)>);
 
 impl VtdBackend {
     pub fn init(
@@ -1243,6 +1371,7 @@ impl VtdBackend {
         mode: IommuMode,
         intremap_requested: bool,
         x2apic_requested: bool,
+        ats_requested: bool,
     ) -> Result<(Self, Vec<VtdGroupTable>), &'static str> {
         if table.drhds.is_empty() {
             return Err("vtd: DMAR has no DRHD units");
@@ -1266,7 +1395,8 @@ impl VtdBackend {
             .collect();
 
         // Build per-group SLPTs (in Strict mode) and program context entries BEFORE enabling TE.
-        let mut group_tables: Vec<(u16, usize, Option<Slpt>)> = Vec::with_capacity(groups.len());
+        let mut group_tables: Vec<VtdGroupTable> = Vec::with_capacity(groups.len());
+        let mut ats_to_enable: Vec<Address> = Vec::new();
         for group in groups {
             let Some(unit_idx) =
                 Self::find_unit_for_rids(&units, group.segment, &group.requester_ids)
@@ -1279,6 +1409,8 @@ impl VtdBackend {
             let allow_1g = units[unit_idx].caps.supports_1g_pages();
             let allow_2m = units[unit_idx].caps.supports_2m_pages();
             let passthrough_ok = units[unit_idx].caps.pass_through();
+            let unit_ats_ok =
+                ats_requested && units[unit_idx].caps.device_iotlb() && units[unit_idx].caps.qi();
             let domain_id = group.id;
 
             match mode {
@@ -1308,11 +1440,29 @@ impl VtdBackend {
                             }
                         }
                     }
-                    let ctx = ContextEntry::translated(slpt.root_phys(), domain_id, aw);
+                    let mut ats_rids: Vec<(u16, u8)> = Vec::new();
+                    if unit_ats_ok {
+                        for &member in &group.members {
+                            if let Some(cap) = crate::drivers::pci::ats_capability(member) {
+                                let rid = member.requester_id();
+                                if !ats_rids.iter().any(|&(r, _)| r == rid) {
+                                    ats_rids.push((rid, cap.max_invs_pend()));
+                                }
+                                ats_to_enable.push(member);
+                            }
+                        }
+                    }
+                    let ctx_plain = ContextEntry::translated(slpt.root_phys(), domain_id, aw);
+                    let ctx_ats = ContextEntry::translated_ats(slpt.root_phys(), domain_id, aw);
                     for &rid in &group.requester_ids {
+                        let ctx = if ats_rids.iter().any(|&(r, _)| r == rid) {
+                            ctx_ats
+                        } else {
+                            ctx_plain
+                        };
                         units[unit_idx].set_context_entry(rid, ctx)?;
                     }
-                    group_tables.push((group.id, unit_idx, Some(slpt)));
+                    group_tables.push((group.id, unit_idx, Some(slpt), ats_rids));
                 }
                 IommuMode::Passthrough => {
                     if passthrough_ok {
@@ -1320,7 +1470,7 @@ impl VtdBackend {
                         for &rid in &group.requester_ids {
                             units[unit_idx].set_context_entry(rid, ctx)?;
                         }
-                        group_tables.push((group.id, unit_idx, None));
+                        group_tables.push((group.id, unit_idx, None, Vec::new()));
                     } else {
                         // Hardware lacks ECAP.PT: fall back to disabling TE for this unit.
                         return Err("vtd: passthrough requested but ECAP.PT not supported");
@@ -1342,6 +1492,16 @@ impl VtdBackend {
         // Now install root tables and enable translation (and IR/EIME if enabled) on every unit.
         for unit in &mut units {
             unit.install_root_and_enable(enable_ir, enable_x2apic)?;
+        }
+
+        // Enable PCIe ATS on endpoints AFTER `TE = 1` and QI are live so any
+        // Translation Requests or Device-TLB invalidations are handled cleanly.
+        for addr in ats_to_enable {
+            if crate::drivers::pci::enable_ats(addr).is_some() {
+                crate::kinfo!("iommu: vtd PCIe ATS enabled on {}", addr);
+            } else {
+                crate::kwarn!("iommu: vtd failed to enable PCIe ATS on {}", addr);
+            }
         }
 
         // Transition Local APIC into x2APIC MSR mode AFTER EIME=1 and IRE=1 are live.
@@ -1367,43 +1527,8 @@ impl VtdBackend {
         self.units.iter().any(|u| u.x2apic_enabled()) && interrupt_controller::x2apic_enabled()
     }
 
-    pub fn irte_count(&self) -> usize {
-        self.units.iter().map(|u| u.irte_count()).sum()
-    }
-
     pub fn hpet_count(&self) -> usize {
         self.units.iter().map(|u| u.hpet_sids.len()).sum()
-    }
-
-    pub fn alloc_msi_irte(
-        &mut self,
-        device: Address,
-        dest_apic_id: u32,
-        vector: u8,
-    ) -> Option<RemappedMsi> {
-        let rid = device.requester_id();
-        let unit_idx = Self::find_unit_for_rids(&self.units, device.segment, &[rid])?;
-        self.units[unit_idx].alloc_msi_irte(rid, dest_apic_id, vector)
-    }
-
-    pub fn alloc_hpet_irte(
-        &mut self,
-        hpet_id: u8,
-        dest_apic_id: u32,
-        vector: u8,
-    ) -> Option<RemappedMsi> {
-        for unit in &mut self.units {
-            if let Some(msg) = unit.alloc_hpet_irte(hpet_id, dest_apic_id, vector) {
-                return Some(msg);
-            }
-        }
-        None
-    }
-
-    pub fn free_irte(&mut self, handle: IrHandle) {
-        if let Some(unit) = self.units.get_mut(handle.unit_index as usize) {
-            unit.free_irte(handle.index);
-        }
     }
 
     fn find_unit_for_rids(units: &[VtdUnit], segment: u16, rids: &[u16]) -> Option<usize> {

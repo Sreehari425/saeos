@@ -85,6 +85,8 @@ impl DeviceTableEntry {
     const IW: u64 = 1 << 62;
 
     // `words[1]` (DTE bits 127:64)
+    /// `I` (DTE bit 96 = `words[1]` bit 32): IOTLB / PCIe ATS Enable.
+    const IOTLB_EN: u64 = 1 << 32;
     /// IoCtl = 0b01: forward legacy I/O space transactions untranslated.
     const IOCTL_FORWARD: u64 = 0b01 << 35;
     /// SysMgt = 0b01: forward system management messages untranslated.
@@ -164,6 +166,16 @@ impl DeviceTableEntry {
 
     pub const fn iw(self) -> bool {
         self.words[0] & Self::IW != 0
+    }
+
+    /// Enable Device-TLB / PCIe ATS translation requests (`I = 1`, DTE bit 96).
+    pub const fn with_iotlb(mut self) -> Self {
+        self.words[1] |= Self::IOTLB_EN;
+        self
+    }
+
+    pub const fn iotlb_enabled(self) -> bool {
+        self.words[1] & Self::IOTLB_EN != 0
     }
 
     /// Attach a legacy Interrupt Remapping Table (`IV = 1`, `IntCtl = 0b10`,
@@ -384,6 +396,7 @@ impl AmdCommand {
     pub const OP_COMPLETION_WAIT: u32 = 0x01;
     pub const OP_INVALIDATE_DEVTAB_ENTRY: u32 = 0x02;
     pub const OP_INVALIDATE_IOMMU_PAGES: u32 = 0x03;
+    pub const OP_INVALIDATE_IOTLB_PAGES: u32 = 0x04;
     pub const OP_INVALIDATE_INTERRUPT_TABLE: u32 = 0x05;
     pub const OP_INVALIDATE_IOMMU_ALL: u32 = 0x08;
 
@@ -456,6 +469,52 @@ impl AmdCommand {
                 addr_lo,
                 addr_hi,
             ],
+        }
+    }
+
+    /// `INVALIDATE_IOTLB_PAGES` (Device-TLB / PCIe ATS) for one 4 KiB page
+    /// (`S = 0`, `GN = 0`) on endpoint `device_id`.
+    pub const fn invalidate_iotlb_page(device_id: u16, max_pend: u8, iova: u64) -> Self {
+        let dw0 = (device_id as u32) | (((max_pend as u32) & 0x1f) << 24);
+        let dw1 = Self::OP_INVALIDATE_IOTLB_PAGES << 28;
+        let dw2 = (iova as u32) & !0xfff;
+        let dw3 = (iova >> 32) as u32;
+        Self {
+            words: [dw0, dw1, dw2, dw3],
+        }
+    }
+
+    /// `INVALIDATE_IOTLB_PAGES` for a naturally-aligned power-of-two span
+    /// `size_bytes >= 4096` using AMD-Vi Table 58 `S = 1` encoding.
+    pub const fn invalidate_iotlb_sized(
+        device_id: u16,
+        max_pend: u8,
+        iova: u64,
+        size_bytes: u64,
+    ) -> Self {
+        if size_bytes <= 4096 {
+            return Self::invalidate_iotlb_page(device_id, max_pend, iova);
+        }
+        let encoded = (iova & !(size_bytes - 1)) | ((size_bytes >> 1) - 0x1000);
+        let dw0 = (device_id as u32) | (((max_pend as u32) & 0x1f) << 24);
+        let dw1 = Self::OP_INVALIDATE_IOTLB_PAGES << 28;
+        let dw2 = ((encoded as u32) & !0xfff) | (1 << 0); // S = 1
+        let dw3 = (encoded >> 32) as u32;
+        Self {
+            words: [dw0, dw1, dw2, dw3],
+        }
+    }
+
+    /// Full `INVALIDATE_IOTLB_PAGES` flush for endpoint `device_id`
+    /// (`Address = 0x7FFF_FFFF_FFFF_F000`, `S = 1`).
+    pub const fn invalidate_iotlb_all(device_id: u16, max_pend: u8) -> Self {
+        let all_addr: u64 = 0x7fff_ffff_ffff_f000;
+        let dw0 = (device_id as u32) | (((max_pend as u32) & 0x1f) << 24);
+        let dw1 = Self::OP_INVALIDATE_IOTLB_PAGES << 28;
+        let dw2 = (all_addr as u32) | (1 << 0); // S = 1
+        let dw3 = (all_addr >> 32) as u32;
+        Self {
+            words: [dw0, dw1, dw2, dw3],
         }
     }
 

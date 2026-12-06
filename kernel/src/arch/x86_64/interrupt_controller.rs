@@ -234,9 +234,56 @@ pub fn notify_end_of_interrupt(vector: u8) {
 /// The Local APIC ID MSI messages should target (BSP), or `None` in legacy PIC
 /// mode, where nothing would deliver them (and nothing would take the EOI).
 pub fn msi_destination() -> Option<u32> {
-    APIC_ACTIVE
-        .load(Ordering::Acquire)
-        .then(|| percpu::bsp().apic_id())
+    msi_destination_for_cpu(0)
+}
+
+/// The Local APIC / x2APIC ID for online logical CPU `cpu_index`, or `None`
+/// outside APIC mode or if `cpu_index` is not online.
+pub fn msi_destination_for_cpu(cpu_index: usize) -> Option<u32> {
+    if !APIC_ACTIVE.load(Ordering::Acquire) {
+        return None;
+    }
+    if cpu_index == 0 {
+        return Some(percpu::bsp().apic_id());
+    }
+    let cpu = percpu::by_index(cpu_index)?;
+    cpu.online.load(Ordering::Acquire).then(|| cpu.apic_id())
+}
+
+/// Retarget an active IOAPIC pin to logical CPU `cpu_index`.
+///
+/// When IOMMU Interrupt Remapping is enabled, updates the pin's IRTE in place
+/// (supporting 32-bit x2APIC IDs); otherwise updates the physical IOAPIC RTE's
+/// 8-bit APIC destination field directly.
+pub fn set_ioapic_affinity(ioapic_id: u8, pin: u8, cpu_index: usize) -> Result<(), &'static str> {
+    let apic_id = msi_destination_for_cpu(cpu_index).ok_or("target CPU not online or PIC mode")?;
+    #[cfg(feature = "iommu")]
+    if crate::arch::x86_64::iommu::intremap_enabled() {
+        return crate::arch::x86_64::iommu::set_ioapic_affinity(ioapic_id, pin, apic_id);
+    }
+    if apic_id > u32::from(u8::MAX) {
+        return Err("APIC ID exceeds 8-bit physical IOAPIC destination without IR");
+    }
+    let mut controller = CONTROLLER.lock();
+    if controller.mode != ControllerKind::Apic {
+        return Err("cannot set IOAPIC affinity outside APIC mode");
+    }
+    let update = |ioapic: &mut IoApic| {
+        let (low, high) = ioapic.read_redirection(pin);
+        let new_high = (high & 0x00ff_ffff) | (apic_id << 24);
+        ioapic.write_redirection_raw(pin, low, new_high);
+    };
+    if controller.ioapic_id == ioapic_id {
+        update(&mut controller.ioapic);
+        return Ok(());
+    }
+    if controller.secondary_ioapic_id == Some(ioapic_id)
+        && let Some(sec) = controller.secondary_ioapic.as_mut()
+    {
+        update(sec);
+        return Ok(());
+    }
+    Err("unknown IOAPIC id")
 }
 
 /// Whether the CPU supports x2APIC MSR mode and the APIC controller is active.

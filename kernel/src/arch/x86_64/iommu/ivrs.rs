@@ -73,6 +73,13 @@ pub struct Ivhd {
 }
 
 impl Ivhd {
+    /// IVHD Flags bit 4 (`IotlbSup`): IOMMU supports Device-TLB (PCIe ATS).
+    pub const FLAG_IOTLB_SUP: u8 = 1 << 4;
+
+    pub const fn iotlb_supported(&self) -> bool {
+        self.flags & Self::FLAG_IOTLB_SUP != 0
+    }
+
     fn priority(&self) -> u8 {
         match self.block_type {
             IVHD_TYPE_40 => 3,

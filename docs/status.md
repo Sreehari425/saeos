@@ -30,12 +30,15 @@ run inside QEMU. The current codebase includes:
   bridges, BARs, capabilities) with a driver-matching layer; `lspci` and `/proc/pci`
 - DMA buffers (contiguous, scatter-gather, zero-copy streaming) and MSI / MSI-X
   multi-vector interrupts for drivers
-- Hardware IOMMU for Intel VT-d (`DMAR`) and AMD-Vi (`IVRS`) with per-device
-  IOVA isolation, Queued Invalidation, Interrupt Remapping (xAPIC and x2APIC
-  for PCI MSI/MSI-X, IOAPIC, and MSI-capable HPETs with source-ID validation),
-  2 MiB and 1 GiB huge I/O pages, scatter-gather DMA & framebuffer `mmap`,
-  fault reporting, `saeos.iommu=` / `saeos.iommu.intremap=` / `saeos.x2apic=`
-  policy control, and `/proc/iommu`
+- Hardware IOMMU for Intel VT-d (`DMAR`) and AMD-Vi (`IVRS`) with lock-free
+  runtime topology, per-domain & leaf per-unit locking, per-device IOVA
+  isolation, Queued Invalidation, Interrupt Remapping (xAPIC and x2APIC for
+  PCI MSI/MSI-X, IOAPIC, and MSI-capable HPETs with source-ID validation and
+  live SMP IRQ affinity retargeting), PCIe ATS (Device-TLB) support &
+  invalidation, 2 MiB and 1 GiB huge I/O pages, scatter-gather DMA & framebuffer
+  `mmap`, fault reporting, `saeos.iommu=` / `saeos.iommu.intremap=` /
+  `saeos.iommu.ats=` / `saeos.x2apic=` policy control, `/proc/iommu`, and
+  per-CPU `/proc/interrupts`
 - QEMU E1000 Ethernet, DHCPv4, UDP sockets, DNS lookup, and userspace `ping`
 - Sound: Intel HD Audio and AC'97 drivers behind `/dev/dsp` (the OSS
   interface), with sample-rate conversion, and `play` for WAV files
