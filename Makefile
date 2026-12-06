@@ -209,36 +209,15 @@ host-test:
 
 mm-test: host-test
 
-# Bounded model checking for selected pure Rust harnesses; Kani is in nix develop.
-kani:
-	@command -v cargo-kani >/dev/null 2>&1 || { \
-		echo "Kani is not installed. See docs/verification/README.md" >&2; exit 127; }
-	cargo kani -p kani-ring
+# One scope per target. The verify target runs the entire suite in that scope.
+VERIFY_MEMORY_MAX ?= 8G
+ifneq ($(VERIFY_MEMORY_MAX),off)
+VERIFY_SCOPE = systemd-run --user --scope --quiet \
+	--property="MemoryMax=$(VERIFY_MEMORY_MAX)" --property=MemorySwapMax=0 --
+endif
 
-# Bounded checks of the production pure memory-mapping planner.
-kani-mapping:
-	@command -v cargo-kani >/dev/null 2>&1 || { \
-		echo "Kani is not installed. See docs/verification/README.md" >&2; exit 127; }
-	cargo kani -p kani-mapping
-
-kani-buddy:
-	@command -v cargo-kani >/dev/null 2>&1 || { \
-		echo "Kani is not installed. See docs/verification/README.md" >&2; exit 127; }
-	cargo kani -p kani-buddy
-
-# Independent formal-verification checks; Kani and Verus are in nix develop.
-lean-check:
-	@command -v lake >/dev/null 2>&1 || { \
-		echo "Lean 4/Lake is not installed. See docs/verification/README.md" >&2; exit 127; }
-	cd verification/lean && lake build
-
-verus-check:
-	@command -v verus >/dev/null 2>&1 || { \
-		echo "Verus is not installed (or not on PATH). See docs/verification/README.md" >&2; exit 127; }
-	verus --crate-type lib verification/verus/Allocator.rs
-	verus --crate-type lib verification/verus/Mapping.rs
-
-verify: kani kani-mapping kani-buddy lean-check verus-check
+kani kani-mapping kani-buddy lean-check verus-check verify:
+	$(VERIFY_SCOPE) sh ./scripts/run-verification.sh $@
 
 # The host tests under Miri, which checks for undefined behaviour the
 # normal tests cannot see.
@@ -747,7 +726,7 @@ help:
 	@echo "  test boot-test user-test net-test net-peer-test tcp-test ssh-test rng-test usb-keyboard-test sound-test fb-test virtio-gpu-test badapple-test iso-test usb-keyboard-iso host-test miri mm-stress mm-stress-uefi mm-guard-test fault-test panic-lock-test"
 	@echo "  fb-multi-test modeset-test gpu-modeset-test virtio-gpu-virgl-test (the VirGL test needs a QEMU OpenGL display backend)"
 	@echo "  kani-mapping kani-buddy (bounded Kani checks of production MM code)"
-	@echo "  verify (Kani + Lean + Verus); each proof tool is optional"
+	@echo "  verify (Kani + Lean + Verus, 8 GiB cap; override with VERIFY_MEMORY_MAX)"
 	@echo "  fmt-check clippy"
 	@echo "  authors (regenerate AUTHORS from Git history)"
 	@echo "  debug debug-uefi gdb gdb-uefi symbolize LOG=<file>"

@@ -29,6 +29,22 @@ Run all verification targets with:
 make verify
 ```
 
+The Make targets cap each run at 8 GiB of RAM with swap disabled. The cap
+covers the verifier and its child processes, including compilers and solvers.
+`make verify` runs the checks sequentially under one cap, even with `make -j`.
+Each standalone target gets its own cap, so concurrent standalone runs can
+use more memory in total. A check that exceeds the cap can fail with an
+out-of-memory error.
+
+The cap requires Linux cgroup v2 with the memory controller and a working
+systemd user session. Set `VERIFY_MEMORY_MAX` to change the limit, or set it
+to `off` to run without the cap on a host without systemd:
+
+```sh
+make verify VERIFY_MEMORY_MAX=6G
+make lean-check VERIFY_MEMORY_MAX=off
+```
+
 These verification checks are opt-in and are not prerequisites of `make test`. The default Nix development shell supplies Kani and Verus but does not run proofs automatically.
 
 ## Tool setup
@@ -56,11 +72,12 @@ the bitmap, alignment, disjointness, released ownership, and free-list counts.
 
 ### Lean 4
 
-Install [Elan](https://lean-lang.org/install/) and Lake. The project pins Lean in `verification/lean/lean-toolchain`; enter the project directory and let Elan install the pin, then build:
+Install [Elan](https://lean-lang.org/install/) and Lake. From the repository
+root, run the capped build. Elan uses the pin in
+`verification/lean/lean-toolchain`.
 
 ```sh
-cd verification/lean
-lake build
+make lean-check
 ```
 
 `make lean-check` builds the proof modules and audits the named guarantees in
