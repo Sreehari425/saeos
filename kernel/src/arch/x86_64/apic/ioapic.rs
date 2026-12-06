@@ -95,6 +95,28 @@ impl IoApic {
         }
     }
 
+    /// Read raw `(low, high)` 32-bit halves of redirection table entry `irq`.
+    pub fn read_redirection(&self, irq: u8) -> (u32, u32) {
+        let reg_low = IOAPIC_REDTBL_BASE + (irq as u32) * 2;
+        let reg_high = reg_low + 1;
+        unsafe { (self.read_reg(reg_low), self.read_reg(reg_high)) }
+    }
+
+    /// Write raw `(low, high)` halves of redirection table entry `irq`. Masks
+    /// the entry first so an intermediate half-updated RTE can never fire.
+    pub fn write_redirection_raw(&mut self, irq: u8, low: u32, high: u32) {
+        let reg_low = IOAPIC_REDTBL_BASE + (irq as u32) * 2;
+        let reg_high = reg_low + 1;
+        unsafe {
+            let cur_low = self.read_reg(reg_low);
+            if cur_low & REDTBL_MASKED == 0 {
+                self.write_reg(reg_low, cur_low | REDTBL_MASKED);
+            }
+            self.write_reg(reg_high, high);
+            self.write_reg(reg_low, low);
+        }
+    }
+
     /// Mask only the timer redirection entry (by its table index) without
     /// disturbing any other entries. Call this once the Local APIC Timer takes
     /// over tick delivery so that the PIT no longer delivers Vector 0x20

@@ -223,7 +223,7 @@ mod kernel {
     pub fn register(mut device: Box<dyn AudioDevice>) -> Result<(), &'static str> {
         let buffer = match device.pci_address() {
             Some(pci_addr) => {
-                DmaBuffer::new_for_device(pci_addr, RING_BYTES, DmaConstraints::BELOW_4G)
+                DmaBuffer::new_scatter_for_device(pci_addr, RING_BYTES, DmaConstraints::BELOW_4G)
             }
             None => DmaBuffer::new(RING_BYTES, DmaConstraints::BELOW_4G),
         }

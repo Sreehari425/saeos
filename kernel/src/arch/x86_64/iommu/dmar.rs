@@ -7,6 +7,9 @@ use alloc::vec::Vec;
 const DMAR_SIGNATURE: &[u8; 4] = b"DMAR";
 const DMAR_HEADER_LEN: usize = 48;
 
+/// DMAR top-level flags (`DmarTable.flags`).
+pub const DMAR_FLAG_INTR_REMAP: u8 = 1 << 0;
+
 /// DMAR remapping hardware unit flags (`DRHD.flags`).
 pub const DRHD_INCLUDE_PCI_ALL: u8 = 1 << 0;
 
@@ -79,6 +82,35 @@ pub struct DmarTable {
     pub flags: u8,
     pub drhds: Vec<Drhd>,
     pub rmrrs: Vec<Rmrr>,
+}
+
+impl DmarTable {
+    /// Whether the platform `DMAR` table advertises Interrupt Remapping support.
+    pub const fn intr_remap_supported(&self) -> bool {
+        self.flags & DMAR_FLAG_INTR_REMAP != 0
+    }
+}
+
+/// Resolve a `DeviceScope`'s `(start_bus, path)` into a 16-bit PCI Requester
+/// ID (`(bus << 8) | (dev << 3) | func`), using `bridge_secondary(bus, dev, func)`
+/// to traverse intermediate PCI-to-PCI bridges when `path.len() > 1`.
+pub fn resolve_scope_sid<F>(scope: &DeviceScope, mut bridge_secondary: F) -> Option<u16>
+where
+    F: FnMut(u8, u8, u8) -> Option<u8>,
+{
+    if scope.path.is_empty() {
+        return None;
+    }
+    let mut bus = scope.start_bus;
+    for (i, &(dev, func)) in scope.path.iter().enumerate() {
+        if i + 1 == scope.path.len() {
+            return Some(
+                ((bus as u16) << 8) | (((dev & 0x1f) as u16) << 3) | ((func & 0x7) as u16),
+            );
+        }
+        bus = bridge_secondary(bus, dev, func)?;
+    }
+    None
 }
 
 fn read_u16(bytes: &[u8], offset: usize) -> Option<u16> {

@@ -249,23 +249,26 @@ boot-test: initramfs-test
 	$(SMAP_EXPECT) $(QEMU_TEST) $(UEFI_TEST_IMAGE) -m $(TEST_MEM) -cpu max $(PCI_TEST_DEVICES)
 	$(Q35_TEST) $(UEFI_TEST_IMAGE) -m $(TEST_MEM) $(Q35_DEVICES)
 
-# IOMMU DMA remapping tests on QEMU Q35: Intel VT-d (DMAR) and AMD-Vi (IVRS),
-# strict isolation + fault trapping, passthrough, and cmdline off, on both BIOS and UEFI.
+# IOMMU DMA & Interrupt Remapping tests on QEMU Q35: Intel VT-d (DMAR + QI + IR)
+# and AMD-Vi (IVRS + IR), strict isolation + fault trapping + 2 MiB huge pages +
+# scatter-gather, intremap=off toggle, passthrough, and cmdline off (BIOS + UEFI).
 IOMMU_Q35_BRIDGED := -device pci-bridge,id=br1,chassis_nr=1,bus=pcie.0 -device AC97,bus=br1 -device $(EDU),bus=pcie.0
-IOMMU_VTD_DEVICES := -machine q35 -device intel-iommu,intremap=off $(IOMMU_Q35_BRIDGED)
-IOMMU_AMD_DEVICES := -machine q35 -device amd-iommu,intremap=off,dma-remap=on $(IOMMU_Q35_BRIDGED)
+IOMMU_VTD_DEVICES := -machine q35,kernel-irqchip=split -device intel-iommu,intremap=on $(IOMMU_Q35_BRIDGED)
+IOMMU_AMD_DEVICES := -machine q35,kernel-irqchip=split -device amd-iommu,intremap=on,dma-remap=on $(IOMMU_Q35_BRIDGED)
 IOMMU_RUN = INITRAMFS=$(INITRAMFS_TEST_IMAGE) ./scripts/run-qemu-test.sh
 iommu-test: initramfs-test
 	cargo build -p $(KERNEL) --target $(BIOS_TARGET) --features $(BIOS_TEST_FEATURES),boot-test
-	CMDLINE='$(TEST_CMDLINE) saeos.test.pci=q35 saeos.test.iommu=intel-vtd' $(IOMMU_RUN) $(BIOS_TEST_IMAGE) -m $(TEST_MEM) $(IOMMU_VTD_DEVICES)
-	CMDLINE='$(TEST_CMDLINE) saeos.test.pci=q35 saeos.test.iommu=amd-vi' $(IOMMU_RUN) $(BIOS_TEST_IMAGE) -m $(TEST_MEM) $(IOMMU_AMD_DEVICES)
-	CMDLINE='$(TEST_CMDLINE) saeos.test.pci=q35 saeos.iommu=passthrough saeos.test.iommu=passthrough' $(IOMMU_RUN) $(BIOS_TEST_IMAGE) -m $(TEST_MEM) $(IOMMU_VTD_DEVICES)
-	CMDLINE='$(TEST_CMDLINE) saeos.test.pci=q35 saeos.iommu=off saeos.test.iommu=off' $(IOMMU_RUN) $(BIOS_TEST_IMAGE) -m $(TEST_MEM) $(IOMMU_AMD_DEVICES)
+	CMDLINE='$(TEST_CMDLINE) saeos.test.pci=q35 saeos.test.iommu=intel-vtd saeos.test.iommu.intremap=on' $(IOMMU_RUN) $(BIOS_TEST_IMAGE) -m $(TEST_MEM) $(IOMMU_VTD_DEVICES)
+	CMDLINE='$(TEST_CMDLINE) saeos.test.pci=q35 saeos.test.iommu=amd-vi saeos.test.iommu.intremap=on' $(IOMMU_RUN) $(BIOS_TEST_IMAGE) -m $(TEST_MEM) $(IOMMU_AMD_DEVICES)
+	CMDLINE='$(TEST_CMDLINE) saeos.test.pci=q35 saeos.iommu.intremap=off saeos.test.iommu=intel-vtd saeos.test.iommu.intremap=off' $(IOMMU_RUN) $(BIOS_TEST_IMAGE) -m $(TEST_MEM) $(IOMMU_VTD_DEVICES)
+	CMDLINE='$(TEST_CMDLINE) saeos.test.pci=q35 saeos.iommu=passthrough saeos.test.iommu=passthrough saeos.test.iommu.intremap=on' $(IOMMU_RUN) $(BIOS_TEST_IMAGE) -m $(TEST_MEM) $(IOMMU_VTD_DEVICES)
+	CMDLINE='$(TEST_CMDLINE) saeos.test.pci=q35 saeos.iommu=off saeos.test.iommu=off saeos.test.iommu.intremap=off' $(IOMMU_RUN) $(BIOS_TEST_IMAGE) -m $(TEST_MEM) $(IOMMU_AMD_DEVICES)
 	cargo build -p $(KERNEL) --target $(UEFI_TARGET) --features $(UEFI_TEST_FEATURES),boot-test
-	CMDLINE='$(TEST_CMDLINE) saeos.test.pci=q35 saeos.test.iommu=intel-vtd' $(IOMMU_RUN) $(UEFI_TEST_IMAGE) -m $(TEST_MEM) $(IOMMU_VTD_DEVICES)
-	CMDLINE='$(TEST_CMDLINE) saeos.test.pci=q35 saeos.test.iommu=amd-vi' $(IOMMU_RUN) $(UEFI_TEST_IMAGE) -m $(TEST_MEM) $(IOMMU_AMD_DEVICES)
-	CMDLINE='$(TEST_CMDLINE) saeos.test.pci=q35 saeos.iommu=passthrough saeos.test.iommu=passthrough' $(IOMMU_RUN) $(UEFI_TEST_IMAGE) -m $(TEST_MEM) $(IOMMU_VTD_DEVICES)
-	CMDLINE='$(TEST_CMDLINE) saeos.test.pci=q35 saeos.iommu=off saeos.test.iommu=off' $(IOMMU_RUN) $(UEFI_TEST_IMAGE) -m $(TEST_MEM) $(IOMMU_AMD_DEVICES)
+	CMDLINE='$(TEST_CMDLINE) saeos.test.pci=q35 saeos.test.iommu=intel-vtd saeos.test.iommu.intremap=on' $(IOMMU_RUN) $(UEFI_TEST_IMAGE) -m $(TEST_MEM) $(IOMMU_VTD_DEVICES)
+	CMDLINE='$(TEST_CMDLINE) saeos.test.pci=q35 saeos.test.iommu=amd-vi saeos.test.iommu.intremap=on' $(IOMMU_RUN) $(UEFI_TEST_IMAGE) -m $(TEST_MEM) $(IOMMU_AMD_DEVICES)
+	CMDLINE='$(TEST_CMDLINE) saeos.test.pci=q35 saeos.iommu.intremap=off saeos.test.iommu=intel-vtd saeos.test.iommu.intremap=off' $(IOMMU_RUN) $(UEFI_TEST_IMAGE) -m $(TEST_MEM) $(IOMMU_VTD_DEVICES)
+	CMDLINE='$(TEST_CMDLINE) saeos.test.pci=q35 saeos.iommu=passthrough saeos.test.iommu=passthrough saeos.test.iommu.intremap=on' $(IOMMU_RUN) $(UEFI_TEST_IMAGE) -m $(TEST_MEM) $(IOMMU_VTD_DEVICES)
+	CMDLINE='$(TEST_CMDLINE) saeos.test.pci=q35 saeos.iommu=off saeos.test.iommu=off saeos.test.iommu.intremap=off' $(IOMMU_RUN) $(UEFI_TEST_IMAGE) -m $(TEST_MEM) $(IOMMU_AMD_DEVICES)
 
 mm-stress: initramfs-test
 	cargo build -p $(KERNEL) --target $(BIOS_TARGET) --features $(BIOS_TEST_FEATURES),boot-test,mm-stress,mm-allocator-stats,paging-debug

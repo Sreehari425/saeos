@@ -17,6 +17,10 @@ pub mod reg {
     pub const FEADDR: u64 = 0x40;
     pub const FEUADDR: u64 = 0x44;
     pub const PMEN: u64 = 0x64;
+    pub const IQH: u64 = 0x80;
+    pub const IQT: u64 = 0x88;
+    pub const IQA: u64 = 0x90;
+    pub const IRTA: u64 = 0xb8;
 }
 
 /// Global Command / Global Status bits.
@@ -38,6 +42,9 @@ pub mod gcmd {
 pub mod fault {
     pub const FSTS_PFO: u32 = 1 << 0;
     pub const FSTS_PPF: u32 = 1 << 1;
+    pub const FSTS_IQE: u32 = 1 << 4;
+    pub const FSTS_ICE: u32 = 1 << 5;
+    pub const FSTS_ITE: u32 = 1 << 6;
     pub const FSTS_FRI_SHIFT: u32 = 8;
     pub const FSTS_FRI_MASK: u32 = 0xff;
     pub const FECTL_IM: u32 = 1 << 31;
@@ -156,9 +163,34 @@ impl VtdCaps {
         (((self.cap >> 16) & 0x3f) as u8).saturating_add(1)
     }
 
+    /// Second-Level 2 MiB Large Page Support (`CAP.SLLPS` bit 0 = bit 34).
+    pub const fn supports_2m_pages(self) -> bool {
+        self.cap & (1 << 34) != 0
+    }
+
+    /// Maximum Address Mask Value (`CAP.MAMV`, bits 53:48).
+    pub const fn mamv(self) -> u8 {
+        ((self.cap >> 48) & 0x3f) as u8
+    }
+
     /// Page-walk Coherency (`ECAP.C`, bit 0). If false, `clflush` is required.
     pub const fn coherent(self) -> bool {
         self.ecap & (1 << 0) != 0
+    }
+
+    /// Queued Invalidation supported (`ECAP.QI`, bit 1).
+    pub const fn qi(self) -> bool {
+        self.ecap & (1 << 1) != 0
+    }
+
+    /// Interrupt Remapping supported (`ECAP.IR`, bit 3).
+    pub const fn ir(self) -> bool {
+        self.ecap & (1 << 3) != 0
+    }
+
+    /// Extended Interrupt Mode (x2APIC) supported (`ECAP.EIM`, bit 4).
+    pub const fn eim(self) -> bool {
+        self.ecap & (1 << 4) != 0
     }
 
     /// Pass-Through translation type (`T = 0b10`) supported (`ECAP.PT`, bit 6).
@@ -282,7 +314,7 @@ impl ContextEntry {
     }
 }
 
-/// 64-bit Second-Level Page Table Entry (both directory and 4 KiB leaf).
+/// 64-bit Second-Level Page Table Entry (directory, 4 KiB leaf, or 2 MiB leaf).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[repr(transparent)]
 pub struct SlptEntry(pub u64);
@@ -291,8 +323,11 @@ impl SlptEntry {
     pub const EMPTY: Self = Self(0);
     pub const READ: u64 = 1 << 0;
     pub const WRITE: u64 = 1 << 1;
+    /// Super-Page (`SP`, bit 7) — marks a Level-1 (PD) 2 MiB leaf entry.
+    pub const SUPERPAGE: u64 = 1 << 7;
     pub const SNOOP: u64 = 1 << 11;
     const ADDR_MASK: u64 = 0x000f_ffff_ffff_f000;
+    const ADDR_2M_MASK: u64 = 0x000f_ffff_ffe0_0000;
 
     pub const fn directory(child_phys: u64) -> Self {
         Self((child_phys & Self::ADDR_MASK) | Self::READ | Self::WRITE)
@@ -312,12 +347,35 @@ impl SlptEntry {
         Self(bits)
     }
 
+    /// 2 MiB Level-1 (PD) super-page leaf entry (`SP = 1`).
+    pub const fn leaf_2m(phys: u64, read: bool, write: bool, snoop: bool) -> Self {
+        let mut bits = (phys & Self::ADDR_2M_MASK) | Self::SUPERPAGE;
+        if read {
+            bits |= Self::READ;
+        }
+        if write {
+            bits |= Self::WRITE;
+        }
+        if snoop {
+            bits |= Self::SNOOP;
+        }
+        Self(bits)
+    }
+
     pub const fn is_present(self) -> bool {
         self.0 & (Self::READ | Self::WRITE) != 0
     }
 
+    pub const fn is_superpage(self) -> bool {
+        self.is_present() && (self.0 & Self::SUPERPAGE != 0)
+    }
+
     pub const fn phys(self) -> u64 {
         self.0 & Self::ADDR_MASK
+    }
+
+    pub const fn phys_2m(self) -> u64 {
+        self.0 & Self::ADDR_2M_MASK
     }
 
     pub const fn readable(self) -> bool {
@@ -327,6 +385,214 @@ impl SlptEntry {
     pub const fn writable(self) -> bool {
         self.0 & Self::WRITE != 0
     }
+}
+
+/// Encode `IQA_REG` (`0x90`): 4 KiB-aligned `phys`, `DW = 0` (128-bit
+/// descriptors), `QS = size_order` (`2^(size_order + 8)` descriptors; `0` = 256).
+pub const fn iqa_reg(phys: u64, size_order: u8) -> u64 {
+    (phys & 0x000f_ffff_ffff_f000) | ((size_order as u64) & 0x7)
+}
+
+/// Encode `IRTA_REG` (`0xB8`): 4 KiB-aligned `phys`, `S = size_order`
+/// (`2^(S + 1)` entries; `7` = 256 entries = 4 KiB), `EIME` (false = xAPIC).
+pub const fn irta_reg(phys: u64, size_order: u8, eime: bool) -> u64 {
+    (phys & 0x000f_ffff_ffff_f000) | (if eime { 1 << 11 } else { 0 }) | ((size_order as u64) & 0xf)
+}
+
+/// 128-bit VT-d Queued Invalidation Descriptor (`DW = 0`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(C, align(16))]
+pub struct QiDescriptor {
+    pub low: u64,
+    pub high: u64,
+}
+
+impl QiDescriptor {
+    pub const TYPE_CONTEXT: u64 = 0x01;
+    pub const TYPE_IOTLB: u64 = 0x02;
+    pub const TYPE_IEC: u64 = 0x04;
+    pub const TYPE_WAIT: u64 = 0x05;
+
+    const GRAN_GLOBAL: u64 = 0b01 << 4;
+    const GRAN_DOMAIN: u64 = 0b10 << 4;
+    const GRAN_PAGE_OR_DEV: u64 = 0b11 << 4;
+    const IOTLB_DW: u64 = 1 << 6;
+    const IOTLB_DR: u64 = 1 << 7;
+    const WAIT_SW: u64 = 1 << 5;
+    const WAIT_FN: u64 = 1 << 6;
+
+    pub const fn context_global() -> Self {
+        Self {
+            low: Self::TYPE_CONTEXT | Self::GRAN_GLOBAL,
+            high: 0,
+        }
+    }
+
+    pub const fn context_domain(domain_id: u16) -> Self {
+        Self {
+            low: Self::TYPE_CONTEXT | Self::GRAN_DOMAIN | ((domain_id as u64) << 16),
+            high: 0,
+        }
+    }
+
+    pub const fn context_device(domain_id: u16, source_id: u16) -> Self {
+        Self {
+            low: Self::TYPE_CONTEXT
+                | Self::GRAN_PAGE_OR_DEV
+                | ((domain_id as u64) << 16)
+                | ((source_id as u64) << 32),
+            high: 0,
+        }
+    }
+
+    pub const fn iotlb_global() -> Self {
+        Self {
+            low: Self::TYPE_IOTLB | Self::GRAN_GLOBAL | Self::IOTLB_DW | Self::IOTLB_DR,
+            high: 0,
+        }
+    }
+
+    pub const fn iotlb_domain(domain_id: u16) -> Self {
+        Self {
+            low: Self::TYPE_IOTLB
+                | Self::GRAN_DOMAIN
+                | Self::IOTLB_DW
+                | Self::IOTLB_DR
+                | ((domain_id as u64) << 16),
+            high: 0,
+        }
+    }
+
+    /// Page-selective IOTLB invalidation (`am` = `0` for 4 KiB, `9` for 2 MiB; `IH = 0`).
+    pub const fn iotlb_page(domain_id: u16, iova: u64, am: u8) -> Self {
+        Self {
+            low: Self::TYPE_IOTLB
+                | Self::GRAN_PAGE_OR_DEV
+                | Self::IOTLB_DW
+                | Self::IOTLB_DR
+                | ((domain_id as u64) << 16),
+            high: (iova & !0xfff) | ((am as u64) & 0x3f),
+        }
+    }
+
+    /// Global Interrupt Entry Cache invalidation (`G = 0`).
+    pub const fn iec_global() -> Self {
+        Self {
+            low: Self::TYPE_IEC,
+            high: 0,
+        }
+    }
+
+    /// Index-selective IEC invalidation (`G = 1`, `2^mask` entries at `index`).
+    pub const fn iec_index(index: u16, mask: u8) -> Self {
+        Self {
+            low: Self::TYPE_IEC
+                | (1 << 4)
+                | (((mask as u64) & 0x1f) << 27)
+                | ((index as u64) << 32),
+            high: 0,
+        }
+    }
+
+    /// Invalidation Wait Descriptor (`SW = 1, FN = 1`): writes `status_data`
+    /// to 4-byte-aligned `status_phys` once all prior descriptors complete.
+    pub const fn wait(status_phys: u64, status_data: u32) -> Self {
+        Self {
+            low: Self::TYPE_WAIT | Self::WAIT_SW | Self::WAIT_FN | ((status_data as u64) << 32),
+            high: status_phys & !0x3,
+        }
+    }
+
+    pub const fn descriptor_type(self) -> u8 {
+        (self.low & 0xf) as u8
+    }
+}
+
+/// 128-bit VT-d Interrupt Remapping Table Entry (`IM = 0`, remapped mode).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(C, align(16))]
+pub struct VtdIrte {
+    pub low: u64,
+    pub high: u64,
+}
+
+impl VtdIrte {
+    pub const EMPTY: Self = Self { low: 0, high: 0 };
+    const PRESENT: u64 = 1 << 0;
+    const TRIGGER_LEVEL: u64 = 1 << 4;
+    /// `SVT = 0b01` (verify `SID` and `SQ`) with `SQ = 0b00` (exact 16-bit match).
+    const SVT_VERIFY_SID: u64 = 0b01 << 18;
+
+    /// Build a present xAPIC-mode (`EIME = 0`) remapped IRTE with exact
+    /// Requester-ID validation (`SVT = 0b01, SQ = 0`).
+    pub const fn remapped(
+        dest_apic_id: u8,
+        vector: u8,
+        level_triggered: bool,
+        source_id: u16,
+    ) -> Self {
+        let mut low = Self::PRESENT | ((vector as u64) << 16) | ((dest_apic_id as u64) << 40);
+        if level_triggered {
+            low |= Self::TRIGGER_LEVEL;
+        }
+        let high = (source_id as u64) | Self::SVT_VERIFY_SID;
+        Self { low, high }
+    }
+
+    pub const fn is_present(self) -> bool {
+        self.low & Self::PRESENT != 0
+    }
+
+    pub const fn vector(self) -> u8 {
+        ((self.low >> 16) & 0xff) as u8
+    }
+
+    pub const fn dest_apic_id(self) -> u8 {
+        ((self.low >> 40) & 0xff) as u8
+    }
+
+    pub const fn level_triggered(self) -> bool {
+        self.low & Self::TRIGGER_LEVEL != 0
+    }
+
+    pub const fn source_id(self) -> u16 {
+        (self.high & 0xffff) as u16
+    }
+
+    pub const fn svt(self) -> u8 {
+        ((self.high >> 18) & 0x3) as u8
+    }
+}
+
+/// Encode the 32-bit VT-d remappable-format MSI address (`SHV = 0`, `data = 0`).
+pub const fn remappable_msi_address(handle: u16) -> u32 {
+    0xfee0_0000
+        | (((handle as u32) & 0x7fff) << 5)
+        | (1 << 4)
+        | ((((handle as u32) >> 15) & 1) << 2)
+}
+
+/// Encode a 64-bit IOAPIC Redirection Table Entry `(low, high)` in Intel VT-d
+/// remappable format (`bit 48 = 1`, `handle[14:0]` in `63:49`, `handle[15]` in `11`).
+pub const fn remappable_ioapic_rte(
+    handle: u16,
+    vector: u8,
+    active_low: bool,
+    level_triggered: bool,
+    masked: bool,
+) -> (u32, u32) {
+    let mut low = (vector as u32) | ((((handle as u32) >> 15) & 1) << 11);
+    if active_low {
+        low |= 1 << 13;
+    }
+    if level_triggered {
+        low |= 1 << 15;
+    }
+    if masked {
+        low |= 1 << 16;
+    }
+    let high = (((handle as u32) & 0x7fff) << 17) | (1 << 16);
+    (low, high)
 }
 
 /// Decoded 128-bit Fault Recording Register (`FRCD`) entry.
@@ -375,6 +641,13 @@ impl VtdFaultRecord {
             0x0b => "non-zero reserved in context entry",
             0x0c => "non-zero reserved in paging entry",
             0x0d => "DMA blocked by translation type",
+            0x20 => "interrupt blocked (IRTA not latched)",
+            0x21 => "IRTE index out of range",
+            0x22 => "IRTE not present",
+            0x23 => "invalid IRTA address",
+            0x24 => "non-zero reserved in IRTE",
+            0x25 => "compatibility-format interrupt blocked",
+            0x26 => "interrupt source-ID verification failed",
             _ => "other VT-d fault",
         }
     }

@@ -77,8 +77,15 @@ impl DeviceTableEntry {
     const SYSMGT_FORWARD: u64 = 0b01 << 40;
 
     // `words[2]` (DTE bits 191:128)
+    /// `IV` (bit 128): Interrupt Remapping Table Valid.
+    const IV: u64 = 1 << 0;
+    const INT_TAB_LEN_SHIFT: u64 = 1;
+    const IRT_ADDR_MASK: u64 = 0x000f_ffff_ffff_ffc0;
+    const INTCTL_MASK: u64 = 0b11 << 60;
     /// IntCtl = 0b01 (bits 189:188): forward unmapped interrupts (MSI) without IRTE lookup.
     const INTCTL_FORWARD: u64 = 0b01 << 60;
+    /// IntCtl = 0b10 (bits 189:188): remap interrupts through the Interrupt Remapping Table.
+    const INTCTL_REMAP: u64 = 0b10 << 60;
 
     /// Build a DTE that translates DMA via a `levels`-level (3 or 4) AMD-Vi
     /// I/O Page Table rooted at `pt_root_phys`.
@@ -144,9 +151,73 @@ impl DeviceTableEntry {
     pub const fn iw(self) -> bool {
         self.words[0] & Self::IW != 0
     }
+
+    /// Attach a legacy Interrupt Remapping Table (`IV = 1`, `IntCtl = 0b10`,
+    /// `IG = 0`, `2^len_power` entries at 64-byte-aligned `irt_phys`).
+    pub const fn with_interrupt_table(mut self, irt_phys: u64, len_power: u8) -> Self {
+        let q2 = (self.words[2] & !(Self::INTCTL_MASK | Self::IRT_ADDR_MASK | 0x3f))
+            | Self::IV
+            | (((len_power as u64) & 0xf) << Self::INT_TAB_LEN_SHIFT)
+            | (irt_phys & Self::IRT_ADDR_MASK)
+            | Self::INTCTL_REMAP;
+        self.words[2] = q2;
+        self
+    }
+
+    pub const fn interrupt_valid(self) -> bool {
+        self.words[2] & Self::IV != 0
+    }
+
+    pub const fn int_ctl(self) -> u8 {
+        ((self.words[2] >> 60) & 0x3) as u8
+    }
+
+    pub const fn int_tab_len(self) -> u8 {
+        ((self.words[2] >> Self::INT_TAB_LEN_SHIFT) & 0xf) as u8
+    }
+
+    pub const fn irt_root_phys(self) -> u64 {
+        self.words[2] & Self::IRT_ADDR_MASK
+    }
 }
 
-/// 64-bit AMD-Vi v1 I/O Page Table Entry (directory or 4 KiB leaf).
+/// 32-bit AMD-Vi legacy Interrupt Remapping Table Entry (`GAEn = 0`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(transparent)]
+pub struct AmdIrte(pub u32);
+
+impl AmdIrte {
+    pub const EMPTY: Self = Self(0);
+    const REMAP_EN: u32 = 1 << 0;
+    const RQ_EOI: u32 = 1 << 5;
+
+    /// Build a present physical-destination fixed-delivery IRTE (`IntType = 0`).
+    pub const fn remapped(dest_apic_id: u8, vector: u8, request_eoi: bool) -> Self {
+        let mut bits = Self::REMAP_EN | ((dest_apic_id as u32) << 8) | ((vector as u32) << 16);
+        if request_eoi {
+            bits |= Self::RQ_EOI;
+        }
+        Self(bits)
+    }
+
+    pub const fn is_enabled(self) -> bool {
+        self.0 & Self::REMAP_EN != 0
+    }
+
+    pub const fn request_eoi(self) -> bool {
+        self.0 & Self::RQ_EOI != 0
+    }
+
+    pub const fn destination(self) -> u8 {
+        ((self.0 >> 8) & 0xff) as u8
+    }
+
+    pub const fn vector(self) -> u8 {
+        ((self.0 >> 16) & 0xff) as u8
+    }
+}
+
+/// 64-bit AMD-Vi v1 I/O Page Table Entry (directory, 4 KiB leaf, or 2 MiB leaf).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[repr(transparent)]
 pub struct AmdPte(pub u64);
@@ -156,6 +227,7 @@ impl AmdPte {
     pub const PR: u64 = 1 << 0;
     const NEXT_LEVEL_SHIFT: u64 = 9;
     const ADDR_MASK: u64 = 0x000f_ffff_ffff_f000;
+    const ADDR_2M_MASK: u64 = 0x000f_ffff_ffe0_0000;
     pub const IR: u64 = 1 << 61;
     pub const IW: u64 = 1 << 62;
 
@@ -183,6 +255,18 @@ impl AmdPte {
         Self(bits)
     }
 
+    /// 2 MiB Level-1 (PD) leaf entry (`NextLevel = 0`, 2 MiB-aligned physical address).
+    pub const fn leaf_2m(phys: u64, read: bool, write: bool) -> Self {
+        let mut bits = Self::PR | (phys & Self::ADDR_2M_MASK);
+        if read {
+            bits |= Self::IR;
+        }
+        if write {
+            bits |= Self::IW;
+        }
+        Self(bits)
+    }
+
     pub const fn is_present(self) -> bool {
         self.0 & Self::PR != 0
     }
@@ -191,8 +275,17 @@ impl AmdPte {
         ((self.0 >> Self::NEXT_LEVEL_SHIFT) & 0x7) as u8
     }
 
+    /// True for both 4 KiB (L0) and 2 MiB (L1) leaf entries (`PR = 1, NextLevel = 0`).
+    pub const fn is_leaf(self) -> bool {
+        self.is_present() && self.next_level() == 0
+    }
+
     pub const fn phys(self) -> u64 {
         self.0 & Self::ADDR_MASK
+    }
+
+    pub const fn phys_2m(self) -> u64 {
+        self.0 & Self::ADDR_2M_MASK
     }
 
     pub const fn readable(self) -> bool {
@@ -215,6 +308,7 @@ impl AmdCommand {
     pub const OP_COMPLETION_WAIT: u32 = 0x01;
     pub const OP_INVALIDATE_DEVTAB_ENTRY: u32 = 0x02;
     pub const OP_INVALIDATE_IOMMU_PAGES: u32 = 0x03;
+    pub const OP_INVALIDATE_INTERRUPT_TABLE: u32 = 0x05;
     pub const OP_INVALIDATE_IOMMU_ALL: u32 = 0x08;
 
     /// `COMPLETION_WAIT` with `S = 1` (store `value` to 8-byte-aligned
@@ -265,6 +359,38 @@ impl AmdCommand {
                 (domain_id as u32) | (Self::OP_INVALIDATE_IOMMU_PAGES << 28),
                 addr_lo,
                 addr_hi,
+            ],
+        }
+    }
+
+    /// `INVALIDATE_IOMMU_PAGES` for a power-of-two region `size_bytes >= 4096`
+    /// starting at `iova` (naturally aligned to `size_bytes`). Uses AMD-Vi
+    /// Table 58 `S = 1` address/mask encoding for regions `>= 8 KiB` (e.g. 2 MiB).
+    pub const fn invalidate_pages_sized(domain_id: u16, iova: u64, size_bytes: u64) -> Self {
+        if size_bytes <= 4096 {
+            return Self::invalidate_page(domain_id, iova);
+        }
+        let encoded = (iova & !(size_bytes - 1)) | ((size_bytes >> 1) - 0x1000);
+        let addr_lo = (encoded as u32) | (1 << 0) | (1 << 1); // S = 1, PDE = 1
+        let addr_hi = (encoded >> 32) as u32;
+        Self {
+            words: [
+                0,
+                (domain_id as u32) | (Self::OP_INVALIDATE_IOMMU_PAGES << 28),
+                addr_lo,
+                addr_hi,
+            ],
+        }
+    }
+
+    /// `INVALIDATE_INTERRUPT_TABLE` for 16-bit `device_id`.
+    pub const fn invalidate_interrupt_table(device_id: u16) -> Self {
+        Self {
+            words: [
+                device_id as u32,
+                Self::OP_INVALIDATE_INTERRUPT_TABLE << 28,
+                0,
+                0,
             ],
         }
     }

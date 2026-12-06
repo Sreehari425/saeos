@@ -127,6 +127,8 @@ pub mod user_startinfo;
 pub mod vma;
 #[cfg(test)]
 mod vma_tests;
+#[path = "../../../kernel/src/mm/vmap.rs"]
+pub mod vmap;
 #[path = "../../../userspace/coreutils/src/wav.rs"]
 pub mod wav;
 #[cfg(test)]

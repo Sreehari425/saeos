@@ -88,29 +88,26 @@ pub fn message_address(destination: u8) -> u32 {
     MESSAGE_BASE | (u32::from(destination) << 12)
 }
 
-/// Make the device send `vector` to `destination` and switch MSI on (and
-/// legacy INTx off).
-pub fn program(
+/// Program an explicit raw MSI `(msg_addr_low, msg_addr_high, msg_data)` and
+/// switch MSI on (and legacy INTx off). Used directly by Interrupt Remapping.
+pub fn program_raw(
     config: &dyn ConfigSpace,
     address: Address,
     capability: &MsiCapability,
-    destination: u8,
-    vector: u8,
+    msg_addr_low: u32,
+    msg_addr_high: u32,
+    msg_data: u16,
 ) {
     // Off while the message changes: a half-written one must never fire.
     let control = config.read16(address, capability.control());
     let control = control & !(CONTROL_ENABLE | CONTROL_ENABLED_VECTORS);
     config.write16(address, capability.control(), control);
 
-    config.write32(
-        address,
-        capability.address_low(),
-        message_address(destination),
-    );
+    config.write32(address, capability.address_low(), msg_addr_low);
     if let Some(high) = capability.address_high() {
-        config.write32(address, high, 0);
+        config.write32(address, high, msg_addr_high);
     }
-    config.write16(address, capability.data(), u16::from(vector));
+    config.write16(address, capability.data(), msg_data);
     if let Some(mask) = capability.mask() {
         let bits = config.read32(address, mask);
         config.write32(address, mask, bits & !1);
@@ -120,6 +117,25 @@ pub fn program(
     config.write16(address, COMMAND, command | COMMAND_INTX_DISABLE);
     // Last: one vector (enabled-vectors field 0), MSI on.
     config.write16(address, capability.control(), control | CONTROL_ENABLE);
+}
+
+/// Make the device send `vector` to `destination` and switch MSI on (and
+/// legacy INTx off).
+pub fn program(
+    config: &dyn ConfigSpace,
+    address: Address,
+    capability: &MsiCapability,
+    destination: u8,
+    vector: u8,
+) {
+    program_raw(
+        config,
+        address,
+        capability,
+        message_address(destination),
+        0,
+        u16::from(vector),
+    );
 }
 
 /// Switch MSI off and give the device its INTx line back.

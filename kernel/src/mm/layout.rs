@@ -7,6 +7,7 @@
 //!                                                  (PML4 256..=383)
 //! 0xffff_c000_0000_0000 .. +1 GiB                  page-backed heap        (PML4 384)
 //! 0xffff_c000_4000_0000 .. +512 MiB                kernel stack arena      (PML4 384)
+//! 0xffff_c000_8000_0000 .. +512 MiB                scatter-gather DMA vmap (PML4 384)
 //! 0xffff_ffff_8000_0000 .. 0xffff_ffff_ffff_ffff  kernel image, top 2 GiB (PML4 511)
 //! ```
 //!
@@ -30,6 +31,8 @@ pub const PAGE_HEAP_BASE: u64 = KERNEL_VM_BASE;
 pub const PAGE_HEAP_SIZE: u64 = 1 << 30;
 pub const STACK_ARENA_BASE: u64 = KERNEL_VM_BASE + PAGE_HEAP_SIZE;
 pub const STACK_ARENA_SIZE: u64 = 512 << 20;
+pub const DMA_VMAP_BASE: u64 = 0xffff_c000_8000_0000;
+pub const DMA_VMAP_SIZE: u64 = 512 << 20;
 
 pub const KERNEL_IMAGE_BASE: u64 = 0xffff_ffff_8000_0000;
 
@@ -76,6 +79,7 @@ pub fn static_phys<T>(pointer: *const T) -> u64 {
 
 const _: () = {
     assert!(DIRECT_MAP_BASE + DIRECT_MAP_LIMIT <= KERNEL_VM_BASE);
-    assert!(STACK_ARENA_BASE + STACK_ARENA_SIZE <= KERNEL_VM_BASE + (1 << 39));
+    assert!(STACK_ARENA_BASE + STACK_ARENA_SIZE <= DMA_VMAP_BASE);
+    assert!(DMA_VMAP_BASE + DMA_VMAP_SIZE <= KERNEL_VM_BASE + (1 << 39));
     assert!(KERNEL_VM_BASE + (1 << 39) <= KERNEL_IMAGE_BASE);
 };

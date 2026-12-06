@@ -92,6 +92,23 @@ mod kernel {
         pub pages: usize,
     }
 
+    /// Opaque handle for an allocated Interrupt Remapping Table Entry.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct IrHandle {
+        pub unit_index: u8,
+        pub device_id: u16,
+        pub index: u16,
+    }
+
+    /// Remapped MSI message fields returned by [`alloc_msi_irte`].
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct RemappedMsi {
+        pub address_low: u32,
+        pub address_high: u32,
+        pub data: u16,
+        pub handle: IrHandle,
+    }
+
     struct FaultRing {
         entries: [Option<FaultEvent>; FAULT_RING_CAPACITY],
         next: usize,
@@ -158,6 +175,14 @@ mod kernel {
                 Self::Passthrough => 0,
             }
         }
+
+        fn mapped_2m_pages(&self) -> usize {
+            match self {
+                Self::Vtd(slpt) => slpt.mapped_2m_pages(),
+                Self::AmdVi(pt) => pt.mapped_2m_pages(),
+                Self::Passthrough => 0,
+            }
+        }
     }
 
     struct Domain {
@@ -214,10 +239,23 @@ mod kernel {
         }
     }
 
+    fn parse_cmdline_intremap() -> bool {
+        match crate::cmdline::params().get("saeos.iommu.intremap") {
+            None | Some("on") | Some("1") | Some("true") => true,
+            Some("off") | Some("0") | Some("false") | Some("disabled") => false,
+            Some(other) => {
+                crate::kwarn!("iommu: unknown saeos.iommu.intremap={:?}; using on", other);
+                true
+            }
+        }
+    }
+
     /// Discover firmware IOMMU tables (`DMAR` / `IVRS`), build PCI isolation
-    /// groups, and activate DMA remapping before PCI drivers probe.
+    /// groups, and activate DMA remapping (and Interrupt Remapping if supported)
+    /// before PCI drivers probe.
     pub fn init(rsdp_addr: Option<u64>, devices: &[PciDevice]) {
         let mode = parse_cmdline_mode();
+        let intremap_requested = parse_cmdline_intremap();
         let mut state = STATE.lock();
         state.mode = mode;
 
@@ -235,17 +273,21 @@ mod kernel {
             match dmar::parse(&dmar_bytes) {
                 Ok(table) => {
                     let groups = build_groups(devices, &[]);
-                    match VtdBackend::init(&table, devices, &groups, mode) {
+                    match VtdBackend::init(&table, devices, &groups, mode, intremap_requested) {
                         Ok((backend, group_tables)) => {
                             let domains = build_vtd_domains(&backend, &groups, group_tables, mode);
                             let unit_count = backend.units.len();
                             let aw = backend.units[0].aw.bits();
+                            let qi = backend.qi_enabled();
+                            let ir = backend.ir_enabled();
                             let domain_count = domains.len();
                             state.backend = Backend::IntelVtd(backend);
                             state.domains = domains;
                             crate::kinfo!(
-                                "iommu: intel-vtd active (mode={}, {} unit(s), {}-bit AW, {} domains)",
+                                "iommu: intel-vtd active (mode={}, qi={}, ir={}, {} unit(s), {}-bit AW, {} domains)",
                                 mode.as_str(),
+                                if qi { "on" } else { "off" },
+                                if ir { "on" } else { "off" },
                                 unit_count,
                                 aw,
                                 domain_count
@@ -269,17 +311,19 @@ mod kernel {
                 Ok(table) => {
                     let alias_hints = collect_ivrs_aliases(&table);
                     let groups = build_groups(devices, &alias_hints);
-                    match AmdViBackend::init(&table, devices, &groups, mode) {
+                    match AmdViBackend::init(&table, devices, &groups, mode, intremap_requested) {
                         Ok((backend, group_tables)) => {
                             let domains =
                                 build_amdvi_domains(&backend, &groups, group_tables, mode);
                             let unit_count = backend.units.len();
+                            let ir = backend.ir_enabled();
                             let domain_count = domains.len();
                             state.backend = Backend::AmdVi(backend);
                             state.domains = domains;
                             crate::kinfo!(
-                                "iommu: amd-vi active (mode={}, {} unit(s), 48-bit AW, {} domains)",
+                                "iommu: amd-vi active (mode={}, ir={}, {} unit(s), 48-bit AW, {} domains)",
                                 mode.as_str(),
+                                if ir { "on" } else { "off" },
                                 unit_count,
                                 domain_count
                             );
@@ -408,7 +452,9 @@ mod kernel {
     }
 
     /// Map `pages` contiguous physical frames at `phys` into `device`'s IOMMU
-    /// domain. Returns `Ok(None)` if no strict IOMMU domain covers `device`.
+    /// domain. Automatically promotes 2 MiB-aligned spans (`>= 512` pages) to
+    /// 2 MiB huge I/O pages when hardware supports them. Returns `Ok(None)` if
+    /// no strict IOMMU domain covers `device`.
     pub fn map_dma(
         device: Address,
         phys: PhysAddr,
@@ -416,6 +462,92 @@ mod kernel {
         constraints: DmaConstraints,
         access: DmaAccess,
     ) -> Result<Option<DmaMapping>, DmaError> {
+        const PAGE_2M: u64 = 2 * 1024 * 1024;
+        const PAGES_PER_2M: usize = 512;
+
+        let mut state = STATE.lock();
+        if state.mode != IommuMode::Strict || state.backend_kind() == BackendKind::None {
+            return Ok(None);
+        }
+
+        let Some(domain_idx) = state
+            .domains
+            .iter()
+            .position(|d| d.members.contains(&device))
+        else {
+            return Ok(None);
+        };
+
+        let unit_index = state.domains[domain_idx].unit_index;
+        let allow_2m = match &state.backend {
+            Backend::IntelVtd(vtd) => vtd.units[unit_index].caps.supports_2m_pages(),
+            Backend::AmdVi(_) => true,
+            Backend::None => false,
+        };
+
+        let mut effective_constraints = constraints;
+        if allow_2m
+            && pages >= PAGES_PER_2M
+            && phys.0.is_multiple_of(PAGE_2M)
+            && constraints.boundary.is_none_or(|b| b >= PAGE_2M)
+        {
+            effective_constraints.alignment = effective_constraints.alignment.max(PAGE_2M);
+        }
+
+        let (domain_id, iova) = {
+            let domain = &mut state.domains[domain_idx];
+            let Some(allocator) = domain.iova.as_mut() else {
+                return Ok(None);
+            };
+            let iova = allocator
+                .alloc(pages, effective_constraints)
+                .ok_or(DmaError::OutOfMemory)?;
+            (domain.id, iova)
+        };
+
+        let map_result = match &mut state.domains[domain_idx].table {
+            DomainTable::Vtd(slpt) => slpt.map_pages(iova, phys.0, pages, access, allow_2m),
+            DomainTable::AmdVi(pt) => pt.map_pages(iova, phys.0, pages, access, allow_2m),
+            DomainTable::Passthrough => return Ok(None),
+        };
+
+        if let Err(error) = map_result {
+            if let Some(allocator) = state.domains[domain_idx].iova.as_mut() {
+                allocator.free(iova, pages);
+            }
+            crate::kerror!("iommu: map_dma({}) failed: {}", device, error);
+            return Err(DmaError::OutOfMemory);
+        }
+
+        // Under VT-d Caching Mode (`CAP.CM == 1`), even non-present -> present
+        // mappings require an IOTLB flush so QEMU/virtualized IOMMU drops negative cache entries.
+        if let Backend::IntelVtd(ref mut vtd) = state.backend
+            && vtd.units[unit_index].caps.caching_mode()
+        {
+            let _ = vtd.units[unit_index].invalidate_iotlb_pages(domain_id, iova, pages);
+        }
+
+        Ok(Some(DmaMapping {
+            domain_id,
+            iova,
+            pages,
+        }))
+    }
+
+    /// Map arbitrary non-contiguous 4 KiB physical `frames` into a single
+    /// contiguous IOVA window in `device`'s IOMMU domain. Returns `Ok(None)`
+    /// if no strict IOMMU domain covers `device`.
+    pub fn map_dma_scatter(
+        device: Address,
+        frames: &[PhysFrame],
+        constraints: DmaConstraints,
+        access: DmaAccess,
+    ) -> Result<Option<DmaMapping>, DmaError> {
+        let pages = frames.len();
+        if pages == 0 {
+            return Err(DmaError::TooLarge);
+        }
+
         let mut state = STATE.lock();
         if state.mode != IommuMode::Strict || state.backend_kind() == BackendKind::None {
             return Ok(None);
@@ -441,8 +573,8 @@ mod kernel {
         };
 
         let map_result = match &mut state.domains[domain_idx].table {
-            DomainTable::Vtd(slpt) => slpt.map_pages(iova, phys.0, pages, access),
-            DomainTable::AmdVi(pt) => pt.map_pages(iova, phys.0, pages, access),
+            DomainTable::Vtd(slpt) => slpt.map_scatter(iova, frames, access),
+            DomainTable::AmdVi(pt) => pt.map_scatter(iova, frames, access),
             DomainTable::Passthrough => return Ok(None),
         };
 
@@ -450,13 +582,11 @@ mod kernel {
             if let Some(allocator) = state.domains[domain_idx].iova.as_mut() {
                 allocator.free(iova, pages);
             }
-            crate::kerror!("iommu: map_dma({}) failed: {}", device, error);
+            crate::kerror!("iommu: map_dma_scatter({}) failed: {}", device, error);
             return Err(DmaError::OutOfMemory);
         }
 
-        // Under VT-d Caching Mode (`CAP.CM == 1`), even non-present -> present
-        // mappings require an IOTLB flush so QEMU/virtualized IOMMU drops negative cache entries.
-        if let Backend::IntelVtd(ref vtd) = state.backend
+        if let Backend::IntelVtd(ref mut vtd) = state.backend
             && vtd.units[unit_index].caps.caching_mode()
         {
             let _ = vtd.units[unit_index].invalidate_iotlb_pages(domain_id, iova, pages);
@@ -467,6 +597,27 @@ mod kernel {
             iova,
             pages,
         }))
+    }
+
+    /// Allocate an Interrupt Remapping entry for PCI `device` targeting
+    /// `(dest_apic_id, vector)`. Returns `None` if Interrupt Remapping is not active.
+    pub fn alloc_msi_irte(device: Address, dest_apic_id: u8, vector: u8) -> Option<RemappedMsi> {
+        let mut state = STATE.lock();
+        match &mut state.backend {
+            Backend::IntelVtd(vtd) => vtd.alloc_msi_irte(device, dest_apic_id, vector),
+            Backend::AmdVi(amdvi) => amdvi.alloc_msi_irte(device, dest_apic_id, vector),
+            Backend::None => None,
+        }
+    }
+
+    /// Release a previously allocated PCI MSI Interrupt Remapping entry.
+    pub fn free_irte(handle: IrHandle) {
+        let mut state = STATE.lock();
+        match &mut state.backend {
+            Backend::IntelVtd(vtd) => vtd.free_irte(handle),
+            Backend::AmdVi(amdvi) => amdvi.free_irte(handle),
+            Backend::None => {}
+        }
     }
 
     /// Unmap a previously mapped DMA region, invalidate the IOTLB, reclaim
@@ -534,6 +685,41 @@ mod kernel {
         state.backend_kind() != BackendKind::None && state.mode != IommuMode::Off
     }
 
+    pub fn queued_invalidation_enabled() -> bool {
+        let state = STATE.lock();
+        match &state.backend {
+            Backend::IntelVtd(vtd) => vtd.qi_enabled(),
+            Backend::AmdVi(_) | Backend::None => false,
+        }
+    }
+
+    pub fn intremap_enabled() -> bool {
+        let state = STATE.lock();
+        match &state.backend {
+            Backend::IntelVtd(vtd) => vtd.ir_enabled(),
+            Backend::AmdVi(amdvi) => amdvi.ir_enabled(),
+            Backend::None => false,
+        }
+    }
+
+    pub fn irte_count() -> usize {
+        let state = STATE.lock();
+        match &state.backend {
+            Backend::IntelVtd(vtd) => vtd.irte_count(),
+            Backend::AmdVi(amdvi) => amdvi.irte_count(),
+            Backend::None => 0,
+        }
+    }
+
+    pub fn mapped_2m_pages() -> usize {
+        let state = STATE.lock();
+        state
+            .domains
+            .iter()
+            .map(|d| d.table.mapped_2m_pages())
+            .sum()
+    }
+
     pub fn fault_count() -> u64 {
         FAULT_COUNT.load(Ordering::Relaxed)
     }
@@ -558,29 +744,55 @@ mod kernel {
         match &state.backend {
             Backend::None => None,
             Backend::IntelVtd(vtd) => Some(alloc::format!(
-                "Intel VT-d ({}, {} unit(s), {}-bit AW, {} domains)",
+                "Intel VT-d ({}, qi={}, ir={}, {} unit(s), {}-bit AW, {} domains)",
                 state.mode.as_str(),
+                if vtd.qi_enabled() { "on" } else { "off" },
+                if vtd.ir_enabled() { "on" } else { "off" },
                 vtd.units.len(),
                 vtd.units[0].aw.bits(),
                 state.domains.len()
             )),
             Backend::AmdVi(amdvi) => Some(alloc::format!(
-                "AMD-Vi ({}, {} unit(s), 48-bit AW, {} domains)",
+                "AMD-Vi ({}, ir={}, {} unit(s), 48-bit AW, {} domains)",
                 state.mode.as_str(),
+                if amdvi.ir_enabled() { "on" } else { "off" },
                 amdvi.units.len(),
                 state.domains.len()
             )),
         }
     }
 
-    /// `/proc/iommu`: backend, policy mode, hardware units, domains, and faults.
+    /// `/proc/iommu`: backend, policy mode, QI/IR state, hardware units, domains, and faults.
     #[cfg(feature = "procfs")]
     pub fn proc_text() -> Vec<u8> {
         poll_faults();
         let mut text = String::new();
         let state = STATE.lock();
+        let qi = match &state.backend {
+            Backend::IntelVtd(vtd) => vtd.qi_enabled(),
+            _ => false,
+        };
+        let (ir, irtes) = match &state.backend {
+            Backend::IntelVtd(vtd) => (vtd.ir_enabled(), vtd.irte_count()),
+            Backend::AmdVi(amdvi) => (amdvi.ir_enabled(), amdvi.irte_count()),
+            Backend::None => (false, 0),
+        };
+        let huge_2m: usize = state
+            .domains
+            .iter()
+            .map(|d| d.table.mapped_2m_pages())
+            .sum();
+
         let _ = writeln!(text, "backend: {}", state.backend_kind().as_str());
         let _ = writeln!(text, "mode: {}", state.mode.as_str());
+        let _ = writeln!(
+            text,
+            "queued_invalidation: {}",
+            if qi { "on" } else { "off" }
+        );
+        let _ = writeln!(text, "intremap: {}", if ir { "on" } else { "off" });
+        let _ = writeln!(text, "irtes: {}", irtes);
+        let _ = writeln!(text, "mapped_2m_pages: {}", huge_2m);
         let _ = writeln!(text, "faults: {}", fault_count());
 
         match &state.backend {
@@ -589,7 +801,7 @@ mod kernel {
                 for unit in &vtd.units {
                     let _ = writeln!(
                         text,
-                        "unit {}: intel-vtd base={:#x} seg={} aw={}bit coherent={} cm={} pt={} irq={:?}",
+                        "unit {}: intel-vtd base={:#x} seg={} aw={}bit coherent={} cm={} pt={} qi={} ir={} 2m={} irq={:?}",
                         unit.index,
                         unit.register_base,
                         unit.segment,
@@ -597,6 +809,9 @@ mod kernel {
                         unit.caps.coherent(),
                         unit.caps.caching_mode(),
                         unit.caps.pass_through(),
+                        unit.qi_enabled(),
+                        unit.ir_enabled(),
+                        unit.caps.supports_2m_pages(),
                         unit.fault_vector
                     );
                 }
@@ -605,11 +820,13 @@ mod kernel {
                 for unit in &amdvi.units {
                     let _ = writeln!(
                         text,
-                        "unit {}: amd-vi base={:#x} seg={} dev={} aw=48bit irq={:?}",
+                        "unit {}: amd-vi base={:#x} seg={} dev={} aw=48bit efr={:#x} ir={} irq={:?}",
                         unit.index,
                         unit.ivhd.iommu_base,
                         unit.ivhd.segment,
                         Address::from_requester_id(unit.ivhd.device_id),
+                        unit.efr,
+                        unit.ir_enabled,
                         unit.event_vector
                     );
                 }
@@ -619,10 +836,11 @@ mod kernel {
         for domain in &state.domains {
             let _ = write!(
                 text,
-                "domain {}: unit={} pages={} reserved={} devs=",
+                "domain {}: unit={} pages={} pages_2m={} reserved={} devs=",
                 domain.id,
                 domain.unit_index,
                 domain.table.mapped_pages(),
+                domain.table.mapped_2m_pages(),
                 domain.reserved_regions
             );
             for (i, member) in domain.members.iter().enumerate() {

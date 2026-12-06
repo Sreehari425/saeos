@@ -1,12 +1,16 @@
 //! Intel VT-d (`DMAR`) hardware DMA Remapping backend.
 
-use super::dmar::{DmarTable, Drhd, Rmrr, SCOPE_PCI_ENDPOINT, SCOPE_PCI_SUB_HIERARCHY};
+use super::dmar::{
+    DmarTable, Drhd, Rmrr, SCOPE_IOAPIC, SCOPE_PCI_ENDPOINT, SCOPE_PCI_SUB_HIERARCHY,
+    resolve_scope_sid,
+};
 use super::group::IommuGroup;
 use super::vtd_tables::{
-    AddressWidth, ContextEntry, RootEntry, SlptEntry, VtdCaps, VtdFaultRecord, ccmd, fault, gcmd,
-    iotlb, pmen, reg,
+    AddressWidth, ContextEntry, QiDescriptor, RootEntry, SlptEntry, VtdCaps, VtdFaultRecord,
+    VtdIrte, ccmd, fault, gcmd, iotlb, iqa_reg, irta_reg, pmen, reg, remappable_ioapic_rte,
+    remappable_msi_address,
 };
-use super::{DmaAccess, FaultEvent, IommuMode, record_fault};
+use super::{DmaAccess, FaultEvent, IommuMode, IrHandle, RemappedMsi, record_fault};
 use crate::arch::x86_64::{cpu, interrupt_controller, vectors};
 use crate::drivers::pci::{config::Address, device::PciDevice, msi};
 use crate::mm::frame::{self, AllocationConstraints, AllocationOrder, PhysAddr, PhysFrame};
@@ -18,6 +22,13 @@ use core::sync::atomic::{Ordering, fence};
 
 const MAX_WAIT_ITERS: usize = 1_000_000;
 const MAX_FAULT_UNITS: usize = 8;
+const PAGE_2M: u64 = 2 * 1024 * 1024;
+const PAGES_PER_2M: usize = 512;
+/// 4 KiB Invalidation Queue = 256 × 16-byte descriptors (`QS = 0`).
+const QI_RING_ENTRIES: usize = 256;
+/// 4 KiB Interrupt Remapping Table = 256 × 16-byte IRTEs (`S = 7`).
+const IRTA_SIZE_ORDER: u8 = 7;
+const IRTE_COUNT: usize = 256;
 
 #[derive(Clone, Copy)]
 struct FaultUnitInfo {
@@ -87,6 +98,7 @@ pub struct Slpt {
     coherent: bool,
     snoop: bool,
     mapped_pages: usize,
+    mapped_2m_pages: usize,
 }
 
 impl Slpt {
@@ -99,6 +111,7 @@ impl Slpt {
             coherent,
             snoop,
             mapped_pages: 0,
+            mapped_2m_pages: 0,
         })
     }
 
@@ -110,6 +123,10 @@ impl Slpt {
         self.mapped_pages
     }
 
+    pub fn mapped_2m_pages(&self) -> usize {
+        self.mapped_2m_pages
+    }
+
     fn table_ptr(frame_phys: u64) -> *mut SlptEntry {
         phys_to_virt(PhysAddr(frame_phys)).0 as *mut SlptEntry
     }
@@ -118,38 +135,92 @@ impl Slpt {
         ((iova >> (12 + level * 9)) & 0x1ff) as usize
     }
 
-    /// Map `pages` contiguous 4 KiB pages starting at `iova` -> `phys`.
+    fn ensure_dir_child(&self, table_phys: u64, idx: usize) -> Result<u64, &'static str> {
+        let slot = unsafe { Self::table_ptr(table_phys).add(idx) };
+        let entry = unsafe { read_volatile(slot) };
+        if entry.is_present() {
+            Ok(entry.phys())
+        } else {
+            let child = alloc_zeroed_page().ok_or("vtd: out of memory for SLPT")?;
+            flush_if_needed(
+                self.coherent,
+                phys_to_virt(PhysAddr(child.0)).0 as usize,
+                4096,
+            );
+            let dir = SlptEntry::directory(child.0);
+            unsafe { write_volatile(slot, dir) };
+            flush_if_needed(self.coherent, slot as usize, 8);
+            Ok(child.0)
+        }
+    }
+
+    /// Map `pages` contiguous 4 KiB pages starting at `iova` -> `phys`,
+    /// automatically promoting 2 MiB-aligned spans to Level-1 superpages when
+    /// `allow_2m` is true.
     pub fn map_pages(
         &mut self,
         iova: u64,
         phys: u64,
         pages: usize,
         access: DmaAccess,
+        allow_2m: bool,
     ) -> Result<(), &'static str> {
         let top_level = self.aw.levels() - 1;
-        for page in 0..pages {
-            let offset = (page as u64) * 4096;
-            let cur_iova = iova + offset;
-            let cur_phys = phys + offset;
+        let mut done = 0usize;
+        while done < pages {
+            let rem = pages - done;
+            let cur_iova = iova + (done as u64) * 4096;
+            let cur_phys = phys + (done as u64) * 4096;
+
+            if allow_2m
+                && rem >= PAGES_PER_2M
+                && cur_iova.is_multiple_of(PAGE_2M)
+                && cur_phys.is_multiple_of(PAGE_2M)
+            {
+                let mut table_phys = self.root.0;
+                for level in (2..=top_level).rev() {
+                    let idx = Self::level_index(cur_iova, level);
+                    table_phys = match self.ensure_dir_child(table_phys, idx) {
+                        Ok(next) => next,
+                        Err(err) => {
+                            if done > 0 {
+                                let freed = self.unmap_pages(iova, done);
+                                for frame in freed {
+                                    frame::release_contiguous(frame, AllocationOrder::ZERO);
+                                }
+                            }
+                            return Err(err);
+                        }
+                    };
+                }
+                let pd_idx = Self::level_index(cur_iova, 1);
+                let slot = unsafe { Self::table_ptr(table_phys).add(pd_idx) };
+                let prev = unsafe { read_volatile(slot) };
+                if !prev.is_present() {
+                    let leaf = SlptEntry::leaf_2m(cur_phys, access.read, access.write, self.snoop);
+                    unsafe { write_volatile(slot, leaf) };
+                    flush_if_needed(self.coherent, slot as usize, 8);
+                    self.mapped_2m_pages += 1;
+                    self.mapped_pages += PAGES_PER_2M;
+                    done += PAGES_PER_2M;
+                    continue;
+                }
+            }
 
             let mut table_phys = self.root.0;
             for level in (1..=top_level).rev() {
                 let idx = Self::level_index(cur_iova, level);
-                let slot = unsafe { Self::table_ptr(table_phys).add(idx) };
-                let entry = unsafe { read_volatile(slot) };
-                table_phys = if entry.is_present() {
-                    entry.phys()
-                } else {
-                    let child = alloc_zeroed_page().ok_or("vtd: out of memory for SLPT")?;
-                    flush_if_needed(
-                        self.coherent,
-                        phys_to_virt(PhysAddr(child.0)).0 as usize,
-                        4096,
-                    );
-                    let dir = SlptEntry::directory(child.0);
-                    unsafe { write_volatile(slot, dir) };
-                    flush_if_needed(self.coherent, slot as usize, 8);
-                    child.0
+                table_phys = match self.ensure_dir_child(table_phys, idx) {
+                    Ok(next) => next,
+                    Err(err) => {
+                        if done > 0 {
+                            let freed = self.unmap_pages(iova, done);
+                            for frame in freed {
+                                frame::release_contiguous(frame, AllocationOrder::ZERO);
+                            }
+                        }
+                        return Err(err);
+                    }
                 };
             }
 
@@ -162,50 +233,113 @@ impl Slpt {
             if !prev.is_present() {
                 self.mapped_pages += 1;
             }
+            done += 1;
         }
         fence(Ordering::SeqCst);
         Ok(())
     }
 
-    /// Unmap `pages` 4 KiB pages starting at `iova`, pruning any now-empty
-    /// intermediate page tables. Returns freed page-table frames to release
-    /// **after** IOTLB invalidation completes.
+    /// Map arbitrary non-contiguous 4 KiB physical `frames` into one contiguous
+    /// IOVA window starting at `iova`.
+    pub fn map_scatter(
+        &mut self,
+        iova: u64,
+        frames: &[PhysFrame],
+        access: DmaAccess,
+    ) -> Result<(), &'static str> {
+        let top_level = self.aw.levels() - 1;
+        for (index, &frame) in frames.iter().enumerate() {
+            let cur_iova = iova + (index as u64) * 4096;
+            let mut table_phys = self.root.0;
+            for level in (1..=top_level).rev() {
+                let idx = Self::level_index(cur_iova, level);
+                table_phys = match self.ensure_dir_child(table_phys, idx) {
+                    Ok(next) => next,
+                    Err(err) => {
+                        if index > 0 {
+                            let freed = self.unmap_pages(iova, index);
+                            for pt in freed {
+                                frame::release_contiguous(pt, AllocationOrder::ZERO);
+                            }
+                        }
+                        return Err(err);
+                    }
+                };
+            }
+
+            let leaf_idx = Self::level_index(cur_iova, 0);
+            let slot = unsafe { Self::table_ptr(table_phys).add(leaf_idx) };
+            let prev = unsafe { read_volatile(slot) };
+            let leaf = SlptEntry::leaf(frame.0, access.read, access.write, self.snoop);
+            unsafe { write_volatile(slot, leaf) };
+            flush_if_needed(self.coherent, slot as usize, 8);
+            if !prev.is_present() {
+                self.mapped_pages += 1;
+            }
+        }
+        fence(Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Unmap `pages` 4 KiB pages starting at `iova` (handling both 2 MiB and
+    /// 4 KiB leaves), pruning any now-empty intermediate page tables. Returns
+    /// freed page-table frames to release **after** IOTLB invalidation completes.
     pub fn unmap_pages(&mut self, iova: u64, pages: usize) -> Vec<PhysFrame> {
         let top_level = self.aw.levels() - 1;
         let mut freed_tables = Vec::new();
+        let mut done = 0usize;
 
-        for page in 0..pages {
-            let cur_iova = iova + (page as u64) * 4096;
-            // Record the walk path `(table_phys, index)` from top down to level 0.
+        while done < pages {
+            let cur_iova = iova + (done as u64) * 4096;
             let mut path = [(0u64, 0usize); 4];
             let mut table_phys = self.root.0;
-            let mut reached_leaf = true;
-            for level in (0..=top_level).rev() {
+            let mut reached = true;
+            let mut superpage = false;
+
+            for level in (1..=top_level).rev() {
                 let idx = Self::level_index(cur_iova, level);
                 path[level] = (table_phys, idx);
-                if level > 0 {
-                    let entry = unsafe { read_volatile(Self::table_ptr(table_phys).add(idx)) };
-                    if !entry.is_present() {
-                        reached_leaf = false;
-                        break;
-                    }
-                    table_phys = entry.phys();
+                let entry = unsafe { read_volatile(Self::table_ptr(table_phys).add(idx)) };
+                if !entry.is_present() {
+                    reached = false;
+                    break;
                 }
+                if level == 1 && entry.is_superpage() {
+                    superpage = true;
+                    break;
+                }
+                table_phys = entry.phys();
             }
-            if !reached_leaf {
+
+            if !reached {
+                done += 1;
                 continue;
             }
 
-            let (pt_phys, leaf_idx) = path[0];
-            let leaf_slot = unsafe { Self::table_ptr(pt_phys).add(leaf_idx) };
-            if unsafe { read_volatile(leaf_slot) }.is_present() {
-                unsafe { write_volatile(leaf_slot, SlptEntry::EMPTY) };
-                flush_if_needed(self.coherent, leaf_slot as usize, 8);
-                self.mapped_pages = self.mapped_pages.saturating_sub(1);
-            }
+            let prune_start = if superpage {
+                let (pd_phys, pd_idx) = path[1];
+                let pd_slot = unsafe { Self::table_ptr(pd_phys).add(pd_idx) };
+                unsafe { write_volatile(pd_slot, SlptEntry::EMPTY) };
+                flush_if_needed(self.coherent, pd_slot as usize, 8);
+                self.mapped_2m_pages = self.mapped_2m_pages.saturating_sub(1);
+                self.mapped_pages = self.mapped_pages.saturating_sub(PAGES_PER_2M);
+                done += PAGES_PER_2M.min(pages - done);
+                1
+            } else {
+                let leaf_idx = Self::level_index(cur_iova, 0);
+                path[0] = (table_phys, leaf_idx);
+                let leaf_slot = unsafe { Self::table_ptr(table_phys).add(leaf_idx) };
+                if unsafe { read_volatile(leaf_slot) }.is_present() {
+                    unsafe { write_volatile(leaf_slot, SlptEntry::EMPTY) };
+                    flush_if_needed(self.coherent, leaf_slot as usize, 8);
+                    self.mapped_pages = self.mapped_pages.saturating_sub(1);
+                }
+                done += 1;
+                0
+            };
 
             // Prune empty non-root page tables upward.
-            for level in 0..top_level {
+            for level in prune_start..top_level {
                 let child_phys = path[level].0;
                 if !Self::table_is_empty(child_phys) {
                     break;
@@ -233,6 +367,74 @@ impl Slpt {
     }
 }
 
+/// Hardware Queued Invalidation ring (`IQA`/`IQH`/`IQT`) owned by a `VtdUnit`.
+struct InvalidationQueue {
+    ring: PhysFrame,
+    tail: usize,
+    wait_page: PhysFrame,
+    seq: u32,
+}
+
+/// Hardware Interrupt Remapping Table (`IRTA`, 256 IRTEs) owned by a `VtdUnit`.
+struct InterruptRemapTable {
+    table: PhysFrame,
+    /// Allocation bitmap for `0..256` IRTE handles (`1` = allocated).
+    used: [u64; 4],
+    allocated: usize,
+}
+
+impl InterruptRemapTable {
+    fn new(coherent: bool) -> Option<Self> {
+        let table = alloc_zeroed_page()?;
+        flush_if_needed(coherent, phys_to_virt(PhysAddr(table.0)).0 as usize, 4096);
+        Some(Self {
+            table,
+            used: [0; 4],
+            allocated: 0,
+        })
+    }
+
+    fn alloc_slot(&mut self) -> Option<u16> {
+        for (word_idx, word) in self.used.iter_mut().enumerate() {
+            if *word != u64::MAX {
+                let bit = (!*word).trailing_zeros() as usize;
+                let handle = word_idx * 64 + bit;
+                if handle < IRTE_COUNT {
+                    *word |= 1u64 << bit;
+                    self.allocated += 1;
+                    return Some(handle as u16);
+                }
+            }
+        }
+        None
+    }
+
+    fn free_slot(&mut self, handle: u16) {
+        let idx = handle as usize;
+        if idx < IRTE_COUNT {
+            let mask = 1u64 << (idx % 64);
+            if self.used[idx / 64] & mask != 0 {
+                self.used[idx / 64] &= !mask;
+                self.allocated = self.allocated.saturating_sub(1);
+            }
+        }
+    }
+
+    fn write_entry(&self, handle: u16, entry: VtdIrte, coherent: bool) {
+        let slot = unsafe {
+            (phys_to_virt(PhysAddr(self.table.0)).0 as *mut VtdIrte).add(handle as usize)
+        };
+        unsafe {
+            // Write high (SID/SVT) before low (Present bit).
+            write_volatile(&raw mut (*slot).high, entry.high);
+            fence(Ordering::SeqCst);
+            write_volatile(&raw mut (*slot).low, entry.low);
+        }
+        flush_if_needed(coherent, slot as usize, 16);
+        fence(Ordering::SeqCst);
+    }
+}
+
 /// One Intel VT-d DMA Remapping Hardware Unit (`DRHD`).
 pub struct VtdUnit {
     pub index: u8,
@@ -241,11 +443,15 @@ pub struct VtdUnit {
     pub segment: u16,
     pub include_pci_all: bool,
     pub explicit_bdfs: Vec<u16>,
+    /// `(ioapic_madt_id, resolved_source_id)` from `DMAR` `SCOPE_IOAPIC` entries.
+    pub ioapic_sids: Vec<(u8, u16)>,
     pub caps: VtdCaps,
     pub aw: AddressWidth,
     root_table: PhysFrame,
     /// Allocated 4 KiB Context Tables, indexed by PCI bus number (`0..256`).
     context_tables: [Option<PhysFrame>; 256],
+    qi: Option<InvalidationQueue>,
+    ir: Option<InterruptRemapTable>,
     pub fault_vector: Option<u8>,
 }
 
@@ -283,6 +489,7 @@ impl VtdUnit {
         );
 
         let explicit_bdfs = resolve_scopes(&drhd.scopes, devices);
+        let ioapic_sids = resolve_ioapic_scopes(&drhd.scopes, devices);
 
         Ok(Self {
             index,
@@ -291,12 +498,27 @@ impl VtdUnit {
             segment: drhd.segment,
             include_pci_all: drhd.include_pci_all(),
             explicit_bdfs,
+            ioapic_sids,
             caps,
             aw,
             root_table,
             context_tables: [None; 256],
+            qi: None,
+            ir: None,
             fault_vector: None,
         })
+    }
+
+    pub fn qi_enabled(&self) -> bool {
+        self.qi.is_some()
+    }
+
+    pub fn ir_enabled(&self) -> bool {
+        self.ir.is_some()
+    }
+
+    pub fn irte_count(&self) -> usize {
+        self.ir.as_ref().map_or(0, |ir| ir.allocated)
     }
 
     fn flush_write_buffers(&self) {
@@ -335,6 +557,18 @@ impl VtdUnit {
             }
         }
         let gsts = read32(self.mmio_base, reg::GSTS);
+        if gsts & gcmd::IRE != 0 {
+            let cmd = (gsts & gcmd::PRESERVE_MASK) & !gcmd::IRE;
+            write32(self.mmio_base, reg::GCMD, cmd);
+            self.wait_gsts(gcmd::IRE, 0)?;
+        }
+        let gsts = read32(self.mmio_base, reg::GSTS);
+        if gsts & gcmd::QIE != 0 {
+            let cmd = (gsts & gcmd::PRESERVE_MASK) & !gcmd::QIE;
+            write32(self.mmio_base, reg::GCMD, cmd);
+            self.wait_gsts(gcmd::QIE, 0)?;
+        }
+        let gsts = read32(self.mmio_base, reg::GSTS);
         if gsts & gcmd::TE != 0 {
             let cmd = (gsts & gcmd::PRESERVE_MASK) & !gcmd::TE;
             write32(self.mmio_base, reg::GCMD, cmd);
@@ -343,8 +577,187 @@ impl VtdUnit {
         Ok(())
     }
 
-    fn install_root_and_enable(&mut self) -> Result<(), &'static str> {
+    fn enable_qi(&mut self) -> Result<(), &'static str> {
+        if !self.caps.qi() {
+            return Ok(());
+        }
+        let ring = alloc_zeroed_page().ok_or("vtd: out of memory for QI ring")?;
+        let wait_page = alloc_zeroed_page().ok_or("vtd: out of memory for QI wait page")?;
+        flush_if_needed(
+            self.caps.coherent(),
+            phys_to_virt(PhysAddr(ring.0)).0 as usize,
+            4096,
+        );
+        write64(self.mmio_base, reg::IQT, 0);
+        write64(self.mmio_base, reg::IQA, iqa_reg(ring.0, 0));
+
+        let gsts = read32(self.mmio_base, reg::GSTS) & gcmd::PRESERVE_MASK;
+        write32(self.mmio_base, reg::GCMD, gsts | gcmd::QIE);
+        self.wait_gsts(gcmd::QIE, gcmd::QIE)?;
+
+        self.qi = Some(InvalidationQueue {
+            ring,
+            tail: 0,
+            wait_page,
+            seq: 0,
+        });
+        Ok(())
+    }
+
+    fn submit_qi(&mut self, descriptors: &[QiDescriptor]) -> Result<(), &'static str> {
+        let coherent = self.caps.coherent();
+        let mmio = self.mmio_base;
+        let qi = self.qi.as_mut().ok_or("vtd: QI not enabled")?;
+
+        qi.seq = qi.seq.wrapping_add(1).max(1);
+        let expected = qi.seq;
+        let wait_desc = QiDescriptor::wait(qi.wait_page.0, expected);
+
+        let ring_base = phys_to_virt(PhysAddr(qi.ring.0)).0 as *mut QiDescriptor;
+        for &desc in descriptors.iter().chain(core::iter::once(&wait_desc)) {
+            let slot = unsafe { ring_base.add(qi.tail) };
+            unsafe {
+                write_volatile(&raw mut (*slot).low, desc.low);
+                write_volatile(&raw mut (*slot).high, desc.high);
+            }
+            flush_if_needed(coherent, slot as usize, 16);
+            qi.tail = (qi.tail + 1) % QI_RING_ENTRIES;
+        }
+
+        fence(Ordering::SeqCst);
+        write64(mmio, reg::IQT, (qi.tail * 16) as u64);
+
+        let wait_ptr = phys_to_virt(PhysAddr(qi.wait_page.0)).0 as *const u32;
+        for _ in 0..MAX_WAIT_ITERS {
+            if unsafe { read_volatile(wait_ptr) } == expected {
+                return Ok(());
+            }
+            let fsts = read32(mmio, reg::FSTS);
+            if fsts & (fault::FSTS_IQE | fault::FSTS_ICE | fault::FSTS_ITE) != 0 {
+                write32(
+                    mmio,
+                    reg::FSTS,
+                    fsts & (fault::FSTS_IQE | fault::FSTS_ICE | fault::FSTS_ITE),
+                );
+                return Err("vtd: queued invalidation hardware error");
+            }
+            cpu::pause();
+        }
+        Err("vtd: queued invalidation timed out")
+    }
+
+    fn enable_ir(&mut self) -> Result<(), &'static str> {
+        if !self.caps.ir() || self.qi.is_none() {
+            return Ok(());
+        }
+        let Some(_) = interrupt_controller::msi_destination() else {
+            return Ok(());
+        };
+
+        let mut irt =
+            InterruptRemapTable::new(self.caps.coherent()).ok_or("vtd: out of memory for IRTA")?;
+
+        // Program IRTA register and latch via SIRTP.
+        write64(
+            self.mmio_base,
+            reg::IRTA,
+            irta_reg(irt.table.0, IRTA_SIZE_ORDER, false),
+        );
+        let gsts = read32(self.mmio_base, reg::GSTS) & gcmd::PRESERVE_MASK;
+        write32(self.mmio_base, reg::GCMD, gsts | gcmd::SIRTP);
+        self.wait_gsts(gcmd::SIRTP, gcmd::SIRTP)?;
+        self.submit_qi(&[QiDescriptor::iec_global()])?;
+
+        // Convert every active IOAPIC route governed by this unit to remappable
+        // format before turning IRE on (CPU IF=0 here, so completely atomic).
+        let routes = interrupt_controller::ioapic_routes();
+        for route in routes {
+            let Some(&(_, ioapic_sid)) = self
+                .ioapic_sids
+                .iter()
+                .find(|&&(id, _)| id == route.ioapic_id)
+            else {
+                continue;
+            };
+            let handle = irt
+                .alloc_slot()
+                .ok_or("vtd: out of IRTEs for IOAPIC routes")?;
+            let irte = VtdIrte::remapped(
+                route.dest_apic_id,
+                route.vector,
+                route.level_triggered,
+                ioapic_sid,
+            );
+            irt.write_entry(handle, irte, self.caps.coherent());
+            let (low, high) = remappable_ioapic_rte(
+                handle,
+                route.vector,
+                route.active_low,
+                route.level_triggered,
+                route.masked,
+            );
+            interrupt_controller::write_ioapic_rte_raw(route.ioapic_id, route.pin, low, high);
+        }
+
+        // Enable Interrupt Remapping (`IRE = 1`) with Compatibility Format
+        // Interrupts disabled (`CFI = 0`) so unremapped physical MSIs are blocked.
+        let gsts = (read32(self.mmio_base, reg::GSTS) & gcmd::PRESERVE_MASK) & !gcmd::CFI;
+        write32(self.mmio_base, reg::GCMD, gsts | gcmd::IRE);
+        self.wait_gsts(gcmd::IRE, gcmd::IRE)?;
+        self.submit_qi(&[QiDescriptor::iec_global()])?;
+
+        self.ir = Some(irt);
+        Ok(())
+    }
+
+    pub fn alloc_msi_irte(
+        &mut self,
+        source_id: u16,
+        dest_apic_id: u8,
+        vector: u8,
+    ) -> Option<RemappedMsi> {
+        let coherent = self.caps.coherent();
+        let unit_index = self.index;
+        let handle = {
+            let irt = self.ir.as_mut()?;
+            let handle = irt.alloc_slot()?;
+            let entry = VtdIrte::remapped(dest_apic_id, vector, false, source_id);
+            irt.write_entry(handle, entry, coherent);
+            handle
+        };
+        if let Err(error) = self.submit_qi(&[QiDescriptor::iec_index(handle, 0)]) {
+            crate::kerror!("iommu: vtd IEC flush on alloc failed: {}", error);
+        }
+        Some(RemappedMsi {
+            address_low: remappable_msi_address(handle),
+            address_high: 0,
+            data: 0,
+            handle: IrHandle {
+                unit_index,
+                device_id: source_id,
+                index: handle,
+            },
+        })
+    }
+
+    pub fn free_irte(&mut self, handle: u16) {
+        let coherent = self.caps.coherent();
+        if let Some(irt) = self.ir.as_mut() {
+            irt.write_entry(handle, VtdIrte::EMPTY, coherent);
+            irt.free_slot(handle);
+        }
+        if self.qi.is_some()
+            && let Err(error) = self.submit_qi(&[QiDescriptor::iec_index(handle, 0)])
+        {
+            crate::kerror!("iommu: vtd IEC flush on free failed: {}", error);
+        }
+    }
+
+    fn install_root_and_enable(&mut self, enable_ir: bool) -> Result<(), &'static str> {
         self.disable_if_enabled()?;
+
+        // Enable Queued Invalidation before invalidating caches or enabling IR.
+        self.enable_qi()?;
 
         // Program legacy Root Table pointer and latch via SRTP.
         write64(self.mmio_base, reg::RTADDR, self.root_table.0);
@@ -363,6 +776,11 @@ impl VtdUnit {
         let gsts = read32(self.mmio_base, reg::GSTS) & gcmd::PRESERVE_MASK;
         write32(self.mmio_base, reg::GCMD, gsts | gcmd::TE);
         self.wait_gsts(gcmd::TE, gcmd::TE)?;
+
+        // Enable Interrupt Remapping if requested and supported.
+        if enable_ir {
+            self.enable_ir()?;
+        }
         Ok(())
     }
 
@@ -402,7 +820,10 @@ impl VtdUnit {
         }
     }
 
-    pub fn invalidate_context_global(&self) -> Result<(), &'static str> {
+    pub fn invalidate_context_global(&mut self) -> Result<(), &'static str> {
+        if self.qi.is_some() {
+            return self.submit_qi(&[QiDescriptor::context_global()]);
+        }
         self.flush_write_buffers();
         write64(self.mmio_base, reg::CCMD, ccmd::global_invalidate());
         for _ in 0..MAX_WAIT_ITERS {
@@ -414,7 +835,10 @@ impl VtdUnit {
         Err("vtd: context cache invalidation timed out")
     }
 
-    pub fn invalidate_iotlb_global(&self) -> Result<(), &'static str> {
+    pub fn invalidate_iotlb_global(&mut self) -> Result<(), &'static str> {
+        if self.qi.is_some() {
+            return self.submit_qi(&[QiDescriptor::iotlb_global()]);
+        }
         self.flush_write_buffers();
         let iotlb_reg = self.caps.iotlb_reg_offset() + 0x08;
         write64(self.mmio_base, iotlb_reg, iotlb::global_invalidate());
@@ -427,7 +851,10 @@ impl VtdUnit {
         Err("vtd: global IOTLB invalidation timed out")
     }
 
-    pub fn invalidate_iotlb_domain(&self, domain_id: u16) -> Result<(), &'static str> {
+    pub fn invalidate_iotlb_domain(&mut self, domain_id: u16) -> Result<(), &'static str> {
+        if self.qi.is_some() {
+            return self.submit_qi(&[QiDescriptor::iotlb_domain(domain_id)]);
+        }
         self.flush_write_buffers();
         let iotlb_reg = self.caps.iotlb_reg_offset() + 0x08;
         write64(
@@ -445,18 +872,50 @@ impl VtdUnit {
     }
 
     pub fn invalidate_iotlb_pages(
-        &self,
+        &mut self,
         domain_id: u16,
         iova: u64,
         pages: usize,
     ) -> Result<(), &'static str> {
-        self.flush_write_buffers();
-        let iva_reg = self.caps.iotlb_reg_offset();
-        let iotlb_reg = iva_reg + 0x08;
+        // Fast path for a single 2 MiB huge page (`AM = 9`).
+        if pages == PAGES_PER_2M && iova.is_multiple_of(PAGE_2M) && self.caps.mamv() >= 9 {
+            if self.qi.is_some() {
+                return self.submit_qi(&[QiDescriptor::iotlb_page(domain_id, iova, 9)]);
+            }
+            self.flush_write_buffers();
+            let iva_reg = self.caps.iotlb_reg_offset();
+            let iotlb_reg = iva_reg + 0x08;
+            write64(self.mmio_base, iva_reg, iotlb::iva(iova, 9));
+            write64(self.mmio_base, iotlb_reg, iotlb::page_invalidate(domain_id));
+            for _ in 0..MAX_WAIT_ITERS {
+                if read64(self.mmio_base, iotlb_reg) & iotlb::IVT == 0 {
+                    return Ok(());
+                }
+                cpu::pause();
+            }
+            return Err("vtd: 2M IOTLB invalidation timed out");
+        }
+
         // For large spans, a domain-selective flush is faster than looping.
         if pages > 16 {
             return self.invalidate_iotlb_domain(domain_id);
         }
+
+        if self.qi.is_some() {
+            let mut descs = Vec::with_capacity(pages);
+            for page in 0..pages {
+                descs.push(QiDescriptor::iotlb_page(
+                    domain_id,
+                    iova + (page as u64) * 4096,
+                    0,
+                ));
+            }
+            return self.submit_qi(&descs);
+        }
+
+        self.flush_write_buffers();
+        let iva_reg = self.caps.iotlb_reg_offset();
+        let iotlb_reg = iva_reg + 0x08;
         for page in 0..pages {
             write64(
                 self.mmio_base,
@@ -569,6 +1028,30 @@ fn resolve_scopes(scopes: &[super::dmar::DeviceScope], devices: &[PciDevice]) ->
     bdfs
 }
 
+/// Resolve `SCOPE_IOAPIC` entries in a DRHD into `(ioapic_madt_id, source_id)` pairs.
+fn resolve_ioapic_scopes(
+    scopes: &[super::dmar::DeviceScope],
+    devices: &[PciDevice],
+) -> Vec<(u8, u16)> {
+    let mut out = Vec::new();
+    for scope in scopes {
+        if scope.scope_type != SCOPE_IOAPIC {
+            continue;
+        }
+        let sid = resolve_scope_sid(scope, |bus, dev, func| {
+            let addr = Address::new(bus, dev, func);
+            devices
+                .iter()
+                .find(|d| d.address == addr && d.is_bridge())
+                .and_then(|d| d.bridge_buses.map(|(sec, _)| sec))
+        });
+        if let Some(sid) = sid {
+            out.push((scope.enumeration_id, sid));
+        }
+    }
+    out
+}
+
 fn drain_unit_faults(unit: FaultUnitInfo) {
     let fsts = read32(unit.mmio_base, reg::FSTS);
     for slot in 0..unit.nfr {
@@ -626,6 +1109,7 @@ impl VtdBackend {
         devices: &[PciDevice],
         groups: &[IommuGroup],
         mode: IommuMode,
+        intremap_requested: bool,
     ) -> Result<(Self, Vec<VtdGroupTable>), &'static str> {
         if table.drhds.is_empty() {
             return Err("vtd: DMAR has no DRHD units");
@@ -652,6 +1136,7 @@ impl VtdBackend {
             let aw = units[unit_idx].aw;
             let coherent = units[unit_idx].caps.coherent();
             let snoop = units[unit_idx].caps.snoop_control();
+            let allow_2m = units[unit_idx].caps.supports_2m_pages();
             let passthrough_ok = units[unit_idx].caps.pass_through();
             let domain_id = group.id;
 
@@ -669,7 +1154,13 @@ impl VtdBackend {
                                 .unwrap_or(start);
                             let pages = ((end.saturating_sub(start)) / 4096) as usize;
                             if pages > 0 {
-                                slpt.map_pages(start, start, pages, DmaAccess::READ_WRITE)?;
+                                slpt.map_pages(
+                                    start,
+                                    start,
+                                    pages,
+                                    DmaAccess::READ_WRITE,
+                                    allow_2m,
+                                )?;
                             }
                         }
                     }
@@ -695,12 +1186,46 @@ impl VtdBackend {
             }
         }
 
-        // Now install root tables and enable translation on every unit.
+        // Only enable IR when requested, DMAR advertises IR, and every unit supports QI + IR.
+        let enable_ir = intremap_requested
+            && table.intr_remap_supported()
+            && units.iter().all(|u| u.caps.qi() && u.caps.ir());
+
+        // Now install root tables and enable translation (and IR if enabled) on every unit.
         for unit in &mut units {
-            unit.install_root_and_enable()?;
+            unit.install_root_and_enable(enable_ir)?;
         }
 
         Ok((Self { units, rmrrs }, group_tables))
+    }
+
+    pub fn qi_enabled(&self) -> bool {
+        self.units.iter().any(|u| u.qi_enabled())
+    }
+
+    pub fn ir_enabled(&self) -> bool {
+        self.units.iter().any(|u| u.ir_enabled())
+    }
+
+    pub fn irte_count(&self) -> usize {
+        self.units.iter().map(|u| u.irte_count()).sum()
+    }
+
+    pub fn alloc_msi_irte(
+        &mut self,
+        device: Address,
+        dest_apic_id: u8,
+        vector: u8,
+    ) -> Option<RemappedMsi> {
+        let rid = device.requester_id();
+        let unit_idx = Self::find_unit_for_rids(&self.units, &[rid])?;
+        self.units[unit_idx].alloc_msi_irte(rid, dest_apic_id, vector)
+    }
+
+    pub fn free_irte(&mut self, handle: IrHandle) {
+        if let Some(unit) = self.units.get_mut(handle.unit_index as usize) {
+            unit.free_irte(handle.index);
+        }
     }
 
     fn find_unit_for_rids(units: &[VtdUnit], rids: &[u16]) -> Option<usize> {

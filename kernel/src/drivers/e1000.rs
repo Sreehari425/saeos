@@ -95,13 +95,17 @@ fn initialize(device: &PciDevice) -> Result<Device, &'static str> {
         DmaBuffer::new_for_device(device.address, size, DmaConstraints::BELOW_4G)
             .map_err(|_| "could not allocate E1000 DMA memory")
     };
+    let dma_data = |size| {
+        DmaBuffer::new_scatter_for_device(device.address, size, DmaConstraints::BELOW_4G)
+            .map_err(|_| "could not allocate E1000 DMA memory")
+    };
     let mut nic = Device {
         base,
         mac,
         rx: dma(SLOTS * DESC)?,
         tx: dma(SLOTS * DESC)?,
-        rx_data: dma(SLOTS * BUFFER)?,
-        tx_data: dma(SLOTS * BUFFER)?,
+        rx_data: dma_data(SLOTS * BUFFER)?,
+        tx_data: dma_data(SLOTS * BUFFER)?,
         rx_next: 0,
         tx_next: 0,
         rx_discarding: false,

@@ -211,24 +211,42 @@ mod kernel {
     }
 
     /// A device's MSI, switched on. Dropping it switches MSI off on the
-    /// device, then frees the vector.
+    /// device, releases any IOMMU Interrupt Remapping entry, then frees the vector.
     pub struct Msi {
         address: Address,
         capability: MsiCapability,
         vector: u8,
+        #[cfg(feature = "iommu")]
+        ir_handle: Option<crate::arch::x86_64::iommu::IrHandle>,
     }
 
     impl Msi {
         pub fn vector(&self) -> u8 {
             self.vector
         }
+
+        /// Whether this MSI is routed through an IOMMU Interrupt Remapping entry.
+        pub fn is_remapped(&self) -> bool {
+            #[cfg(feature = "iommu")]
+            {
+                self.ir_handle.is_some()
+            }
+            #[cfg(not(feature = "iommu"))]
+            {
+                false
+            }
+        }
     }
 
     impl Drop for Msi {
         fn drop(&mut self) {
-            // Off first: a vector freed while the device can still send it
-            // would land on its next owner.
+            // Off first: a vector or IRTE freed while the device can still send
+            // it would land on its next owner.
             msi::disable(&CONFIG, self.address, &self.capability);
+            #[cfg(feature = "iommu")]
+            if let Some(handle) = self.ir_handle.take() {
+                crate::arch::x86_64::iommu::free_irte(handle);
+            }
             vectors::free(self.vector);
         }
     }
@@ -241,18 +259,89 @@ mod kernel {
         owner: &'static str,
         handler: vectors::Handler,
     ) -> Result<Msi, MsiError> {
+        enable_msi_inner(device, owner, handler, true)
+    }
+
+    /// Same as [`enable_msi`], but always programs a direct physical-format MSI
+    /// bypassing Interrupt Remapping (used by the IOMMU's own event MSI).
+    pub fn enable_msi_unremapped(
+        device: &PciDevice,
+        owner: &'static str,
+        handler: vectors::Handler,
+    ) -> Result<Msi, MsiError> {
+        enable_msi_inner(device, owner, handler, false)
+    }
+
+    fn enable_msi_inner(
+        device: &PciDevice,
+        owner: &'static str,
+        handler: vectors::Handler,
+        allow_remap: bool,
+    ) -> Result<Msi, MsiError> {
         let offset = device
             .has_capability(CAPABILITY_MSI)
             .ok_or(MsiError::NoCapability)?;
         let destination = interrupt_controller::msi_destination().ok_or(MsiError::NotApicMode)?;
         let capability = MsiCapability::read(&CONFIG, device.address, offset);
         let vector = vectors::allocate(owner, handler).ok_or(MsiError::NoFreeVector)?;
-        msi::program(&CONFIG, device.address, &capability, destination, vector);
+
+        #[cfg(feature = "iommu")]
+        let ir_handle = if allow_remap {
+            if let Some(remapped) =
+                crate::arch::x86_64::iommu::alloc_msi_irte(device.address, destination, vector)
+            {
+                msi::program_raw(
+                    &CONFIG,
+                    device.address,
+                    &capability,
+                    remapped.address_low,
+                    remapped.address_high,
+                    remapped.data,
+                );
+                Some(remapped.handle)
+            } else {
+                msi::program(&CONFIG, device.address, &capability, destination, vector);
+                None
+            }
+        } else {
+            msi::program(&CONFIG, device.address, &capability, destination, vector);
+            None
+        };
+
+        #[cfg(not(feature = "iommu"))]
+        {
+            let _ = allow_remap;
+            msi::program(&CONFIG, device.address, &capability, destination, vector);
+        }
+
         Ok(Msi {
             address: device.address,
             capability,
             vector,
+            #[cfg(feature = "iommu")]
+            ir_handle,
         })
+    }
+
+    /// Read back the raw `(address_low, data)` programmed in a device's MSI capability.
+    pub fn read_msi_message(device: &PciDevice) -> Option<(u32, u16)> {
+        let offset = device.has_capability(CAPABILITY_MSI)?;
+        let cap = MsiCapability::read(&CONFIG, device.address, offset);
+        let addr = CONFIG.read32(device.address, cap.address_low());
+        let data = CONFIG.read16(device.address, cap.data());
+        Some((addr, data))
+    }
+
+    /// Program an explicit raw MSI message `(addr_low, addr_high, data)` directly
+    /// onto a device without allocating an IRTE (used by boot tests to verify IR
+    /// spoofing and unmapped-handle blocking).
+    pub fn reprogram_msi_raw(device: &PciDevice, addr_low: u32, addr_high: u32, data: u16) -> bool {
+        let Some(offset) = device.has_capability(CAPABILITY_MSI) else {
+            return false;
+        };
+        let cap = MsiCapability::read(&CONFIG, device.address, offset);
+        msi::program_raw(&CONFIG, device.address, &cap, addr_low, addr_high, data);
+        true
     }
 
     /// Whether MSI is on for `device` (read from the device itself).

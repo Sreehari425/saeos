@@ -9,10 +9,25 @@ pub enum ControllerKind {
     LegacyPic,
 }
 
+/// Snapshot of one active IOAPIC redirection entry, used by IOMMU Interrupt
+/// Remapping to atomically convert physical RTEs into remappable format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IoApicRoute {
+    pub ioapic_id: u8,
+    pub pin: u8,
+    pub vector: u8,
+    pub dest_apic_id: u8,
+    pub active_low: bool,
+    pub level_triggered: bool,
+    pub masked: bool,
+}
+
 pub struct InterruptController {
     pub lapic: LocalApic,
     pub ioapic: IoApic,
+    pub ioapic_id: u8,
     pub secondary_ioapic: Option<IoApic>,
+    pub secondary_ioapic_id: Option<u8>,
     pub mode: ControllerKind,
     /// IOAPIC redirection table index for the timer (IRQ 0) after APIC init.
     /// Used to mask the entry once the Local APIC Timer takes over tick delivery.
@@ -24,7 +39,9 @@ impl InterruptController {
         Self {
             lapic: LocalApic::new(),
             ioapic: IoApic::new(),
+            ioapic_id: 0,
             secondary_ioapic: None,
+            secondary_ioapic_id: None,
             mode: ControllerKind::LegacyPic,
             timer_irq_index: 0,
         }
@@ -47,6 +64,7 @@ impl InterruptController {
             if let (Some(timer_ioapic), Some(keyboard_ioapic)) = (timer_ioapic, keyboard_ioapic) {
                 self.lapic.set_base_address(topology.lapic_address);
                 self.ioapic.set_base_address(timer_ioapic.address);
+                self.ioapic_id = timer_ioapic.id;
 
                 let lapic_ready = self.lapic.init().is_ok();
                 let same_ioapic = timer_ioapic.address == keyboard_ioapic.address;
@@ -94,6 +112,7 @@ impl InterruptController {
                             .is_ok();
                     if ready {
                         self.secondary_ioapic = Some(secondary);
+                        self.secondary_ioapic_id = Some(keyboard_ioapic.id);
                     }
                     ready
                 };
@@ -203,4 +222,65 @@ pub fn notify_end_of_interrupt(vector: u8) {
 pub fn msi_destination() -> Option<u8> {
     let controller = CONTROLLER.lock();
     (controller.mode == ControllerKind::Apic).then(|| controller.lapic.id() as u8)
+}
+
+/// Collect every programmed IOAPIC redirection entry (ignoring unused `0xFF`
+/// masked entries) for IOMMU Interrupt Remapping setup.
+#[cfg(feature = "iommu")]
+pub fn ioapic_routes() -> alloc::vec::Vec<IoApicRoute> {
+    let controller = CONTROLLER.lock();
+    let mut routes = alloc::vec::Vec::new();
+    if controller.mode != ControllerKind::Apic {
+        return routes;
+    }
+
+    let collect = |ioapic: &IoApic, ioapic_id: u8, out: &mut alloc::vec::Vec<IoApicRoute>| {
+        let max_entries = ioapic.max_redirection_entries().min(240) as u8;
+        for pin in 0..max_entries {
+            let (low, high) = ioapic.read_redirection(pin);
+            let vector = (low & 0xff) as u8;
+            let masked = low & (1 << 16) != 0;
+            // Skip untouched dummy slots (initialized to vector 0xFF, masked).
+            if vector == 0xff && masked {
+                continue;
+            }
+            out.push(IoApicRoute {
+                ioapic_id,
+                pin,
+                vector,
+                dest_apic_id: ((high >> 24) & 0xff) as u8,
+                active_low: low & (1 << 13) != 0,
+                level_triggered: low & (1 << 15) != 0,
+                masked,
+            });
+        }
+    };
+
+    collect(&controller.ioapic, controller.ioapic_id, &mut routes);
+    if let (Some(sec), Some(sec_id)) =
+        (&controller.secondary_ioapic, controller.secondary_ioapic_id)
+    {
+        collect(sec, sec_id, &mut routes);
+    }
+    routes
+}
+
+/// Overwrite raw `(low, high)` halves of pin `pin` on the IOAPIC with MADT ID `ioapic_id`.
+#[cfg(feature = "iommu")]
+pub fn write_ioapic_rte_raw(ioapic_id: u8, pin: u8, low: u32, high: u32) -> bool {
+    let mut controller = CONTROLLER.lock();
+    if controller.mode != ControllerKind::Apic {
+        return false;
+    }
+    if controller.ioapic_id == ioapic_id {
+        controller.ioapic.write_redirection_raw(pin, low, high);
+        return true;
+    }
+    if controller.secondary_ioapic_id == Some(ioapic_id)
+        && let Some(sec) = controller.secondary_ioapic.as_mut()
+    {
+        sec.write_redirection_raw(pin, low, high);
+        return true;
+    }
+    false
 }

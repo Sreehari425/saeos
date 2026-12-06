@@ -8,9 +8,12 @@
 use crate::dma::DmaConstraints;
 use crate::iommu::{
     amdvi_tables::{
-        AmdCommand, AmdEvent, AmdPte, DeviceTableEntry, dev_tab_base_reg, ring_base_reg,
+        AmdCommand, AmdEvent, AmdIrte, AmdPte, DeviceTableEntry, dev_tab_base_reg, ring_base_reg,
     },
-    dmar::{self, DRHD_INCLUDE_PCI_ALL, DmarError, SCOPE_PCI_ENDPOINT, SCOPE_PCI_SUB_HIERARCHY},
+    dmar::{
+        self, DRHD_INCLUDE_PCI_ALL, DeviceScope, DmarError, SCOPE_IOAPIC, SCOPE_PCI_ENDPOINT,
+        SCOPE_PCI_SUB_HIERARCHY, resolve_scope_sid,
+    },
     group::{AliasHint, build_groups},
     iova::{IovaAllocator, MIN_IOVA, MSI_WINDOW_END, MSI_WINDOW_START, PAGE_SIZE},
     ivrs::{
@@ -18,12 +21,16 @@ use crate::iommu::{
         IVMD_FLAG_WRITE, IVMD_TYPE_RANGE, IVMD_TYPE_SPECIFIED, IvhdDeviceEntry, IvmdScope,
         IvrsError,
     },
-    vtd_tables::{AddressWidth, ContextEntry, RootEntry, SlptEntry, VtdCaps, VtdFaultRecord},
+    vtd_tables::{
+        AddressWidth, ContextEntry, QiDescriptor, RootEntry, SlptEntry, VtdCaps, VtdFaultRecord,
+        VtdIrte, iqa_reg, irta_reg, remappable_ioapic_rte, remappable_msi_address,
+    },
 };
 use crate::pci::{
     config::{Address, CAPABILITY_PCIE},
     device::{HEADER_BRIDGE, PciDevice},
 };
+use crate::vmap::VmapAllocator;
 
 fn finalize_acpi_checksum(table: &mut [u8]) {
     let len = table.len() as u32;
@@ -479,4 +486,166 @@ fn amdvi_table_command_and_event_encodings() {
             flags: (1 << 5) | (1 << 4),
         }
     );
+}
+
+#[test]
+fn vtd_qi_ir_and_2m_encodings() {
+    // Capabilities: 2M SLLPS (bit 34), MAMV=9 (bits 53:48), ECAP.QI (bit 1), ECAP.IR (bit 3), EIM (bit 4).
+    let caps = VtdCaps::new((1 << 34) | (9 << 48), (1 << 1) | (1 << 3) | (1 << 4));
+    assert!(caps.supports_2m_pages());
+    assert_eq!(caps.mamv(), 9);
+    assert!(caps.qi());
+    assert!(caps.ir());
+    assert!(caps.eim());
+
+    // 2 MiB SLPT super-page leaf.
+    let huge = SlptEntry::leaf_2m(0x0040_0000, true, true, true);
+    assert!(huge.is_present());
+    assert!(huge.is_superpage());
+    assert_eq!(huge.phys_2m(), 0x0040_0000);
+    assert!(huge.readable() && huge.writable());
+    assert!(!SlptEntry::leaf(0x0040_0000, true, true, false).is_superpage());
+
+    // IQA & IRTA register encodings.
+    assert_eq!(iqa_reg(0x0012_3000, 0), 0x0012_3000);
+    assert_eq!(irta_reg(0x0023_4000, 7, false), 0x0023_4007);
+    assert_eq!(irta_reg(0x0023_4000, 7, true), 0x0023_4807);
+
+    // QI descriptors.
+    let cc = QiDescriptor::context_domain(12);
+    assert_eq!(cc.descriptor_type(), QiDescriptor::TYPE_CONTEXT as u8);
+    assert_eq!((cc.low >> 4) & 0x3, 0b10);
+    assert_eq!((cc.low >> 16) & 0xffff, 12);
+
+    let iotlb_2m = QiDescriptor::iotlb_page(5, 0x0080_0000, 9);
+    assert_eq!(iotlb_2m.descriptor_type(), QiDescriptor::TYPE_IOTLB as u8);
+    assert_eq!((iotlb_2m.low >> 16) & 0xffff, 5);
+    assert_eq!(iotlb_2m.high, 0x0080_0009);
+
+    let iec_g = QiDescriptor::iec_global();
+    assert_eq!(iec_g.descriptor_type(), QiDescriptor::TYPE_IEC as u8);
+    assert_eq!(iec_g.low & (1 << 4), 0);
+
+    let iec_i = QiDescriptor::iec_index(0x2a, 0);
+    assert_eq!(iec_i.low & (1 << 4), 1 << 4);
+    assert_eq!((iec_i.low >> 32) & 0xffff, 0x2a);
+
+    let wait = QiDescriptor::wait(0x0050_0004, 0xdead_beef);
+    assert_eq!(wait.descriptor_type(), QiDescriptor::TYPE_WAIT as u8);
+    assert_eq!(wait.low & (1 << 5), 1 << 5); // SW
+    assert_eq!(wait.low & (1 << 6), 1 << 6); // FN
+    assert_eq!(wait.low >> 32, 0xdead_beef);
+    assert_eq!(wait.high, 0x0050_0004);
+
+    // VT-d IRTE (xAPIC mode, SVT=0b01 exact SID match).
+    let irte = VtdIrte::remapped(0x03, 0x45, true, 0x00f8);
+    assert!(irte.is_present());
+    assert_eq!(irte.dest_apic_id(), 0x03);
+    assert_eq!(irte.vector(), 0x45);
+    assert!(irte.level_triggered());
+    assert_eq!(irte.source_id(), 0x00f8);
+    assert_eq!(irte.svt(), 0b01);
+
+    // Remappable MSI address & IOAPIC RTE encodings (including bit 15 of handle).
+    let msi_addr = remappable_msi_address(0x0015);
+    assert_eq!(msi_addr & 0xfff0_0000, 0xfee0_0000);
+    assert_ne!(msi_addr & (1 << 4), 0); // remappable format
+    assert_eq!((msi_addr >> 5) & 0x7fff, 0x0015);
+    assert_eq!(msi_addr & (1 << 2), 0);
+
+    let msi_addr_hi = remappable_msi_address(0x8003);
+    assert_eq!((msi_addr_hi >> 5) & 0x7fff, 0x0003);
+    assert_ne!(msi_addr_hi & (1 << 2), 0); // handle bit 15
+
+    let (rte_lo, rte_hi) = remappable_ioapic_rte(0x8007, 0x24, true, true, false);
+    assert_eq!(rte_lo & 0xff, 0x24);
+    assert_ne!(rte_lo & (1 << 11), 0); // handle bit 15
+    assert_ne!(rte_lo & (1 << 13), 0); // active low
+    assert_ne!(rte_lo & (1 << 15), 0); // level
+    assert_eq!(rte_lo & (1 << 16), 0); // unmasked
+    assert_ne!(rte_hi & (1 << 16), 0); // remappable bit 48
+    assert_eq!((rte_hi >> 17) & 0x7fff, 0x0007);
+
+    // Multi-hop DMAR SCOPE_IOAPIC SID resolution.
+    let scope = DeviceScope {
+        scope_type: SCOPE_IOAPIC,
+        enumeration_id: 0,
+        start_bus: 0,
+        path: vec![(0x1e, 0), (0x1f, 0)],
+    };
+    let sid = resolve_scope_sid(&scope, |bus, dev, func| {
+        (bus == 0 && dev == 0x1e && func == 0).then_some(2)
+    });
+    assert_eq!(sid, Some((2u16 << 8) | (0x1fu16 << 3)));
+}
+
+#[test]
+fn amdvi_ir_and_2m_encodings() {
+    let base_dte = DeviceTableEntry::translated(0x0030_0000, 9, 4);
+    let ir_dte = base_dte.with_interrupt_table(0x0050_0000, 9);
+    assert!(ir_dte.interrupt_valid());
+    assert_eq!(ir_dte.int_ctl(), 0b10); // remap
+    assert_eq!(ir_dte.int_tab_len(), 9); // 512 entries
+    assert_eq!(ir_dte.irt_root_phys(), 0x0050_0000);
+    // DMA translation fields preserved untouched.
+    assert_eq!(ir_dte.pt_root_phys(), 0x0030_0000);
+    assert_eq!(ir_dte.domain_id(), 9);
+
+    let irte = AmdIrte::remapped(0x02, 0x41, true);
+    assert!(irte.is_enabled());
+    assert!(irte.request_eoi());
+    assert_eq!(irte.destination(), 0x02);
+    assert_eq!(irte.vector(), 0x41);
+
+    let inv_irt = AmdCommand::invalidate_interrupt_table(0x00fa);
+    assert_eq!(inv_irt.opcode(), AmdCommand::OP_INVALIDATE_INTERRUPT_TABLE);
+    assert_eq!(inv_irt.words[0], 0x00fa);
+
+    let huge = AmdPte::leaf_2m(0x0060_0000, true, true);
+    assert!(huge.is_present());
+    assert!(huge.is_leaf());
+    assert_eq!(huge.next_level(), 0);
+    assert_eq!(huge.phys_2m(), 0x0060_0000);
+    assert!(!AmdPte::directory(0x0060_0000, 1).is_leaf());
+
+    // Table 58 size-encoded invalidation: 2 MiB sets bits 19:12 = 0xff, bit 20 = 0.
+    let inv_2m = AmdCommand::invalidate_pages_sized(7, 0x0080_0000, 2 * 1024 * 1024);
+    assert_eq!(inv_2m.opcode(), AmdCommand::OP_INVALIDATE_IOMMU_PAGES);
+    assert_eq!(inv_2m.words[1] & 0xffff, 7);
+    assert_eq!(inv_2m.words[2], 0x008f_f003); // 0x0080_0000 | 0x000f_f000 | S(1) | PDE(2)
+    assert_eq!(inv_2m.words[3], 0);
+
+    // 8 KiB sets bit 12 = 0, S = 1, PDE = 1.
+    let inv_8k = AmdCommand::invalidate_pages_sized(7, 0x0001_0000, 8192);
+    assert_eq!(inv_8k.words[2], 0x0001_0003);
+}
+
+#[test]
+fn vmap_allocator_splits_coalesces_and_recovers() {
+    let base = 0xffff_c000_8000_0000u64;
+    let mut alloc = VmapAllocator::new(base, 16 * PAGE_SIZE);
+    assert_eq!(alloc.free_pages(), 16);
+
+    let a = alloc.alloc(4).unwrap();
+    let b = alloc.alloc(6).unwrap();
+    let c = alloc.alloc(6).unwrap();
+    assert_eq!(a, base);
+    assert_eq!(b, base + 4 * PAGE_SIZE);
+    assert_eq!(c, base + 10 * PAGE_SIZE);
+    assert_eq!(alloc.free_pages(), 0);
+    assert_eq!(alloc.alloc(1), None);
+
+    // Free middle and first -> must coalesce into a 10-page span.
+    alloc.free(b, 6);
+    alloc.free(a, 4);
+    assert_eq!(alloc.free_pages(), 10);
+    let big = alloc.alloc(10).unwrap();
+    assert_eq!(big, base);
+
+    // Free all -> single 16-page span recovered.
+    alloc.free(c, 6);
+    alloc.free(big, 10);
+    assert_eq!(alloc.free_pages(), 16);
+    assert_eq!(alloc.alloc(16), Some(base));
+    assert_eq!(alloc.alloc(0), None);
 }

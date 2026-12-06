@@ -26,8 +26,10 @@ run inside QEMU. The current codebase includes:
 - PCI enumeration (buses behind bridges, BARs, capabilities) with a
   driver-matching layer; `lspci` and `/proc/pci`
 - DMA buffers and MSI interrupts for drivers
-- Hardware IOMMU DMA remapping for Intel VT-d (`DMAR`) and AMD-Vi (`IVRS`) with
-  per-device IOVA isolation, fault reporting, `saeos.iommu=` policy control, and
+- Hardware IOMMU for Intel VT-d (`DMAR`) and AMD-Vi (`IVRS`) with per-device
+  IOVA isolation, Queued Invalidation, Interrupt Remapping (PCI MSI + IOAPIC
+  with source-ID validation), 2 MiB huge I/O pages, scatter-gather DMA buffers,
+  fault reporting, `saeos.iommu=` / `saeos.iommu.intremap=` policy control, and
   `/proc/iommu`
 - QEMU E1000 Ethernet, DHCPv4, UDP sockets, DNS lookup, and userspace `ping`
 - Sound: Intel HD Audio and AC'97 drivers behind `/dev/dsp` (the OSS
