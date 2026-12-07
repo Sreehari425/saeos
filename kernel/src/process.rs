@@ -57,7 +57,16 @@ pub struct ProcessControlBlock {
     pub address_space: Option<AddressSpaceId>,
     pub children: Vec<ProcessId>,
     pub exit_status: Option<ExitStatus>,
+    /// Set by `exit_group` or a fatal signal so all sibling threads terminate.
+    pub group_exit_status: Option<ExitStatus>,
+    /// Set while `execve` is tearing down all sibling threads except this leader.
+    pub exec_leader: Option<TaskId>,
+    /// Threads currently attached to this process (removed when reaped).
     pub threads: Vec<TaskId>,
+    /// Live threads that have not yet entered `exit_thread`. Process-wide
+    /// teardown (closing files, marking zombie, waking parent) runs when this
+    /// transitions `1 -> 0`.
+    pub live_threads: usize,
     pub child_waiters: Vec<TaskId>,
     pub references: usize,
     /// Open files. Shared through `Arc` so file I/O happens outside the
@@ -69,8 +78,6 @@ pub struct ProcessControlBlock {
     pub job: Job,
     pub has_execed: bool,
     pub signals: Signals,
-    #[cfg(not(host_model))]
-    pub(crate) signal_frames: Vec<SavedSignal>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,7 +104,10 @@ impl ProcessControlBlock {
             address_space,
             children: Vec::new(),
             exit_status: None,
+            group_exit_status: None,
+            exec_leader: None,
             threads: alloc::vec![thread],
+            live_threads: 1,
             child_waiters: Vec::new(),
             references: 0,
             files: Arc::new(FileTable::new()),
@@ -109,15 +119,30 @@ impl ProcessControlBlock {
             },
             has_execed: false,
             signals: Signals::default(),
-            #[cfg(not(host_model))]
-            signal_frames: Vec::new(),
         }
     }
 
-    pub fn termination_pending(&self) -> Option<i32> {
+    /// Decrement `live_threads` when a thread enters exit. Returns `true` if
+    /// this was the final live thread of the process.
+    pub fn mark_thread_exiting(&mut self) -> bool {
+        self.live_threads = self.live_threads.saturating_sub(1);
+        self.live_threads == 0
+    }
+
+    pub fn termination_pending_for(&self, thread_pending: u64, blocked: u64) -> Option<i32> {
         self.signals
-            .next_pending()
-            .filter(|&signal| self.signals.action(signal).handler == 0)
+            .next_pending_for(thread_pending, blocked)
+            .filter(|&signal| {
+                let action = self.signals.action(signal);
+                action.handler == 0 && !action.ignores(signal)
+            })
+    }
+
+    pub fn termination_pending(&self) -> Option<i32> {
+        self.signals.next_pending().filter(|&signal| {
+            let action = self.signals.action(signal);
+            action.handler == 0 && !action.ignores(signal)
+        })
     }
 }
 
@@ -447,18 +472,12 @@ impl ProcessTable {
         let credentials = parent_record.credentials.clone();
         let job = parent_record.job;
         let signals = parent_record.signals.fork();
-        #[cfg(not(host_model))]
-        let signal_frames = parent_record.signal_frames.clone();
         let child = self.create(address_space, thread);
         let record = self.process_mut(child).expect("new process exists");
         record.parent = Some(parent);
         record.credentials = credentials;
         record.job = job;
         record.signals = signals;
-        #[cfg(not(host_model))]
-        {
-            record.signal_frames = signal_frames;
-        }
         self.process_mut(parent)
             .ok_or(ProcessError::UnknownProcess)?
             .children
@@ -548,7 +567,7 @@ impl ProcessTable {
             if process.exit_status.is_none()
                 && (process.id != INIT_PID || process.signals.action(signal).handler > 1)
                 && matches(process)
-                && process.signals.queue(signal)
+                && process.signals.queue_process(signal)
             {
                 tasks.extend_from_slice(&process.threads);
             }
@@ -583,6 +602,7 @@ impl ProcessTable {
             return Err(ProcessError::DuplicateThread);
         }
         process.threads.push(thread);
+        process.live_threads = process.live_threads.saturating_add(1);
         Ok(())
     }
 

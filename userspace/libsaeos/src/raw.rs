@@ -21,6 +21,7 @@ pub mod nr {
     pub const RT_SIGPROCMASK: u64 = 14;
     pub const RT_SIGRETURN: u64 = 15;
     pub const IOCTL: u64 = 16;
+    pub const SCHED_YIELD: u64 = 24;
     pub const DUP: u64 = 32;
     pub const DUP2: u64 = 33;
     pub const NANOSLEEP: u64 = 35;
@@ -33,6 +34,7 @@ pub mod nr {
     pub const SHUTDOWN: u64 = 48;
     pub const BIND: u64 = 49;
     pub const LISTEN: u64 = 50;
+    pub const CLONE: u64 = 56;
     pub const FORK: u64 = 57;
     pub const EXECVE: u64 = 59;
     pub const WAIT4: u64 = 61;
@@ -60,11 +62,15 @@ pub mod nr {
     pub const GETPGID: u64 = 121;
     pub const GETSID: u64 = 124;
     pub const GETDENTS64: u64 = 217;
+    pub const SET_TID_ADDRESS: u64 = 218;
     pub const CLOCK_GETTIME: u64 = 228;
     pub const CLOCK_NANOSLEEP: u64 = 230;
     pub const ARCH_PRCTL: u64 = 158;
+    pub const GETTID: u64 = 186;
+    pub const FUTEX: u64 = 202;
     pub const EXIT: u64 = 60;
     pub const EXIT_GROUP: u64 = 231;
+    pub const TGKILL: u64 = 234;
     pub const ACCEPT4: u64 = 288;
     pub const PIPE2: u64 = 293;
     pub const CLOSE_RANGE: u64 = 436;
@@ -152,6 +158,7 @@ pub fn brk(address: u64) -> u64 {
     unsafe { syscall3(nr::BRK, address, 0, 0) as u64 }
 }
 
+pub const PROT_NONE: u64 = 0;
 pub const PROT_READ: u64 = 1;
 pub const PROT_WRITE: u64 = 2;
 pub const PROT_EXEC: u64 = 4;
@@ -347,4 +354,147 @@ pub fn exit_now(code: i32) -> ! {
     unsafe { syscall3(nr::EXIT_GROUP, code as u64, 0, 0) };
     // exit never returns; if it somehow did, never run on.
     unsafe { asm!("ud2", options(nomem, nostack, noreturn)) }
+}
+
+/// End only the calling thread (`SYS_EXIT`).
+pub fn exit_thread(code: i32) -> ! {
+    unsafe { syscall3(nr::EXIT, code as u64, 0, 0) };
+    unsafe { asm!("ud2", options(nomem, nostack, noreturn)) }
+}
+
+pub fn gettid() -> i64 {
+    unsafe { syscall3(nr::GETTID, 0, 0, 0) }
+}
+
+pub fn sched_yield() -> i64 {
+    unsafe { syscall3(nr::SCHED_YIELD, 0, 0, 0) }
+}
+
+pub fn set_tid_address(tidptr: *mut u32) -> i64 {
+    unsafe { syscall3(nr::SET_TID_ADDRESS, tidptr as u64, 0, 0) }
+}
+
+pub fn tgkill(tgid: i64, tid: i64, signal: i32) -> i64 {
+    unsafe { syscall3(nr::TGKILL, tgid as u64, tid as u64, signal as u64) }
+}
+
+pub const CLONE_VM: u64 = 0x0000_0100;
+pub const CLONE_FS: u64 = 0x0000_0200;
+pub const CLONE_FILES: u64 = 0x0000_0400;
+pub const CLONE_SIGHAND: u64 = 0x0000_0800;
+pub const CLONE_THREAD: u64 = 0x0001_0000;
+pub const CLONE_SYSVSEM: u64 = 0x0004_0000;
+pub const CLONE_SETTLS: u64 = 0x0008_0000;
+pub const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
+pub const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
+pub const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
+
+pub const FUTEX_WAIT: u64 = 0;
+pub const FUTEX_WAKE: u64 = 1;
+pub const FUTEX_PRIVATE_FLAG: u64 = 128;
+pub const FUTEX_WAIT_PRIVATE: u64 = FUTEX_WAIT | FUTEX_PRIVATE_FLAG;
+pub const FUTEX_WAKE_PRIVATE: u64 = FUTEX_WAKE | FUTEX_PRIVATE_FLAG;
+
+#[repr(C)]
+struct RawTimespec {
+    tv_sec: i64,
+    tv_nsec: i64,
+}
+
+/// Block while `*uaddr == expected`, optionally timing out after `timeout_ns`.
+pub fn futex_wait(
+    uaddr: &core::sync::atomic::AtomicU32,
+    expected: u32,
+    timeout_ns: Option<u64>,
+) -> i64 {
+    let ts = timeout_ns.map(|ns| RawTimespec {
+        tv_sec: (ns / 1_000_000_000) as i64,
+        tv_nsec: (ns % 1_000_000_000) as i64,
+    });
+    let ts_ptr = match &ts {
+        Some(spec) => spec as *const RawTimespec as u64,
+        None => 0,
+    };
+    unsafe {
+        syscall6(
+            nr::FUTEX,
+            [
+                uaddr as *const core::sync::atomic::AtomicU32 as u64,
+                FUTEX_WAIT_PRIVATE,
+                u64::from(expected),
+                ts_ptr,
+                0,
+                0,
+            ],
+        )
+    }
+}
+
+/// Wake up to `max_wake` waiters parked on `uaddr`.
+pub fn futex_wake(uaddr: &core::sync::atomic::AtomicU32, max_wake: u32) -> i64 {
+    unsafe {
+        syscall6(
+            nr::FUTEX,
+            [
+                uaddr as *const core::sync::atomic::AtomicU32 as u64,
+                FUTEX_WAKE_PRIVATE,
+                u64::from(max_wake),
+                0,
+                0,
+                0,
+            ],
+        )
+    }
+}
+
+/// Spawn a new thread sharing the current address space, entering `entry(arg)`
+/// on `child_stack_top`. Returns the new TID to the parent, or a negative errno.
+///
+/// # Safety
+/// `child_stack_top` must point to the high end of a writable stack of at least
+/// 16 bytes, `tls` must be a valid TLS thread pointer when `CLONE_SETTLS` is
+/// set, and `parent_tidptr`/`child_tidptr` must be valid when their respective
+/// `CLONE_*` flags are set.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn clone_thread(
+    flags: u64,
+    child_stack_top: *mut u8,
+    parent_tidptr: *mut u32,
+    child_tidptr: *mut u32,
+    tls: u64,
+    entry: extern "C" fn(*mut u8) -> !,
+    arg: *mut u8,
+) -> i64 {
+    let sp = (child_stack_top as usize) & !15usize;
+    let child_sp = (sp - 16) as *mut u64;
+    unsafe {
+        child_sp.write(arg as u64);
+        child_sp.add(1).write(entry as usize as u64);
+    }
+    let result: i64;
+    unsafe {
+        asm!(
+            "syscall",
+            "test rax, rax",
+            "jnz 2f",
+            "xor ebp, ebp",
+            "pop rdi",
+            "pop rax",
+            "call rax",
+            "mov eax, 60",
+            "xor edi, edi",
+            "syscall",
+            "ud2",
+            "2:",
+            inlateout("rax") nr::CLONE as i64 => result,
+            in("rdi") flags,
+            in("rsi") child_sp as u64,
+            in("rdx") parent_tidptr as u64,
+            in("r10") child_tidptr as u64,
+            in("r8") tls,
+            lateout("rcx") _,
+            lateout("r11") _,
+        );
+    }
+    result
 }

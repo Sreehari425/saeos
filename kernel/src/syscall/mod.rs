@@ -107,6 +107,44 @@ pub trait ProcessOps {
     fn realtime_ns(&self) -> Option<u64>;
     /// Sleep until `monotonic_ns()` reaches `deadline` (at least that long).
     fn sleep_until_ns(&self, deadline: u64);
+    /// The calling thread's unique ID.
+    fn gettid(&self) -> u64 {
+        self.getpid()
+    }
+    /// Voluntarily yield the current CPU.
+    fn sched_yield(&self) {}
+    /// Register `clear_child_tid` for the calling thread and return its TID.
+    fn set_tid_address(&self, _tidptr: u64) -> u64 {
+        self.gettid()
+    }
+    /// `clone`: create a thread (or fork-like child) per Linux `clone(2)` flags.
+    fn clone_thread(
+        &self,
+        _flags: u64,
+        _child_stack: u64,
+        _parent_tidptr: u64,
+        _child_tidptr: u64,
+        _tls: u64,
+    ) -> Result<u64, Errno> {
+        Err(Errno::ENOSYS)
+    }
+    /// Block while `*uaddr == expected`, optionally timing out after `timeout_ns`.
+    fn futex_wait(
+        &self,
+        _uaddr: u64,
+        _expected: u32,
+        _timeout_ns: Option<u64>,
+    ) -> Result<(), Errno> {
+        Err(Errno::ENOSYS)
+    }
+    /// Wake up to `max_wake` waiters parked on `uaddr`.
+    fn futex_wake(&self, _uaddr: u64, _max_wake: u32) -> Result<u64, Errno> {
+        Err(Errno::ENOSYS)
+    }
+    /// Send `signal` directly to thread `tid` within thread group `tgid`.
+    fn tgkill(&self, _tgid: u64, _tid: u64, _signal: i32) -> Result<(), Errno> {
+        Err(Errno::ENOSYS)
+    }
 }
 
 pub struct Context<'a, M: UserMemory> {
@@ -116,12 +154,13 @@ pub struct Context<'a, M: UserMemory> {
     pub process: &'a dyn ProcessOps,
 }
 
-/// The result of a syscall. `exit` does not return to the caller; the
-/// caller (kernel glue) ends the task.
+/// The result of a syscall. `exit` / `exit_group` do not return to the caller;
+/// the caller (kernel glue) ends the thread or thread group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
     Return(i64),
-    Exit(i32),
+    ExitThread(i32),
+    ExitGroup(i32),
 }
 
 fn result(value: Result<u64, Errno>) -> Outcome {
@@ -159,7 +198,16 @@ pub fn dispatch<M: UserMemory>(context: &Context<M>, number: u64, args: [u64; 6]
         RT_SIGACTION => signal::action(context, a0 as i32, a1, a2, a3),
         RT_SIGPROCMASK => signal::mask(context, a0 as i32, a1, a2, a3),
         IOCTL => ioctl(context, a0, a1, a2),
+        SCHED_YIELD => {
+            context.process.sched_yield();
+            Ok(0)
+        }
         ARCH_PRCTL => memory::arch_prctl(context, a0, a1),
+        GETTID => Ok(context.process.gettid()),
+        SET_TID_ADDRESS => Ok(context.process.set_tid_address(a0)),
+        FUTEX => futex(context, a0, a1, a2, a3),
+        CLONE => context.process.clone_thread(a0, a1, a2, a3, a4),
+        TGKILL => tgkill(context, a0, a1, a2),
         #[cfg(all(feature = "net", not(host_model)))]
         SOCKET => net::socket(context, a0, a1, a2),
         #[cfg(all(feature = "net", not(host_model)))]
@@ -198,7 +246,8 @@ pub fn dispatch<M: UserMemory>(context: &Context<M>, number: u64, args: [u64; 6]
         EXECVE => execve(context, a0, a1, a2),
         GETCWD => getcwd(context, a0, a1),
         CHDIR => chdir(context, a0),
-        EXIT | EXIT_GROUP => return Outcome::Exit((a0 & 0xff) as i32),
+        EXIT => return Outcome::ExitThread((a0 & 0xff) as i32),
+        EXIT_GROUP => return Outcome::ExitGroup((a0 & 0xff) as i32),
         WAIT4 => wait4(context, a0, a1, a2, a3),
         KILL if a0 > 0 && a0 <= i32::MAX as u64 && a1 == 9 => {
             context.process.terminate_child(a0).map(|()| 0)
@@ -690,6 +739,73 @@ fn wait4<M: UserMemory>(
     Ok(child)
 }
 
+fn futex<M: UserMemory>(
+    context: &Context<M>,
+    uaddr: u64,
+    op: u64,
+    val: u64,
+    timeout_ptr: u64,
+) -> Result<u64, Errno> {
+    const FUTEX_WAIT: u32 = 0;
+    const FUTEX_WAKE: u32 = 1;
+    const FUTEX_PRIVATE_FLAG: u32 = 128;
+
+    let cmd = (op as u32) & !FUTEX_PRIVATE_FLAG;
+    if cmd != FUTEX_WAIT && cmd != FUTEX_WAKE {
+        return Err(Errno::ENOSYS);
+    }
+    if uaddr == 0 || uaddr & 3 != 0 {
+        return Err(Errno::EINVAL);
+    }
+    check_range(uaddr, 4)?;
+    match cmd {
+        FUTEX_WAIT => {
+            let timeout_ns = if timeout_ptr == 0 {
+                None
+            } else {
+                let mut bytes = [0u8; 16];
+                context.memory.read(timeout_ptr, &mut bytes)?;
+                let sec = i64::from_le_bytes(bytes[0..8].try_into().unwrap());
+                let nsec = i64::from_le_bytes(bytes[8..16].try_into().unwrap());
+                if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
+                    return Err(Errno::EINVAL);
+                }
+                let total_ns = (sec as u64)
+                    .saturating_mul(1_000_000_000)
+                    .saturating_add(nsec as u64);
+                Some(total_ns)
+            };
+            context
+                .process
+                .futex_wait(uaddr, val as u32, timeout_ns)
+                .map(|()| 0)
+        }
+        FUTEX_WAKE => {
+            let max_wake = (val as i32).max(0) as u32;
+            context.process.futex_wake(uaddr, max_wake)
+        }
+        _ => Err(Errno::ENOSYS),
+    }
+}
+
+fn tgkill<M: UserMemory>(
+    context: &Context<M>,
+    tgid: u64,
+    tid: u64,
+    signal: u64,
+) -> Result<u64, Errno> {
+    let tgid = tgid as i32;
+    let tid = tid as i32;
+    let sig = signal as i32;
+    if tgid <= 0 || tid <= 0 || sig < 0 {
+        return Err(Errno::EINVAL);
+    }
+    context
+        .process
+        .tgkill(tgid as u64, tid as u64, sig)
+        .map(|()| 0)
+}
+
 fn getdents64<M: UserMemory>(
     context: &Context<M>,
     fd_value: u64,
@@ -804,13 +920,7 @@ mod kernel {
         }
 
         fn set_signal_action(&self, signal: i32, action: SignalAction) {
-            let pid = current_process().expect("sigaction without a process");
-            PROCESSES
-                .lock()
-                .process_mut(pid)
-                .expect("current process exists")
-                .signals
-                .set_action(signal, action);
+            crate::scheduler::set_signal_action(signal, action);
         }
 
         fn terminate_child(&self, pid: u64) -> Result<(), Errno> {
@@ -818,23 +928,11 @@ mod kernel {
         }
 
         fn signal_mask(&self) -> u64 {
-            let pid = current_process().expect("sigprocmask without a process");
-            PROCESSES
-                .lock()
-                .process(pid)
-                .expect("current process exists")
-                .signals
-                .blocked()
+            crate::scheduler::current_signal_mask()
         }
 
         fn set_signal_mask(&self, mask: u64) {
-            let pid = current_process().expect("sigprocmask without a process");
-            PROCESSES
-                .lock()
-                .process_mut(pid)
-                .expect("current process exists")
-                .signals
-                .set_blocked(mask);
+            crate::scheduler::set_current_signal_mask(mask);
         }
 
         fn credentials(&self) -> Credentials {
@@ -863,6 +961,9 @@ mod kernel {
         }
 
         fn fork(&self) -> Result<u64, Errno> {
+            if crate::scheduler::thread_should_stop() {
+                return Err(Errno::EINTR);
+            }
             let frame = current_user_frame().ok_or(Errno::ENOSYS)?;
             let task = crate::scheduler::current().ok_or(Errno::ENOSYS)?;
             let (name, space, fs_base) = crate::scheduler::with_scheduler(|scheduler| {
@@ -898,23 +999,32 @@ mod kernel {
                 fs_base,
                 files.fork(),
                 cwd,
-            );
+            )?;
             Ok(child.0)
         }
 
         fn execve(&self, path: &str, argv: &[&str], envp: &[&str]) -> Result<(), Errno> {
             let frame = current_user_frame_mut().ok_or(Errno::ENOSYS)?;
             let image = crate::exec::prepare_as(path, argv, envp, &self.credentials())?;
+            // Terminate all sibling threads and wait for the reaper to drop
+            // their references to the old address space before committing.
+            crate::scheduler::terminate_siblings_for_exec()?;
             // Past this point the old program is gone.
             let pid = current_process().expect("exec without a process");
-            let files = {
+            let (files, ignored) = {
                 let mut processes = PROCESSES.lock();
                 let process = processes.process_mut(pid).expect("current process exists");
                 process.has_execed = true;
                 process.signals.reset_for_exec();
-                process.signal_frames.clear();
-                process.files.clone()
+                (process.files.clone(), process.signals.ignored_mask())
             };
+            crate::scheduler::with_scheduler(|scheduler| {
+                if let Some(current) = scheduler.current()
+                    && let Some(task) = scheduler.task_mut(current)
+                {
+                    task.pending_signals &= !ignored;
+                }
+            });
             files.close_exec_descriptors();
             let (entry, stack_pointer) = crate::exec::install_current(image);
             *frame = UserFrame {
@@ -1042,6 +1152,110 @@ mod kernel {
                 );
             }
         }
+
+        fn gettid(&self) -> u64 {
+            crate::scheduler::current().map_or(0, |tid| tid.0)
+        }
+
+        fn sched_yield(&self) {
+            crate::scheduler::yield_now();
+        }
+
+        fn set_tid_address(&self, tidptr: u64) -> u64 {
+            let addr = (tidptr != 0 && super::check_range(tidptr, 4).is_ok()).then_some(tidptr);
+            crate::scheduler::set_clear_child_tid(addr)
+        }
+
+        fn clone_thread(
+            &self,
+            flags: u64,
+            child_stack: u64,
+            parent_tidptr: u64,
+            child_tidptr: u64,
+            tls: u64,
+        ) -> Result<u64, Errno> {
+            const CLONE_VM: u64 = 0x0000_0100;
+            const CLONE_FS: u64 = 0x0000_0200;
+            const CLONE_FILES: u64 = 0x0000_0400;
+            const CLONE_SIGHAND: u64 = 0x0000_0800;
+            const CLONE_THREAD: u64 = 0x0001_0000;
+            const CLONE_SYSVSEM: u64 = 0x0004_0000;
+            const CLONE_SETTLS: u64 = 0x0008_0000;
+            const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
+            const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
+            const CLONE_DETACHED: u64 = 0x0040_0000;
+            const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
+            const SIGCHLD: u64 = 17;
+
+            // Fork-like clone(SIGCHLD, 0, ...) fallback.
+            if flags & !0xff == 0 && (flags == 0 || flags == SIGCHLD) && child_stack == 0 {
+                return self.fork();
+            }
+
+            const REQUIRED: u64 = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD;
+            const ALLOWED: u64 = REQUIRED
+                | CLONE_SYSVSEM
+                | CLONE_SETTLS
+                | CLONE_PARENT_SETTID
+                | CLONE_CHILD_CLEARTID
+                | CLONE_DETACHED
+                | CLONE_CHILD_SETTID
+                | 0xff;
+            if (flags & REQUIRED) != REQUIRED || (flags & !ALLOWED) != 0 {
+                return Err(Errno::EINVAL);
+            }
+            if child_stack == 0 || super::check_range(child_stack, 8).is_err() {
+                return Err(Errno::EINVAL);
+            }
+            if flags & CLONE_SETTLS != 0 {
+                super::check_range(tls, 0).map_err(|_| Errno::EPERM)?;
+            }
+
+            let mut frame = current_user_frame().ok_or(Errno::ENOSYS)?;
+            frame.rsp = child_stack;
+
+            let task = crate::scheduler::current().ok_or(Errno::ENOSYS)?;
+            let name =
+                crate::scheduler::with_scheduler(|scheduler| scheduler.task(task).map(|t| t.name))
+                    .ok_or(Errno::ENOSYS)?;
+
+            let mut fpu = crate::task::FpuState::INITIAL;
+            unsafe { crate::arch::x86_64::fpu::save(&mut fpu) };
+
+            let fs_base = if flags & CLONE_SETTLS != 0 {
+                tls
+            } else {
+                self.fs_base()
+            };
+            let parent_tid = (flags & CLONE_PARENT_SETTID != 0).then_some(parent_tidptr);
+            let child_tid = (flags & CLONE_CHILD_SETTID != 0).then_some(child_tidptr);
+            let clear_tid =
+                (flags & CLONE_CHILD_CLEARTID != 0 && child_tidptr != 0).then_some(child_tidptr);
+
+            let tid = crate::scheduler::spawn_thread(
+                name, frame, fpu, fs_base, parent_tid, child_tid, clear_tid,
+            )?;
+            Ok(tid.0)
+        }
+
+        fn futex_wait(
+            &self,
+            uaddr: u64,
+            expected: u32,
+            timeout_ns: Option<u64>,
+        ) -> Result<(), Errno> {
+            let space = crate::scheduler::current_address_space().ok_or(Errno::EINVAL)?;
+            crate::scheduler::futex::wait(space, uaddr, expected, timeout_ns)
+        }
+
+        fn futex_wake(&self, uaddr: u64, max_wake: u32) -> Result<u64, Errno> {
+            let space = crate::scheduler::current_address_space().ok_or(Errno::EINVAL)?;
+            Ok(crate::scheduler::futex::wake(space, uaddr, max_wake as usize) as u64)
+        }
+
+        fn tgkill(&self, tgid: u64, tid: u64, signal: i32) -> Result<(), Errno> {
+            crate::scheduler::tgkill(ProcessId(tgid), crate::task::TaskId(tid), signal)
+        }
     }
 
     /// The current task's saved user registers: a syscall from user mode
@@ -1102,9 +1316,13 @@ mod kernel {
         };
         match dispatch(&context, number, args) {
             Outcome::Return(value) => value,
-            Outcome::Exit(code) => {
+            Outcome::ExitThread(code) => {
                 drop(files);
-                crate::scheduler::exit(crate::task::ExitStatus(code))
+                crate::scheduler::exit_thread(crate::task::ExitStatus(code))
+            }
+            Outcome::ExitGroup(code) => {
+                drop(files);
+                crate::scheduler::exit_group(crate::task::ExitStatus(code))
             }
         }
     }

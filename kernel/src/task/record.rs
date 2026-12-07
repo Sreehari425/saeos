@@ -72,6 +72,16 @@ pub struct TaskControlBlock {
     pub fpu: FpuState,
     /// User thread-pointer register (FS base, set with `arch_prctl`).
     pub fs_base: u64,
+    /// User address registered by `CLONE_CHILD_CLEARTID` or `set_tid_address`;
+    /// zeroed and futex-woken on thread exit.
+    pub clear_child_tid: Option<u64>,
+    /// Per-thread blocked signal bitmask (`rt_sigprocmask`).
+    pub signal_mask: u64,
+    /// Per-thread directed pending signals (`tgkill`).
+    pub pending_signals: u64,
+    /// Saved signal delivery frames belonging strictly to this thread.
+    #[cfg(not(host_model))]
+    pub(crate) signal_frames: alloc::vec::Vec<crate::process::SavedSignal>,
     /// True while a CPU is actively executing on this task's kernel stack.
     /// Set under `SCHEDULER.lock()` when dispatched and cleared by assembly
     /// `finish_task_switch` immediately after `mov rsp, next_rsp`.
@@ -103,6 +113,11 @@ impl TaskControlBlock {
             name,
             fpu: FpuState::INITIAL,
             fs_base: 0,
+            clear_child_tid: None,
+            signal_mask: 0,
+            pending_signals: 0,
+            #[cfg(not(host_model))]
+            signal_frames: alloc::vec::Vec::new(),
             on_cpu: AtomicBool::new(false),
             last_cpu: 0,
         }
@@ -123,6 +138,11 @@ impl TaskControlBlock {
             fpu: &self.fpu,
             fs_base: self.fs_base,
         }
+    }
+
+    #[inline]
+    pub fn state(&self) -> TaskState {
+        self.state
     }
 
     pub(super) fn transition(&mut self, next: TaskState) -> Result<(), SchedulerError> {

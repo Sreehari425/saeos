@@ -284,7 +284,8 @@ impl World {
         };
         match dispatch(&context, number, all) {
             Outcome::Return(value) => value,
-            Outcome::Exit(code) => panic!("unexpected exit({code})"),
+            Outcome::ExitThread(code) => panic!("unexpected exit({code})"),
+            Outcome::ExitGroup(code) => panic!("unexpected exit_group({code})"),
         }
     }
 
@@ -610,11 +611,11 @@ fn exit_and_wait4() {
     };
     assert_eq!(
         dispatch(&context, EXIT, [0x1234, 0, 0, 0, 0, 0]),
-        Outcome::Exit(0x34)
+        Outcome::ExitThread(0x34)
     );
     assert_eq!(
         dispatch(&context, EXIT_GROUP, [7, 0, 0, 0, 0, 0]),
-        Outcome::Exit(7)
+        Outcome::ExitGroup(7)
     );
     // wait4(9, &status, 0, NULL)
     assert_eq!(world.call(WAIT4, &[9, BASE + 500, 0, 0]), 9);
@@ -1237,4 +1238,36 @@ fn signal_action_and_mask_use_linux_word_layout() {
     assert_eq!(world.user(200, 8), [0; 8]);
     assert_eq!(world.call(RT_SIGPROCMASK, &[0, 0, old, 8]), 0);
     assert_eq!(world.user(200, 8), (1u64 << (SIGWINCH - 1)).to_le_bytes());
+}
+
+#[test]
+fn syscall_futex_and_tgkill_narrow_32bit_args() {
+    let world = World::new();
+    let aligned = BASE + 256;
+    // Dirty upper 32 bits in `op` (FUTEX_WAKE_PRIVATE = 129) must narrow cleanly
+    // to 32-bit `op` and hit `ProcessOps::futex_wake` (default stub ENOSYS),
+    // whereas an unaligned pointer still returns EINVAL.
+    let dirty_wake = 0xffff_ffff_0000_0000u64 | 129;
+    assert_eq!(
+        world.call(FUTEX, &[aligned + 1, dirty_wake, 1, 0]),
+        errno(Errno::EINVAL)
+    );
+    assert_eq!(
+        world.call(FUTEX, &[aligned, dirty_wake, 1, 0]),
+        errno(Errno::ENOSYS)
+    );
+
+    // Dirty upper 32 bits in `tgkill` args narrow to positive i32s (reaching
+    // ProcessOps::tgkill -> ENOSYS), while 32-bit negative values return EINVAL.
+    let dirty_pos = 0xdead_beef_0000_0001u64;
+    let dirty_sig = 0x1234_5678_0000_0000u64;
+    assert_eq!(
+        world.call(TGKILL, &[dirty_pos, dirty_pos, dirty_sig]),
+        errno(Errno::ENOSYS)
+    );
+    assert_eq!(world.call(TGKILL, &[0, 1, 0]), errno(Errno::EINVAL));
+    assert_eq!(
+        world.call(TGKILL, &[1, 1, u32::MAX as u64]),
+        errno(Errno::EINVAL)
+    );
 }

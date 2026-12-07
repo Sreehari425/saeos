@@ -61,8 +61,19 @@ impl<T> IrqSpinMutex<T> {
     }
 
     /// True if this mutex is currently held by the calling CPU.
+    ///
+    /// Interrupts are disabled across the load of `owner_cpu` and `cpu_index()`
+    /// so preemption + cross-CPU migration between the two reads cannot trigger
+    /// a false positive.
     pub fn is_held_by_current_cpu(&self) -> bool {
-        self.owner_cpu.load(Ordering::Acquire) == crate::arch::x86_64::percpu::cpu_index()
+        let interrupts_enabled = crate::arch::x86_64::cpu::interrupts_enabled();
+        crate::arch::x86_64::cpu::cli();
+        let held =
+            self.owner_cpu.load(Ordering::Acquire) == crate::arch::x86_64::percpu::cpu_index();
+        if interrupts_enabled {
+            crate::arch::x86_64::cpu::sti();
+        }
+        held
     }
 
     pub fn try_lock(&self) -> Option<IrqMutexGuard<'_, T>> {

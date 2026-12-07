@@ -8,9 +8,9 @@
 use crate::errno::{Errno, Result, check};
 use crate::lines::LineReader;
 use crate::raw;
+use crate::sync::Mutex;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::cell::UnsafeCell;
 use core::fmt::{self, Write};
 
 /// Write all of `bytes` to `fd` (looping over short writes).
@@ -24,10 +24,6 @@ pub fn write_all(fd: u32, mut bytes: &[u8]) -> Result<()> {
     }
     Ok(())
 }
-
-/// Process-wide state for the single-threaded runtime.
-struct Global<T>(UnsafeCell<T>);
-unsafe impl<T> Sync for Global<T> {}
 
 struct Stdout {
     buffer: [u8; 1024],
@@ -57,19 +53,19 @@ impl Write for Stdout {
     }
 }
 
-static STDOUT: Global<Stdout> = Global(UnsafeCell::new(Stdout {
+static STDOUT: Mutex<Stdout> = Mutex::new(Stdout {
     buffer: [0; 1024],
     length: 0,
-}));
+});
 
 #[doc(hidden)]
 pub fn _print(arguments: fmt::Arguments) {
-    let _ = unsafe { &mut *STDOUT.0.get() }.write_fmt(arguments);
+    let _ = STDOUT.lock().write_fmt(arguments);
 }
 
 /// Send buffered stdout now (`exit` does this).
 pub fn flush() {
-    unsafe { &mut *STDOUT.0.get() }.flush();
+    STDOUT.lock().flush();
 }
 
 struct Stderr;
@@ -80,11 +76,34 @@ impl Write for Stderr {
     }
 }
 
+static STDERR: Mutex<Stderr> = Mutex::new(Stderr);
+
+#[thread_local]
+static mut IN_EPRINT: bool = false;
+
 #[doc(hidden)]
 pub fn _eprint(arguments: fmt::Arguments) {
-    // Anything already printed comes first.
-    flush();
-    let _ = Stderr.write_fmt(arguments);
+    // If this thread is already inside `_eprint` (e.g. a panic while formatting
+    // an `eprintln!`), bypass locks to avoid self-deadlock.
+    if unsafe { IN_EPRINT } {
+        let _ = Stderr.write_fmt(arguments);
+        return;
+    }
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            unsafe { IN_EPRINT = false };
+        }
+    }
+    unsafe { IN_EPRINT = true };
+    let _guard = Guard;
+
+    // Non-blocking flush so panicking or logging to stderr inside a `Display`
+    // impl held under `STDOUT.lock()` never self-deadlocks.
+    if let Some(mut stdout) = STDOUT.try_lock() {
+        stdout.flush();
+    }
+    let _ = STDERR.lock().write_fmt(arguments);
 }
 
 #[macro_export]
@@ -109,14 +128,14 @@ macro_rules! eprintln {
     ($($argument:tt)*) => ($crate::io::_eprint(format_args!("{}\n", format_args!($($argument)*))));
 }
 
-static STDIN: Global<LineReader> = Global(UnsafeCell::new(LineReader::new()));
+static STDIN: Mutex<LineReader> = Mutex::new(LineReader::new());
 
 /// Append the next line of stdin (with its newline) to `line`; returns its
 /// length, 0 at end of file. Invalid UTF-8 is replaced.
 pub fn stdin_read_line(line: &mut String) -> Result<usize> {
     flush();
     let mut bytes = Vec::new();
-    let count = unsafe { &mut *STDIN.0.get() }.read_line(&mut bytes, |buffer| {
+    let count = STDIN.lock().read_line(&mut bytes, |buffer| {
         check(raw::read(0, buffer)).map(|count| count as usize)
     })?;
     line.push_str(&String::from_utf8_lossy(&bytes));

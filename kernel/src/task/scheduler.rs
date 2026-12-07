@@ -200,7 +200,29 @@ impl Scheduler {
         if is_idle {
             return self.spawn_idle_task_for_cpu(0, entry, name, storage);
         }
-        let id = self.create_kernel_task_record(entry, name, false, storage);
+        let id = self.allocate_id();
+        self.create_kernel_task_record_with_id(id, entry, name, false, storage);
+        self.join(id);
+        id
+    }
+
+    /// Reserve a fresh unique [`TaskId`] before inserting a task (used by
+    /// `clone` so `CLONE_PARENT_SETTID`/`CLONE_CHILD_SETTID` writes can happen
+    /// with no locks held before the thread becomes runnable).
+    pub fn reserve_task_id(&mut self) -> TaskId {
+        self.allocate_id()
+    }
+
+    /// Insert and enqueue a new non-idle task using a previously reserved
+    /// [`TaskId`].
+    pub fn spawn_kernel_task_with_id(
+        &mut self,
+        id: TaskId,
+        entry: TaskEntry,
+        name: &'static str,
+        storage: StackStorage,
+    ) -> TaskId {
+        self.create_kernel_task_record_with_id(id, entry, name, false, storage);
         self.join(id);
         id
     }
@@ -217,19 +239,20 @@ impl Scheduler {
         if cpu >= self.cpu_count {
             self.cpu_count = cpu + 1;
         }
-        let id = self.create_kernel_task_record(entry, name, true, storage);
+        let id = self.allocate_id();
+        self.create_kernel_task_record_with_id(id, entry, name, true, storage);
         self.idle[cpu] = Some(id);
         id
     }
 
-    fn create_kernel_task_record(
+    fn create_kernel_task_record_with_id(
         &mut self,
+        id: TaskId,
         entry: TaskEntry,
         name: &'static str,
         is_idle: bool,
         storage: StackStorage,
-    ) -> TaskId {
-        let id = self.allocate_id();
+    ) {
         let KernelStack { base, top } = stack_storage_bounds(&storage);
         #[cfg(not(host_model))]
         let bootstrap_ip = crate::arch::x86_64::context::task_bootstrap_ip();
@@ -249,7 +272,6 @@ impl Scheduler {
         task.entry = Some(entry);
         task.is_idle = is_idle;
         self.insert_task(task);
-        id
     }
 
     fn allocate_id(&mut self) -> TaskId {
@@ -695,6 +717,48 @@ impl Scheduler {
         }
         self.make_ready(task_id);
         Ok(())
+    }
+
+    /// Block the current task on an untimed futex bucket (woken later via
+    /// [`wake_futex_waiter`]).
+    pub fn block_current_on_futex(&mut self, now: Nanos) -> Result<Option<TaskId>, SchedulerError> {
+        let cpu = default_cpu();
+        let current = self.stop_current_on_cpu(cpu, TaskState::Blocked, now)?;
+        let task = self.task_mut(current).ok_or(SchedulerError::UnknownTask)?;
+        task.block_reason = Some(BlockReason::Futex);
+        self.switch_to_next_on_cpu(cpu, Some(current), now)
+    }
+
+    /// Wake a task blocked in `futex_wait` (either untimed [`BlockReason::Futex`]
+    /// or timed [`BlockReason::InterruptibleSleepUntil`]).
+    pub fn wake_futex_waiter(&mut self, task_id: TaskId) -> bool {
+        let reason = self
+            .task(task_id)
+            .filter(|t| t.state == TaskState::Blocked)
+            .and_then(|t| t.block_reason);
+        match reason {
+            Some(BlockReason::InterruptibleSleepUntil(_)) => {
+                self.interrupt_sleep(task_id);
+                true
+            }
+            Some(BlockReason::Futex) => {
+                self.make_ready(task_id);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Request a reschedule IPI on whichever CPU is currently executing
+    /// `task_id` (if any), so it observes a newly queued signal or group exit
+    /// on return to user mode without waiting for the next timer tick.
+    pub fn kick_task_cpu(&mut self, task_id: TaskId) {
+        for c in 0..self.cpu_count {
+            if self.current[c] == Some(task_id) {
+                self.pending_ipi_mask |= 1u64 << c;
+                break;
+            }
+        }
     }
 
     pub fn cancel_wait(

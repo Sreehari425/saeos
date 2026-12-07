@@ -44,14 +44,11 @@ pub fn sleep_until_interruptible(deadline: u64) {
 fn sleep_until_inner(deadline: u64, interruptible: bool) {
     let interrupts_were_enabled = cpu::interrupts_enabled();
     cpu::cli();
-    if interruptible && signal_pending() {
-        if interrupts_were_enabled {
-            cpu::sti();
-        }
-        return;
-    }
     let now = crate::time::now_ns();
     let dispatch = with_scheduler(|scheduler| {
+        if interruptible && super::lifecycle::should_interrupt_current_locked(scheduler) {
+            return Dispatch::Same;
+        }
         let current = scheduler.current().expect("sleep without task");
         let parked = if interruptible {
             scheduler.sleep_current_interruptibly(deadline, now)
@@ -62,6 +59,12 @@ fn sleep_until_inner(deadline: u64, interruptible: bool) {
         let next = scheduler.current().expect("sleep has no idle task");
         dispatch_for(scheduler, current, next)
     });
+    if matches!(dispatch, Dispatch::Same) {
+        if interrupts_were_enabled {
+            cpu::sti();
+        }
+        return;
+    }
     // Periodic work such as NIC polling can sleep hundreds of times a second.
     crate::ktrace!("[SCHED] task blocked until tick {deadline}");
     switch_dispatch(dispatch, interrupts_were_enabled)

@@ -17,6 +17,7 @@ mod smp_stress;
 mod ssh;
 mod tcp_pty;
 mod terminal_io;
+mod threads;
 
 use libsaeos::{
     ARCH_GET_FS, ARCH_SET_FS, Args, MAP_FIXED, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, PROT_EXEC,
@@ -61,6 +62,10 @@ fn main(args: Args) -> i32 {
         Some(b"tty") => tty(),
         Some(b"pty") => return pty::run(),
         Some(b"smp-stress") => return smp_stress::run(),
+        Some(b"threads") => {
+            threads::run();
+            return 0;
+        }
         Some(b"ssh-window") => return ssh::run(true),
         Some(b"ssh-relay") => return ssh::run(false),
         Some(b"terminal-io") => return terminal_io::run(),
@@ -122,6 +127,7 @@ fn main(args: Args) -> i32 {
     memory();
     thread_pointer();
     floating_point();
+    threads::run();
     processes();
     library();
     say(b"usertest: PASS\n");

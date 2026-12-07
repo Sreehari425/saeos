@@ -16,6 +16,7 @@ use crate::task::{
 };
 
 mod dispatch;
+pub mod futex;
 mod lifecycle;
 #[cfg(feature = "scheduler-selftest")]
 mod selftest;
@@ -26,12 +27,15 @@ use dispatch::{
 };
 pub use dispatch::{TimerDispatch, user_preemptions};
 pub use lifecycle::{
-    WaitError, collect_child_status, exit_current, register_child_waiter, release_reaped_spaces,
-    spawn_forked, spawn_in_new_process, spawn_kernel_task, wait_child, wait_for_child,
+    WaitError, collect_child_status, exit_current, exit_group, exit_thread, register_child_waiter,
+    release_reaped_spaces, spawn_forked, spawn_in_new_process, spawn_kernel_task, spawn_thread,
+    terminate_siblings_for_exec, wait_child, wait_for_child,
 };
 pub use lifecycle::{
-    current_job, exit_if_termination_pending, hangup_terminal, interrupt_group, resize_group,
-    return_from_signal, saeos_prepare_user_return, sigint_ignored, signal_pending, terminate_child,
+    current_address_space, current_job, current_signal_mask, exit_if_termination_pending,
+    hangup_terminal, interrupt_group, resize_group, return_from_signal, saeos_prepare_user_return,
+    set_clear_child_tid, set_current_signal_mask, set_signal_action, sigint_ignored,
+    signal_pending, terminate_child, tgkill, thread_should_stop,
 };
 #[cfg(feature = "scheduler-selftest")]
 pub use selftest::{selftest_passed, start_selftest};
@@ -57,11 +61,16 @@ pub const CONSOLE_INTERRUPT_WAIT_ID: u64 = 6;
 pub const IO_WAIT_ID: u64 = 7;
 pub const DISPLAY_READ_WAIT_ID: u64 = 8;
 pub const SERIAL_READ_WAIT_ID: u64 = 9;
+pub const THREAD_EXIT_WAIT_ID: u64 = 10;
 
 /// The reaper sleeps here; `exit_current` wakes it.
 pub static REAPER_WAIT: IrqSpinMutex<WaitQueue> = IrqSpinMutex::new(WaitQueue::new(REAPER_WAIT_ID));
 /// Parents waiting for a child; woken whenever the reaper retires a thread.
 pub static CHILD_WAIT: IrqSpinMutex<WaitQueue> = IrqSpinMutex::new(WaitQueue::new(CHILD_WAIT_ID));
+/// Threads waiting for sibling teardown (e.g. `execve`); woken when the reaper
+/// removes a retired thread from its process.
+pub static THREAD_EXIT_WAIT: IrqSpinMutex<WaitQueue> =
+    IrqSpinMutex::new(WaitQueue::new(THREAD_EXIT_WAIT_ID));
 
 /// Scheduler tracing at `Debug` level; `loglevel debug` in the shell (or the
 /// `scheduler-debug` feature, which makes Debug the default) turns it on.
@@ -352,12 +361,13 @@ pub fn reaper_task() -> ! {
             // Dropping `task` here frees its stack outside every lock.
             drop(task);
             release_reaped_spaces();
+            wake_all(&THREAD_EXIT_WAIT);
             wake_all(&CHILD_WAIT);
         }
         if !reaped_any {
             // An exiting task is still finishing `finish_task_switch` on
-            // another CPU (`on_cpu == true`); pause briefly and retry.
-            core::hint::spin_loop();
+            // another CPU (`on_cpu == true`); yield briefly and retry.
+            yield_now();
         }
     }
 }

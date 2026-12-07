@@ -7,8 +7,14 @@ pub const SIGWINCH: i32 = 28;
 pub const SA_RESTORER: u64 = 0x0400_0000;
 const SUPPORTED: u64 = bit(SIGHUP) | bit(SIGINT) | bit(SIGWINCH) | bit(SIGKILL);
 
-const fn bit(signal: i32) -> u64 {
+pub const fn bit(signal: i32) -> u64 {
     1 << (signal - 1)
+}
+
+/// Mask out signals that POSIX forbids blocking (`SIGKILL = 9`, `SIGSTOP = 19`).
+pub const fn sanitize_mask(blocked: u64) -> u64 {
+    const UNBLOCKABLE: u64 = bit(9) | bit(19);
+    blocked & !UNBLOCKABLE
 }
 
 pub const fn supported(signal: i32) -> bool {
@@ -24,7 +30,7 @@ pub struct SignalAction {
 }
 
 impl SignalAction {
-    fn ignores(self, signal: i32) -> bool {
+    pub fn ignores(self, signal: i32) -> bool {
         self.handler == 1 || (self.handler == 0 && signal == SIGWINCH)
     }
 }
@@ -65,8 +71,7 @@ impl Signals {
     }
 
     pub fn set_blocked(&mut self, blocked: u64) {
-        const UNBLOCKABLE: u64 = bit(9) | bit(19);
-        self.blocked = blocked & !UNBLOCKABLE;
+        self.blocked = sanitize_mask(blocked);
     }
 
     pub fn queue(&mut self, signal: i32) -> bool {
@@ -77,19 +82,93 @@ impl Signals {
         self.blocked & bit(signal) == 0
     }
 
+    /// Queue a process-wide signal regardless of any single thread's mask,
+    /// returning `true` if the signal is not ignored by the process's action.
+    pub fn queue_process(&mut self, signal: i32) -> bool {
+        if self.action(signal).ignores(signal) {
+            return false;
+        }
+        self.pending |= bit(signal);
+        true
+    }
+
+    /// Bitmask of supported signals whose current disposition ignores them
+    /// (`SIG_IGN` or `SIG_DFL` for `SIGWINCH`; never `SIGKILL`).
+    pub fn ignored_mask(&self) -> u64 {
+        let mut mask = 0u64;
+        for signal in [SIGHUP, SIGINT, SIGWINCH] {
+            if self.action(signal).ignores(signal) {
+                mask |= bit(signal);
+            }
+        }
+        mask
+    }
+
+    /// Next unmasked, non-ignored pending signal considering both a thread's
+    /// directed `thread_pending` mask and the process's shared `pending` mask
+    /// against `blocked`. `SIGKILL` always takes priority over lower signals.
+    pub fn next_pending_for(&self, thread_pending: u64, blocked: u64) -> Option<i32> {
+        let deliverable = (thread_pending | self.pending)
+            & !sanitize_mask(blocked)
+            & SUPPORTED
+            & !self.ignored_mask();
+        if deliverable & bit(SIGKILL) != 0 {
+            return Some(SIGKILL);
+        }
+        (deliverable != 0).then(|| deliverable.trailing_zeros() as i32 + 1)
+    }
+
+    /// Dequeue one deliverable signal for a thread with `(thread_pending, blocked)`.
+    /// Scrubs ignored bits, prioritizes `SIGKILL`, and prefers thread-directed
+    /// signals over process-wide ones, returning `(signal, action, new_blocked_mask)`.
+    pub fn take_pending_for(
+        &mut self,
+        thread_pending: &mut u64,
+        blocked: u64,
+    ) -> Option<(i32, SignalAction, u64)> {
+        let ignored = self.ignored_mask();
+        *thread_pending &= !ignored;
+        self.pending &= !ignored;
+
+        let masked = sanitize_mask(blocked);
+        if (*thread_pending | self.pending) & bit(SIGKILL) != 0 {
+            *thread_pending &= !bit(SIGKILL);
+            self.pending &= !bit(SIGKILL);
+            return Some((SIGKILL, SignalAction::default(), masked));
+        }
+
+        let thread_avail = *thread_pending & !masked & SUPPORTED;
+        let signal = if thread_avail != 0 {
+            let sig = thread_avail.trailing_zeros() as i32 + 1;
+            *thread_pending &= !bit(sig);
+            sig
+        } else {
+            let proc_avail = self.pending & !masked & SUPPORTED;
+            if proc_avail == 0 {
+                return None;
+            }
+            let sig = proc_avail.trailing_zeros() as i32 + 1;
+            self.pending &= !bit(sig);
+            sig
+        };
+        let action = self.action(signal);
+        let new_mask = if action.handler > 1 {
+            sanitize_mask(masked | action.mask | bit(signal))
+        } else {
+            masked
+        };
+        Some((signal, action, new_mask))
+    }
+
     pub fn next_pending(&self) -> Option<i32> {
-        let pending = self.pending & !self.blocked & SUPPORTED;
-        (pending != 0).then(|| pending.trailing_zeros() as i32 + 1)
+        self.next_pending_for(0, self.blocked)
     }
 
     pub fn take_pending(&mut self) -> Option<(i32, SignalAction, u64)> {
-        let signal = self.next_pending()?;
-        self.pending &= !bit(signal);
-        let action = self.action(signal);
         let old_mask = self.blocked;
-        if action.handler > 1 {
-            self.set_blocked(old_mask | action.mask | bit(signal));
-        }
+        let mut none = 0u64;
+        let (signal, action, new_mask) = self.take_pending_for(&mut none, old_mask)?;
+        self.blocked = new_mask;
         Some((signal, action, old_mask))
     }
 

@@ -4,9 +4,9 @@
 
 use crate::heap::{Heap, Source};
 use crate::raw;
+use crate::sync::RawMutex;
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, Ordering};
 
 pub struct SyscallSource;
 
@@ -34,7 +34,7 @@ impl Source for SyscallSource {
 }
 
 pub struct Allocator {
-    locked: AtomicBool,
+    lock: RawMutex,
     heap: UnsafeCell<Heap<SyscallSource>>,
 }
 
@@ -43,21 +43,15 @@ unsafe impl Sync for Allocator {}
 impl Allocator {
     const fn new() -> Self {
         Self {
-            locked: AtomicBool::new(false),
+            lock: RawMutex::new(),
             heap: UnsafeCell::new(Heap::new(SyscallSource)),
         }
     }
 
     fn with<R>(&self, operation: impl FnOnce(&mut Heap<SyscallSource>) -> R) -> R {
-        while self
-            .locked
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            core::hint::spin_loop();
-        }
+        self.lock.lock();
         let result = operation(unsafe { &mut *self.heap.get() });
-        self.locked.store(false, Ordering::Release);
+        self.lock.unlock();
         result
     }
 }

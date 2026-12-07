@@ -123,6 +123,8 @@ pub mod user_heap;
 pub mod user_lines;
 #[path = "../../../userspace/libsaeos/src/startinfo.rs"]
 pub mod user_startinfo;
+#[path = "../../../userspace/libsaeos/src/tls_layout.rs"]
+pub mod user_tls_layout;
 #[path = "../../../kernel/src/mm/vma.rs"]
 pub mod vma;
 #[cfg(test)]
@@ -138,6 +140,10 @@ mod lock_model;
 #[path = "../../../kernel/src/task/mod.rs"]
 mod task;
 pub use task::*;
+#[path = "../../../kernel/src/scheduler/futex.rs"]
+pub mod futex;
+#[cfg(test)]
+mod futex_tests;
 #[path = "../../../kernel/src/process.rs"]
 mod process;
 pub use process::*;

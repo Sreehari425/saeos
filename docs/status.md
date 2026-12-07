@@ -24,8 +24,11 @@ run inside QEMU. The current codebase includes:
   command line (`/proc/cmdline`)
 - Userspace in ring 3: boots to `/sbin/init` and an interactive `/bin/sh`
   with `ls`, `cat`, `echo`, `mkdir`, `rm`, `mv`, `stat`; Linux-numbered
-  syscalls (`fork` with copy-on-write, `execve`, `wait4`, `mmap`, ...),
-  console line editing, and libsaeos, a C library in Rust
+  syscalls (`fork` with copy-on-write, `clone`, `futex`, `execve`, `wait4`,
+  `mmap`, `tgkill`, ...), preemptive multi-core userspace threads with
+  per-thread TLS, per-thread signal masks, and futex-backed synchronization
+  (`libsaeos::thread`, `libsaeos::sync`), console line editing, and libsaeos,
+  a C library in Rust
 - Multi-segment PCI enumeration (ACPI `MCFG` ECAM + port fallback, buses behind
   bridges, BARs, capabilities) with a driver-matching layer; `lspci` and `/proc/pci`
 - DMA buffers (contiguous, scatter-gather, zero-copy streaming) and MSI / MSI-X

@@ -274,6 +274,8 @@ pub fn run() -> i32 {
         return 8;
     }
 
-    say(b"usertest: smp-stress PASS (children=8, cow_pages=128, fpu=ok, fs_base=ok)\n");
+    crate::threads::run_smp_stress();
+
+    say(b"usertest: smp-stress PASS (children=8, cow_pages=128, threads=8, fpu=ok, fs_base=ok)\n");
     0
 }

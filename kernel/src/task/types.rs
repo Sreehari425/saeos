@@ -40,6 +40,7 @@ pub enum BlockReason {
     TimedWaitQueue(u64, Nanos),
     WaitingForIo(u64),
     WaitingForChild(ProcessId),
+    Futex,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

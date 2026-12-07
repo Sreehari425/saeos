@@ -1,51 +1,137 @@
 use super::*;
 
 pub fn exit_current(status: ExitStatus) -> ! {
+    exit_group(status)
+}
+
+/// Terminate every thread in the current process with `status`.
+pub fn exit_group(status: ExitStatus) -> ! {
+    let (siblings, space) = with_scheduler(|scheduler| {
+        let Some(current) = scheduler.current() else {
+            return (Vec::new(), None);
+        };
+        let Some(task) = scheduler.task(current) else {
+            return (Vec::new(), None);
+        };
+        let space = task.address_space;
+        let Some(pid) = task.process_id else {
+            return (Vec::new(), space);
+        };
+        let mut table = PROCESSES.lock();
+        let siblings = if let Some(process) = table.process_mut(pid) {
+            if process.group_exit_status.is_none() {
+                process.group_exit_status = Some(status);
+            }
+            process
+                .threads
+                .iter()
+                .copied()
+                .filter(|&tid| tid != current)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        (siblings, space)
+    });
+    if let Some(space) = space {
+        futex::wake_space(space);
+    }
+    wake_signaled(&siblings);
+    exit_thread(status)
+}
+
+/// Terminate only the calling thread (`SYS_EXIT`).
+///
+/// Clears `*clear_child_tid` and wakes one futex waiter (for `join`) before
+/// leaving user memory behind. Process-wide resources (files, TTY session,
+/// reparenting, zombie status) are torn down only by the last live thread.
+pub fn exit_thread(status: ExitStatus) -> ! {
+    // Handle `CLONE_CHILD_CLEARTID` with interrupts enabled and no locks held
+    // so user-memory `#PF` (CoW / demand paging) can execute safely.
+    let (pid, space, clear_tid) = with_scheduler(|scheduler| {
+        let current = scheduler
+            .current()
+            .expect("exit_thread without current task");
+        let task = scheduler.task_mut(current).expect("current task exists");
+        let clear_tid = task.clear_child_tid.take();
+        (task.process_id, task.address_space, clear_tid)
+    });
+    if let (Some(space), Some(tid_addr)) = (space, clear_tid) {
+        let _ = crate::mm::uaccess::copy_to_user(tid_addr, &0u32.to_le_bytes());
+        futex::wake(space, tid_addr, 1);
+    }
+
+    // Atomically decide whether this thread is the last live thread of `pid`.
+    // Exactly one exiting thread observes `is_last == true`.
+    let (is_last, final_status) = if let Some(pid) = pid {
+        let mut table = PROCESSES.lock();
+        if let Some(process) = table.process_mut(pid) {
+            let is_last = process.mark_thread_exiting();
+            let final_status = process.group_exit_status.unwrap_or(status);
+            (is_last, final_status)
+        } else {
+            (true, status)
+        }
+    } else {
+        (true, status)
+    };
+
     // Keep the exiting stack from receiving a timer frame after its TCB has
     // become terminal and the scheduler has selected its replacement.
     cpu::cli();
-    if let Some(process) = current_process() {
-        // A zombie retains its exit status, but must not retain open files.
-        // Endpoint drops can signal other processes and wake their waits.
-        let files = PROCESSES
-            .lock()
-            .process(process)
-            .map(|record| record.files.clone());
-        if let Some(files) = files {
-            let _ = files.close_range(0, u32::MAX);
+
+    if is_last {
+        if let Some(space) = space {
+            futex::wake_space(space);
         }
-        crate::fs::physical_tty::detach_session(process);
-        crate::fs::pty::detach_session(process);
+        if let Some(process) = pid {
+            // A zombie retains its exit status, but must not retain open files.
+            // Endpoint drops can signal other processes and wake their waits.
+            let files = PROCESSES
+                .lock()
+                .process(process)
+                .map(|record| record.files.clone());
+            if let Some(files) = files {
+                let _ = files.close_range(0, u32::MAX);
+            }
+            crate::fs::physical_tty::detach_session(process);
+            crate::fs::pty::detach_session(process);
+        }
     }
+
     let now = crate::time::now_ns();
-    let (dispatch, process) = with_scheduler(|scheduler| {
+    let dispatch = with_scheduler(|scheduler| {
         let current = scheduler.current().expect("exit without current task");
-        let process = scheduler.task(current).and_then(|task| task.process_id);
         let next = scheduler
-            .exit_current(status, now)
+            .exit_current(final_status, now)
             .ok()
             .flatten()
             .or_else(|| scheduler.idle_task())
             .expect("exit has no replacement task");
-        (dispatch_for(scheduler, current, next), process)
+        dispatch_for(scheduler, current, next)
     });
-    scheduler_debug(format_args!("task exit status={}", status.0));
-    if process == Some(crate::process::INIT_PID) {
-        crate::init::init_exited(status);
-    }
-    // Orphans go to init, which collects them; wake it in case some
-    // already exited.
-    if let Some(process) = process {
-        PROCESSES
-            .lock()
-            .reparent_children(process, crate::process::INIT_PID);
-        wake_all(&CHILD_WAIT);
+    scheduler_debug(format_args!(
+        "task exit status={} last={is_last}",
+        final_status.0
+    ));
+    if is_last {
+        if pid == Some(crate::process::INIT_PID) {
+            crate::init::init_exited(final_status);
+        }
+        // Orphans go to init, which collects them; wake it in case some
+        // already exited.
+        if let Some(process) = pid {
+            PROCESSES
+                .lock()
+                .reparent_children(process, crate::process::INIT_PID);
+            wake_all(&CHILD_WAIT);
+        }
     }
     wake_one(&REAPER_WAIT);
-    if let Some(process) = process {
+    if is_last && let Some(process) = pid {
         let waiters = {
             let mut table = PROCESSES.lock();
-            let _ = table.exit(process, status);
+            let _ = table.exit(process, final_status);
             table
                 .process(process)
                 .map(|record| record.child_waiters.clone())
@@ -77,6 +163,89 @@ pub fn exit_current(status: ExitStatus) -> ! {
             context::start_interrupt_context(stack_pointer)
         },
     }
+}
+
+/// Terminate every sibling thread in the current process and wait until the
+/// reaper has removed them all from `process.threads` (so none still references
+/// the old address space) before `execve` commits the new image.
+pub fn terminate_siblings_for_exec() -> Result<(), crate::fs::Errno> {
+    use crate::fs::Errno;
+
+    let (current, pid, space, siblings) = with_scheduler(|scheduler| {
+        let Some(current) = scheduler.current() else {
+            return (None, None, None, Vec::new());
+        };
+        let Some(task) = scheduler.task(current) else {
+            return (Some(current), None, None, Vec::new());
+        };
+        let space = task.address_space;
+        let Some(pid) = task.process_id else {
+            return (Some(current), None, space, Vec::new());
+        };
+        let mut table = PROCESSES.lock();
+        let Some(process) = table.process_mut(pid) else {
+            return (Some(current), Some(pid), space, Vec::new());
+        };
+        if process.group_exit_status.is_some()
+            || process.exec_leader.is_some_and(|leader| leader != current)
+        {
+            return (Some(current), None, space, Vec::new());
+        }
+        let siblings: Vec<TaskId> = process
+            .threads
+            .iter()
+            .copied()
+            .filter(|&tid| tid != current)
+            .collect();
+        if !siblings.is_empty() {
+            process.exec_leader = Some(current);
+        }
+        (Some(current), Some(pid), space, siblings)
+    });
+
+    let Some(current) = current else {
+        return Err(Errno::ESRCH);
+    };
+    let Some(pid) = pid else {
+        // Another thread already won `execve` or initiated `exit_group`.
+        return Err(Errno::EINTR);
+    };
+
+    if !siblings.is_empty() {
+        if let Some(space) = space {
+            futex::wake_space(space);
+        }
+        wake_signaled(&siblings);
+        wait_event(&THREAD_EXIT_WAIT, || {
+            PROCESSES
+                .lock()
+                .process(pid)
+                .is_none_or(|process| process.threads.len() <= 1)
+        });
+    }
+
+    let aborted = {
+        let mut table = PROCESSES.lock();
+        if let Some(process) = table.process_mut(pid) {
+            if process.exec_leader == Some(current) {
+                process.exec_leader = None;
+            }
+            process.group_exit_status.is_some() || process.exit_status.is_some()
+        } else {
+            true
+        }
+    };
+    if aborted {
+        return Err(Errno::EINTR);
+    }
+
+    with_scheduler(|scheduler| {
+        if let Some(task) = scheduler.task_mut(current) {
+            task.clear_child_tid = None;
+            task.signal_frames.clear();
+        }
+    });
+    Ok(())
 }
 
 /// Register a task waiting for this process's exit status. The waiter must
@@ -136,27 +305,146 @@ fn current_process() -> Option<ProcessId> {
     })
 }
 
+pub fn current_address_space() -> Option<crate::task::AddressSpaceId> {
+    with_scheduler(|scheduler| {
+        scheduler
+            .current()
+            .and_then(|task| scheduler.task(task))
+            .and_then(|task| task.address_space)
+    })
+}
+
 pub fn current_job() -> Option<crate::process::Job> {
     let pid = current_process()?;
     PROCESSES.lock().process(pid).map(|process| process.job)
 }
 
+pub fn current_signal_mask() -> u64 {
+    with_scheduler(|scheduler| {
+        scheduler
+            .current()
+            .and_then(|task| scheduler.task(task))
+            .map_or(0, |task| task.signal_mask)
+    })
+}
+
+pub fn set_current_signal_mask(mask: u64) -> u64 {
+    let sanitized = crate::process::signals::sanitize_mask(mask);
+    with_scheduler(|scheduler| {
+        let Some(current) = scheduler.current() else {
+            return 0;
+        };
+        let Some(task) = scheduler.task_mut(current) else {
+            return 0;
+        };
+        let old = task.signal_mask;
+        task.signal_mask = sanitized;
+        old
+    })
+}
+
+pub fn set_clear_child_tid(uaddr: Option<u64>) -> u64 {
+    with_scheduler(|scheduler| {
+        let Some(current) = scheduler.current() else {
+            return 0;
+        };
+        if let Some(task) = scheduler.task_mut(current) {
+            task.clear_child_tid = uaddr;
+        }
+        current.0
+    })
+}
+
+pub fn thread_should_stop() -> bool {
+    pending_group_stop_status().is_some()
+}
+
+/// Check under an already-held `SCHEDULER` lock whether the current task has
+/// a pending deliverable signal, `group_exit_status`, or sibling `execve`.
+///
+/// Lock order: `SCHEDULER` (already held) -> `PROCESSES`.
+pub(super) fn should_interrupt_current_locked(scheduler: &Scheduler) -> bool {
+    let Some(current) = scheduler.current() else {
+        return false;
+    };
+    let Some(task) = scheduler.task(current) else {
+        return false;
+    };
+    let Some(pid) = task.process_id else {
+        return false;
+    };
+    PROCESSES.lock().process(pid).is_some_and(|process| {
+        process.group_exit_status.is_some()
+            || process.exec_leader.is_some_and(|leader| leader != current)
+            || process
+                .signals
+                .next_pending_for(task.pending_signals, task.signal_mask)
+                .is_some()
+    })
+}
+
+/// Update a process signal disposition and scrub any newly-ignored signal bits
+/// from every thread's directed `pending_signals` mask.
+pub fn set_signal_action(signal: i32, action: crate::process::signals::SignalAction) {
+    use crate::process::signals::bit;
+
+    with_scheduler(|scheduler| {
+        let Some(current) = scheduler.current() else {
+            return;
+        };
+        let Some(pid) = scheduler.task(current).and_then(|task| task.process_id) else {
+            return;
+        };
+        let threads = {
+            let mut processes = PROCESSES.lock();
+            let Some(process) = processes.process_mut(pid) else {
+                return;
+            };
+            process.signals.set_action(signal, action);
+            if action.ignores(signal) {
+                process.threads.clone()
+            } else {
+                return;
+            }
+        };
+        let clear = !bit(signal);
+        for tid in threads {
+            if let Some(task) = scheduler.task_mut(tid) {
+                task.pending_signals &= clear;
+            }
+        }
+    });
+}
+
+fn pending_group_stop_status() -> Option<ExitStatus> {
+    with_scheduler(|scheduler| {
+        let current = scheduler.current()?;
+        let pid = scheduler.task(current)?.process_id?;
+        let processes = PROCESSES.lock();
+        let process = processes.process(pid)?;
+        if let Some(status) = process.group_exit_status {
+            return Some(status);
+        }
+        if process.exec_leader.is_some_and(|leader| leader != current) {
+            return Some(ExitStatus(0));
+        }
+        None
+    })
+}
+
 pub fn termination_pending() -> Option<i32> {
-    current_process().and_then(|pid| {
-        PROCESSES
-            .lock()
-            .process(pid)
-            .and_then(|process| process.termination_pending())
+    with_scheduler(|scheduler| {
+        let current = scheduler.current()?;
+        let task = scheduler.task(current)?;
+        let pid = task.process_id?;
+        PROCESSES.lock().process(pid).and_then(|process| {
+            process.termination_pending_for(task.pending_signals, task.signal_mask)
+        })
     })
 }
 
 pub fn signal_pending() -> bool {
-    current_process().is_some_and(|pid| {
-        PROCESSES
-            .lock()
-            .process(pid)
-            .is_some_and(|process| process.signals.next_pending().is_some())
-    })
+    with_scheduler(|scheduler| should_interrupt_current_locked(scheduler))
 }
 
 pub fn sigint_ignored() -> bool {
@@ -170,8 +458,11 @@ pub fn sigint_ignored() -> bool {
 }
 
 pub fn exit_if_termination_pending() {
+    if let Some(status) = pending_group_stop_status() {
+        exit_thread(status);
+    }
     if let Some(signal) = termination_pending() {
-        exit_current(ExitStatus::killed(signal));
+        exit_group(ExitStatus::killed(signal));
     }
 }
 
@@ -205,12 +496,76 @@ pub fn terminate_child(caller: ProcessId, pid: ProcessId) -> Result<(), crate::f
         if child.parent != Some(caller) || (uid != 0 && uid != child.credentials.uid) {
             return Err(Errno::EPERM);
         }
-        if child.exit_status.is_some() || !child.signals.queue(SIGKILL) {
+        if child.exit_status.is_some() || !child.signals.queue_process(SIGKILL) {
             return Ok(());
         }
         child.threads.clone()
     };
     wake_signaled(&tasks);
+    Ok(())
+}
+
+/// Send `signal` directly to thread `tid` within thread group `tgid`.
+pub fn tgkill(tgid: ProcessId, tid: TaskId, signal: i32) -> Result<(), crate::fs::Errno> {
+    use crate::fs::Errno;
+    use crate::process::signals::{SIGKILL, bit, supported};
+    use crate::task::TaskState;
+
+    if signal < 0 || (signal != 0 && signal != SIGKILL && !supported(signal)) {
+        return Err(Errno::EINVAL);
+    }
+
+    let wake_targets: Vec<TaskId> = with_scheduler(|scheduler| -> Result<Vec<TaskId>, Errno> {
+        let caller_tid = scheduler.current().ok_or(Errno::ESRCH)?;
+        let caller_pid = scheduler
+            .task(caller_tid)
+            .and_then(|task| task.process_id)
+            .ok_or(Errno::ESRCH)?;
+
+        let mut processes = PROCESSES.lock();
+        let caller_uid = processes
+            .process(caller_pid)
+            .ok_or(Errno::ESRCH)?
+            .credentials
+            .uid;
+        let target_proc = processes.process_mut(tgid).ok_or(Errno::ESRCH)?;
+        if caller_uid != 0 && caller_uid != target_proc.credentials.uid {
+            return Err(Errno::EPERM);
+        }
+        if target_proc.exit_status.is_some() || !target_proc.threads.contains(&tid) {
+            return Err(Errno::ESRCH);
+        }
+        if scheduler
+            .task(tid)
+            .is_none_or(|task| task.state() == TaskState::Exited)
+        {
+            return Err(Errno::ESRCH);
+        }
+        if signal == 0 {
+            return Ok(Vec::new());
+        }
+        let action = target_proc.signals.action(signal);
+        if signal != SIGKILL && action.ignores(signal) {
+            return Ok(Vec::new());
+        }
+        // Protect PID 1 from fatal signals (matching `ProcessTable::signal_matching`).
+        if tgid == crate::process::INIT_PID && (signal == SIGKILL || action.handler == 0) {
+            return Err(Errno::EPERM);
+        }
+        if signal == SIGKILL {
+            target_proc.signals.queue_process(SIGKILL);
+            return Ok(target_proc.threads.clone());
+        }
+        drop(processes);
+
+        let target_task = scheduler.task_mut(tid).ok_or(Errno::ESRCH)?;
+        target_task.pending_signals |= bit(signal);
+        Ok(alloc::vec![tid])
+    })?;
+
+    if !wake_targets.is_empty() {
+        wake_signaled(&wake_targets);
+    }
     Ok(())
 }
 
@@ -220,7 +575,8 @@ fn wake_signaled(tasks: &[TaskId]) {
     }
     with_scheduler(|scheduler| {
         for &task in tasks {
-            scheduler.interrupt_sleep(task);
+            scheduler.wake_futex_waiter(task);
+            scheduler.kick_task_cpu(task);
         }
     });
     // Wait predicates check the pending signal before blocking again.
@@ -228,6 +584,12 @@ fn wake_signaled(tasks: &[TaskId]) {
     crate::fs::physical_tty::wake_readers();
     wake_io();
     crate::time::request_reschedule();
+}
+
+enum UserReturnAction {
+    Continue,
+    ExitThread(ExitStatus),
+    Signal(i32, crate::process::signals::SignalAction, u64),
 }
 
 /// Run with the selected task's address space and FPU live, on its kernel stack,
@@ -243,18 +605,47 @@ pub extern "sysv64" fn saeos_prepare_user_return(
     if !from_user(frame.cs) {
         return;
     }
-    let Some(pid) = current_process() else {
-        return;
+    let decision = with_scheduler(|scheduler| {
+        let Some(current) = scheduler.current() else {
+            return UserReturnAction::Continue;
+        };
+        let Some(task) = scheduler.task_mut(current) else {
+            return UserReturnAction::Continue;
+        };
+        let Some(pid) = task.process_id else {
+            return UserReturnAction::Continue;
+        };
+        let mut processes = PROCESSES.lock();
+        let Some(process) = processes.process_mut(pid) else {
+            return UserReturnAction::Continue;
+        };
+        if let Some(status) = process.group_exit_status {
+            return UserReturnAction::ExitThread(status);
+        }
+        if process.exec_leader.is_some_and(|leader| leader != current) {
+            return UserReturnAction::ExitThread(ExitStatus(0));
+        }
+        let old_mask = task.signal_mask;
+        let Some((signal, action, new_mask)) = process
+            .signals
+            .take_pending_for(&mut task.pending_signals, old_mask)
+        else {
+            return UserReturnAction::Continue;
+        };
+        task.signal_mask = new_mask;
+        UserReturnAction::Signal(signal, action, old_mask)
+    });
+
+    let (signal, action, mask) = match decision {
+        UserReturnAction::Continue => return,
+        UserReturnAction::ExitThread(status) => exit_thread(status),
+        UserReturnAction::Signal(signal, action, mask) => (signal, action, mask),
     };
-    let action = PROCESSES
-        .lock()
-        .process_mut(pid)
-        .and_then(|process| process.signals.take_pending());
-    let Some((signal, action, mask)) = action else {
+    if action.ignores(signal) {
         return;
-    };
+    }
     if action.handler == 0 {
-        exit_current(ExitStatus::killed(signal));
+        exit_group(ExitStatus::killed(signal));
     }
     // Respect the interrupted SysV red zone and the handler's call alignment.
     const RED_ZONE: u64 = 128;
@@ -264,10 +655,10 @@ pub extern "sysv64" fn saeos_prepare_user_return(
         .checked_sub(RED_ZONE)
         .and_then(|address| (address & !15).checked_sub(8));
     let Some(stack) = stack else {
-        exit_current(ExitStatus::killed(11));
+        exit_group(ExitStatus::killed(11));
     };
     if copy_to_user(stack, &action.restorer.to_le_bytes()).is_err() {
-        exit_current(ExitStatus::killed(11));
+        exit_group(ExitStatus::killed(11));
     }
     let mut saved = SavedSignal {
         frame: *frame,
@@ -276,21 +667,24 @@ pub extern "sysv64" fn saeos_prepare_user_return(
     };
     // The kernel never uses FPU/SSE registers except to save/restore user state.
     unsafe { fpu::save(&mut saved.fpu) };
-    let stored = {
-        let mut processes = PROCESSES.lock();
-        let frames = &mut processes
-            .process_mut(pid)
-            .expect("current process exists")
-            .signal_frames;
-        if frames.len() == MAX_SIGNAL_DEPTH || frames.try_reserve(1).is_err() {
+    let stored = with_scheduler(|scheduler| {
+        let Some(current) = scheduler.current() else {
+            return false;
+        };
+        let Some(task) = scheduler.task_mut(current) else {
+            return false;
+        };
+        if task.signal_frames.len() == MAX_SIGNAL_DEPTH
+            || task.signal_frames.try_reserve(1).is_err()
+        {
             false
         } else {
-            frames.push(saved);
+            task.signal_frames.push(saved);
             true
         }
-    };
+    });
     if !stored {
-        exit_current(ExitStatus::killed(11));
+        exit_group(ExitStatus::killed(11));
     }
     frame.rip = action.handler;
     frame.rsp = stack;
@@ -304,14 +698,13 @@ pub fn return_from_signal(
     frame: &mut crate::arch::x86_64::syscall::UserFrame,
 ) -> Result<(), crate::fs::Errno> {
     use crate::fs::Errno;
-    let pid = current_process().ok_or(Errno::ESRCH)?;
-    let saved = {
-        let mut processes = PROCESSES.lock();
-        let process = processes.process_mut(pid).ok_or(Errno::ESRCH)?;
-        let saved = process.signal_frames.pop().ok_or(Errno::EINVAL)?;
-        process.signals.set_blocked(saved.mask);
-        saved
-    };
+    let saved = with_scheduler(|scheduler| -> Result<crate::process::SavedSignal, Errno> {
+        let current = scheduler.current().ok_or(Errno::ESRCH)?;
+        let task = scheduler.task_mut(current).ok_or(Errno::ESRCH)?;
+        let saved = task.signal_frames.pop().ok_or(Errno::EINVAL)?;
+        task.signal_mask = crate::process::signals::sanitize_mask(saved.mask);
+        Ok(saved)
+    })?;
     *frame = saved.frame;
     // This image comes only from FXSAVE in prepare_user_return.
     unsafe { crate::arch::x86_64::fpu::restore(&saved.fpu) };
@@ -458,7 +851,9 @@ pub fn spawn_forked(
     fs_base: u64,
     files: crate::fs::FileTable,
     cwd: alloc::string::String,
-) -> ProcessId {
+) -> Result<ProcessId, crate::fs::Errno> {
+    use crate::fs::Errno;
+
     let stack = new_kernel_stack(name);
     let bounds = crate::task::stack_storage_bounds(&stack);
     let frame_size = core::mem::size_of::<crate::arch::x86_64::syscall::UserFrame>() as u64;
@@ -468,10 +863,28 @@ pub fn spawn_forked(
         (frame_address as *mut crate::arch::x86_64::syscall::UserFrame).write(frame);
     }
     let parent = current_process();
+    let (parent_mask, parent_frames) = with_scheduler(|scheduler| {
+        scheduler
+            .current()
+            .and_then(|t| scheduler.task(t))
+            .map(|t| (t.signal_mask, t.signal_frames.clone()))
+            .unwrap_or_default()
+    });
     let space = crate::mm::address_space::register_owned_with_map(space, map);
-    with_scheduler(|scheduler| {
-        let task = scheduler.spawn_kernel_task(forked_task_entry, name, false, stack);
+    let result = with_scheduler(|scheduler| {
         let mut processes = PROCESSES.lock();
+        if let Some(parent_pid) = parent {
+            let Some(parent_proc) = processes.process(parent_pid) else {
+                return Err((Errno::ESRCH, stack));
+            };
+            if parent_proc.exit_status.is_some()
+                || parent_proc.group_exit_status.is_some()
+                || parent_proc.exec_leader.is_some()
+            {
+                return Err((Errno::EINTR, stack));
+            }
+        }
+        let task = scheduler.spawn_kernel_task(forked_task_entry, name, false, stack);
         let process = match parent {
             Some(parent) => processes
                 .create_child(parent, Some(space), task)
@@ -489,8 +902,123 @@ pub fn spawn_forked(
         task.address_space = Some(space);
         task.fpu = fpu;
         task.fs_base = fs_base;
+        task.signal_mask = parent_mask;
+        task.signal_frames = parent_frames;
         task.resume_kind = crate::task::ResumeKind::Interrupt;
         task.interrupt_stack_pointer = frame_address;
-        process
-    })
+        Ok(process)
+    });
+    match result {
+        Ok(process) => Ok(process),
+        Err((err, stack)) => {
+            drop(stack);
+            let _ = crate::mm::address_space::release(space);
+            Err(err)
+        }
+    }
+}
+
+/// Spawn a new thread sharing the calling process's address space, file table,
+/// cwd, credentials, and signal dispositions, with its own kernel stack,
+/// user `UserFrame` (already carrying `child_stack`), FPU state, `FS` base,
+/// `clear_child_tid`, and inherited signal mask.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_thread(
+    name: &'static str,
+    mut frame: crate::arch::x86_64::syscall::UserFrame,
+    fpu: crate::task::FpuState,
+    fs_base: u64,
+    parent_tidptr: Option<u64>,
+    child_tidptr: Option<u64>,
+    clear_child_tid: Option<u64>,
+) -> Result<TaskId, crate::fs::Errno> {
+    use crate::fs::Errno;
+
+    // Validate both TID user pointers before reserving a TID or mutating user memory.
+    if let Some(addr) = parent_tidptr {
+        crate::mm::uaccess::check_range(addr, 4).map_err(|_| Errno::EFAULT)?;
+    }
+    if let Some(addr) = child_tidptr {
+        crate::mm::uaccess::check_range(addr, 4).map_err(|_| Errno::EFAULT)?;
+    }
+
+    let (tid, pid, space, signal_mask) = with_scheduler(|scheduler| -> Result<_, Errno> {
+        let current = scheduler.current().ok_or(Errno::ESRCH)?;
+        let task = scheduler.task(current).ok_or(Errno::ESRCH)?;
+        let pid = task.process_id.ok_or(Errno::ESRCH)?;
+        let space = task.address_space.ok_or(Errno::EINVAL)?;
+        let signal_mask = task.signal_mask;
+        {
+            let processes = PROCESSES.lock();
+            let process = processes.process(pid).ok_or(Errno::ESRCH)?;
+            if process.exit_status.is_some()
+                || process.group_exit_status.is_some()
+                || process.exec_leader.is_some()
+            {
+                return Err(Errno::EINTR);
+            }
+        }
+        let tid = scheduler.reserve_task_id();
+        if tid.0 == 0 || tid.0 > i32::MAX as u64 {
+            return Err(Errno::EAGAIN);
+        }
+        Ok((tid, pid, space, signal_mask))
+    })?;
+
+    // Write TID pointers with zero locks held and BEFORE the child becomes
+    // runnable, preventing both `#PF`-under-spinlock and a race with a fast
+    // child exiting and zeroing `*clear_child_tid`.
+    let tid_bytes = (tid.0 as u32).to_le_bytes();
+    if let Some(addr) = parent_tidptr {
+        crate::mm::uaccess::copy_to_user(addr, &tid_bytes).map_err(|_| Errno::EFAULT)?;
+    }
+    if let Some(addr) = child_tidptr {
+        crate::mm::uaccess::copy_to_user(addr, &tid_bytes).map_err(|_| Errno::EFAULT)?;
+    }
+
+    let stack = new_kernel_stack(name);
+    let bounds = crate::task::stack_storage_bounds(&stack);
+    let frame_size = core::mem::size_of::<crate::arch::x86_64::syscall::UserFrame>() as u64;
+    let frame_address = bounds.top - frame_size;
+    frame.rax = 0;
+    unsafe {
+        (frame_address as *mut crate::arch::x86_64::syscall::UserFrame).write(frame);
+    }
+
+    let result = with_scheduler(|scheduler| {
+        let mut processes = PROCESSES.lock();
+        let Some(process) = processes.process(pid) else {
+            return Err((Errno::ESRCH, stack));
+        };
+        if process.exit_status.is_some()
+            || process.group_exit_status.is_some()
+            || process.exec_leader.is_some()
+        {
+            return Err((Errno::EINTR, stack));
+        }
+        if processes.add_thread(pid, tid).is_err() {
+            return Err((Errno::ESRCH, stack));
+        }
+        drop(processes);
+        let spawned = scheduler.spawn_kernel_task_with_id(tid, forked_task_entry, name, stack);
+        let task = scheduler
+            .task_mut(spawned)
+            .expect("thread spawned under this lock");
+        task.process_id = Some(pid);
+        task.address_space = Some(space);
+        task.fpu = fpu;
+        task.fs_base = fs_base;
+        task.clear_child_tid = clear_child_tid;
+        task.signal_mask = signal_mask;
+        task.resume_kind = crate::task::ResumeKind::Interrupt;
+        task.interrupt_stack_pointer = frame_address;
+        Ok(spawned)
+    });
+    match result {
+        Ok(tid) => Ok(tid),
+        Err((err, stack)) => {
+            drop(stack);
+            Err(err)
+        }
+    }
 }
