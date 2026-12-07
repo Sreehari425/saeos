@@ -18,6 +18,7 @@ pub mod mouse;
 #[cfg(feature = "gpm")]
 mod mouse_packet;
 pub mod pci;
+pub(crate) mod seat;
 pub mod serial;
 #[cfg(feature = "gpm")]
 mod text_mouse;

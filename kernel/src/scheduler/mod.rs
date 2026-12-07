@@ -62,6 +62,7 @@ pub const IO_WAIT_ID: u64 = 7;
 pub const DISPLAY_READ_WAIT_ID: u64 = 8;
 pub const SERIAL_READ_WAIT_ID: u64 = 9;
 pub const THREAD_EXIT_WAIT_ID: u64 = 10;
+pub const SECOND_DISPLAY_READ_WAIT_ID: u64 = 11;
 
 /// The reaper sleeps here; `exit_current` wakes it.
 pub static REAPER_WAIT: IrqSpinMutex<WaitQueue> = IrqSpinMutex::new(WaitQueue::new(REAPER_WAIT_ID));

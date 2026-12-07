@@ -282,3 +282,114 @@ property. It captures both heads on BIOS and UEFI before and after an
 applied commit, a rejected request, and an allocation failure.
 The test also checks recovery from allocation failure and per-GPU isolation
 after a malformed completion.
+
+## Asynchronous presentation and output changes
+
+Use `GpuDisplay::topology` to read the host output state and its generation.
+After the first snapshot, `POLLPRI` signals a newer generation on that file.
+Reading another snapshot acknowledges it. The fixed VirtIO scanout IDs stay
+enumerable when disconnected. A connected head exposes its preferred size
+through `GPU_HOST_MODE` in addition to its boot mode list. The enabled flag
+reports whether a scanout is attached. A newly connected head becomes enabled
+after its first modeset or legacy framebuffer present. The preferred mode
+ID stays fixed as its geometry changes, so allocate a new buffer when the
+preferred geometry changes. Mode information for the current VirtIO backend
+contains pixel dimensions. A fixed virtual machine can identify a head by
+PCI address and scanout ID.
+
+Pass the snapshot generation to `GpuDisplay::submit` with a batch of frame
+updates and output disables. Select an output and a mode again to enable
+it. Output arrangement, rotation, scaling, and mirroring are display-server
+policy. A stale generation returns `EAGAIN` during validation or in a
+completion if it changes after admission. `test_submit` validates without
+queuing or applying the transaction.
+
+A GPU admits up to four outstanding transactions including the transaction
+being applied. A file also reserves one result slot per accepted submission
+until it reads the result. `POLLOUT` means a claimed active file has room
+to submit. `POLLIN` signals an available result. Use `read_present_result`
+or `wait_present_result` to consume it. The result contains the original
+cookie, a monotonic device-completion time in nanoseconds, an errno status,
+and per-head submitted and retired handles. The retired handle fields are
+zero on failure. A device failure also sets `POLLERR`. Release drains
+admitted operations and restores the legacy scanout. Unread asynchronous
+results remain available through the same open file after release. Once they
+are drained, reading another result returns `EACCES` until the file claims
+an output again.
+
+Damage is one nonempty rectangle relative to the selected buffer's last
+upload. A new or recreated backing receives the full frame. Keep each
+submitted buffer stable until the operation completes, and use retired
+handles to track the buffers that have stopped scanning out. An output
+disable returns its previous active handle through the same retirement
+mechanism.
+
+The asynchronous path signals device completion. Physical vblank timestamps
+and fixed refresh rates require backend support. VirtIO updates heads in
+device command order. The synchronous ioctl and its existing event format
+remain available. Use one completion interface at a time on a GPU file.
+
+### Native records
+
+| Request | Bytes | Fields |
+| --- | ---: | --- |
+| `GPU_TOPOLOGY` | 264 out | Generation as `u64`. Each 16-byte entry contains head ID, connection/enable flags, preferred width, and preferred height as `u32`. Use `GPU_INFO` for the number of entries. |
+| `GPU_SUBMIT` | 536 in | `u32` flags and count followed by `u64` cookie and generation. Each 32-byte entry contains head, mode, handle, update flags, x, y, width, and height as `u32`. |
+| `GPU_RESULT` | 280 out | `u64` cookie and completion time followed by `u32` errno and entry count. The remaining entries use the original GPU completion format. |
+
+Use `CAP_ASYNC` to discover the interface. The same little-endian encoding
+and test-only flag apply. A disable entry uses `UPDATE_DISABLE` and zero
+mode, handle, and rectangle. A damaged frame uses `UPDATE_DAMAGE`; a full
+frame uses zero flags and a zero rectangle.
+
+## Graphical virtual terminals
+
+In split console mode, `tty1` and `tty2` have separate foreground jobs
+and text histories. Switch with **Ctrl+Alt+F1** and **Ctrl+Alt+F2**. Serial
+I/O stays on `ttyS0`. The foreground process on either local VT can call
+`GraphicalSeat::acquire(tty_fd)`, then call `open_gpu(0)` on the returned
+seat. Wait for activation before claiming outputs. The seat can also be
+opened by a second foreground job on the other VT while the first compositor
+is running. Only the active seat lease can submit frames or read new
+physical input.
+
+Poll the seat descriptor for activation, deactivation, keyboard, pointer,
+and input-loss events. If the input queue fills, the latest pending
+activation or deactivation remains available. Reset keyboard and pointer
+state on deactivation or input loss. Key codes use Set 1 with bit 8 set for E0-prefixed keys. Pointer
+events carry signed relative movement and a button mask. On reactivation,
+reuse the CPU mappings and resubmit the frame. Pending submissions drain
+before the kernel hands the GPU to the next session. Closing the seat or
+losing the foreground job returns control to the VT console.
+
+The two tty ioctls return close-on-exec descriptors.
+`VT_ACQUIRE` (request `0x4730`) opens a seat stream.
+`VT_OPEN_GPU` (request `0x4731`) takes a scalar GPU index on that stream.
+Each 24-byte seat event has a `u64` monotonic timestamp followed by four
+`u32` values. Event types 1 and 2 are activation and deactivation.
+Type 3 carries a key code and press flag. Type 4 carries signed x and y
+motion and a button mask. Type 5 requests an input-state reset.
+
+## Local client buffers
+
+Use `libsaeos::local::LocalListener` and `LocalStream` with a pathname in a
+private directory owned by the compositor's user. Use a distinct pathname
+for each graphical session. A client allocates a fixed-length
+`SharedMemory` object, maps it, and sends its descriptor on the stream.
+The server can map it read-only. Mappings retain the backing after the
+descriptor closes. Clients wait for a release message before modifying
+submitted pixels. A client retains access to its own shared mappings
+without acquiring output control.
+
+The kernel uses pathname AF_UNIX stream sockets and the x86-64
+`sendmsg`/`recvmsg` layouts for SCM_RIGHTS. The local data path accepts
+regular file, directory, and pipe descriptors. The shared-memory syscall is
+`0x53410001` and takes length and flags (zero or `O_CLOEXEC`). The native
+wrapper opens close-on-exec descriptors. Shared memory is capped at 32 MiB
+per object and 128 MiB system-wide, including mapped backing.
+
+Run `make compositor-test` to switch between two graphical test servers
+on BIOS and UEFI. The test also runs two independently executed
+unprivileged clients and checks their scanout pixels before and after a
+client disconnects. Run `make gpu-topology-test` with QEMU D-Bus display
+support, `dbus-run-session`, and `gdbus` to verify host-driven resize.

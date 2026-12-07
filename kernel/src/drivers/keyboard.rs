@@ -8,6 +8,7 @@ struct KeyboardState {
     /// Either Ctrl key (the right one arrives as E0 1D, and the E0 prefix
     /// is ignored).
     control: bool,
+    extended: bool,
 }
 
 impl KeyboardState {
@@ -17,6 +18,7 @@ impl KeyboardState {
             rshift: false,
             caps_lock: false,
             control: false,
+            extended: false,
         }
     }
 }
@@ -99,6 +101,14 @@ unsafe fn wait_input_full() {
 pub fn handle_scancode(scancode: u8) {
     let mut state = KEYBOARD_STATE.lock();
 
+    if scancode == 0xe0 {
+        state.extended = true;
+        return;
+    }
+    let extended = core::mem::take(&mut state.extended);
+    let code = u16::from(scancode & 0x7f) | (u16::from(extended) << 8);
+    let captured = super::seat::key(code, scancode & 0x80 == 0);
+
     // Check release events (high bit set = 0x80)
     match scancode {
         0x2A => {
@@ -144,7 +154,9 @@ pub fn handle_scancode(scancode: u8) {
         state.control,
     );
     drop(state);
-    if let Some(byte) = byte {
+    if let Some(byte) = byte
+        && !captured
+    {
         physical_tty::push_input(Backend::Display, byte);
     }
 }

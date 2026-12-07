@@ -61,6 +61,156 @@ fn run_modetest(args: &[&str]) {
     }
 }
 
+fn check_async(gpu: &GpuDisplay, mode: u32) {
+    use libsaeos::display::{Damage, PresentUpdate, abi};
+
+    gpu.claim(&[0, 1]).unwrap();
+    let (first, first_pixels) = buffer(gpu, 0, mode, 0x204080);
+    let selected = gpu.topology().unwrap();
+    let updates = [
+        PresentUpdate::Frame {
+            update: first,
+            damage: None,
+        },
+        PresentUpdate::Disable { output: 1 },
+    ];
+    assert_eq!(
+        gpu.test_submit(selected.generation.wrapping_sub(1), &updates),
+        Err(Errno::EAGAIN)
+    );
+    gpu.test_submit(selected.generation, &updates).unwrap();
+    gpu.submit(selected.generation, &updates, 0).unwrap();
+    let [reader, writer] = libsaeos::descriptor::pipe(0).unwrap();
+    assert_eq!(raw::write(writer, b"P"), 1);
+    assert_eq!(poll(&mut [PollFd::new(reader as i32, POLLIN)], 0), Ok(1));
+    raw::close(reader);
+    raw::close(writer);
+    assert_eq!(gpu.read_present_result(), Err(Errno::EAGAIN));
+    for cookie in 1..abi::GPU_ASYNC_DEPTH as u64 {
+        gpu.submit(selected.generation, &updates, cookie).unwrap();
+    }
+    assert_eq!(
+        gpu.submit(selected.generation, &updates, 99),
+        Err(Errno::EAGAIN)
+    );
+    assert_eq!(gpu.topology().unwrap().generation, selected.generation);
+    for cookie in 0..abi::GPU_ASYNC_DEPTH as u64 {
+        let result = gpu.wait_present_result().unwrap();
+        assert_eq!(result.cookie, cookie);
+        assert_eq!(result.status, Ok(()));
+    }
+    assert!(!gpu.topology().unwrap().outputs[1].enabled);
+    let (frame, _) = buffer(gpu, 1, 0, 0x804020);
+    gpu.submit(
+        selected.generation,
+        &[PresentUpdate::Frame {
+            update: frame,
+            damage: None,
+        }],
+        99,
+    )
+    .unwrap();
+    assert_eq!(gpu.wait_present_result().unwrap().status, Ok(()));
+    assert!(gpu.topology().unwrap().outputs[1].enabled);
+    let (second, second_pixels) = buffer(gpu, 0, mode, 0x112233);
+    let x = first_pixels.info().mode.width / 2;
+    let damage = Damage {
+        x,
+        y: 0,
+        width: 1,
+        height: 1,
+    };
+    let present = |update, damage, cookie| {
+        gpu.submit(
+            selected.generation,
+            &[PresentUpdate::Frame { update, damage }],
+            cookie,
+        )
+        .unwrap();
+        let result = gpu.wait_present_result().unwrap();
+        assert_eq!(result.status, Ok(()));
+        result.outputs[0].retired
+    };
+    assert_eq!(present(second, None, 100), Some(first.buffer));
+    unsafe {
+        first_pixels
+            .as_ptr()
+            .cast::<u32>()
+            .add(x as usize)
+            .write(0xff0000)
+    };
+    assert_eq!(present(first, Some(damage), 101), Some(second.buffer));
+    mark("async damage first");
+    unsafe {
+        second_pixels
+            .as_ptr()
+            .cast::<u32>()
+            .add(x as usize)
+            .write(0x00ff00)
+    };
+    assert_eq!(present(second, Some(damage), 102), Some(first.buffer));
+    mark("async damage second");
+    // Closing the graphics file must wait for its admitted operation and
+    // restore legacy scanout even if the caller skips the completion read.
+    gpu.submit(
+        selected.generation,
+        &[PresentUpdate::Disable { output: 0 }],
+        103,
+    )
+    .unwrap();
+    gpu.release().unwrap();
+    assert_eq!(gpu.wait_present_result().unwrap().status, Ok(()));
+    assert_eq!(gpu.wait_present_result(), Err(Errno::EACCES));
+}
+
+pub(super) fn topology() -> i32 {
+    use libsaeos::descriptor::POLLPRI;
+    use libsaeos::display::PresentUpdate;
+    let gpu = GpuDisplay::open(GPU).unwrap();
+    gpu.claim(&[0]).unwrap();
+    let before = gpu.topology().unwrap();
+    assert_eq!(before.outputs[0].size, Some((1024, 768)));
+    assert!(before.outputs[0].enabled);
+    assert_eq!(before.outputs[1].size, None);
+    assert!(!before.outputs[1].enabled);
+
+    let mut fd = [PollFd::new(gpu.fd() as i32, POLLPRI)];
+    println!("usertest: gpu topology waiting for connection");
+    assert_eq!(poll(&mut fd, 5000), Ok(1));
+    assert_ne!(fd[0].revents & POLLPRI, 0);
+    let connected = gpu.topology().unwrap();
+    assert!(connected.generation > before.generation);
+    assert_eq!(connected.outputs[1].size, Some((800, 600)));
+    assert!(!connected.outputs[1].enabled);
+    let mut legacy = Framebuffer::open_path("/dev/fb1").unwrap();
+    paint(&mut legacy, 0x408080);
+    assert!(gpu.topology().unwrap().outputs[1].enabled);
+
+    println!("usertest: gpu topology waiting for resize");
+    assert_eq!(poll(&mut fd, 5000), Ok(1));
+    assert_ne!(fd[0].revents & POLLPRI, 0);
+    let after = gpu.topology().unwrap();
+    assert!(after.generation > connected.generation);
+    assert_eq!(after.outputs[0].size, Some((1152, 864)));
+    assert!(after.outputs[0].enabled);
+    assert_eq!(poll(&mut fd, 0), Ok(0));
+    let (update, _) = buffer(&gpu, 0, abi::GPU_HOST_MODE, 0x663399);
+    let updates = [PresentUpdate::Frame {
+        update,
+        damage: None,
+    }];
+    assert_eq!(
+        gpu.test_submit(before.generation, &updates),
+        Err(Errno::EAGAIN)
+    );
+    gpu.submit(after.generation, &updates, 1).unwrap();
+    assert_eq!(gpu.wait_present_result().unwrap().status, Ok(()));
+    println!("usertest: gpu topology resized");
+    libsaeos::time::sleep(500_000_000);
+    println!("usertest: gpu topology PASS");
+    0
+}
+
 pub(super) fn run(test: Option<&[u8]>) -> i32 {
     let metadata = fs::metadata(GPU).unwrap();
     verify(
@@ -181,10 +331,18 @@ pub(super) fn run(test: Option<&[u8]>) -> i32 {
     );
 
     if test == Some(b"fault") {
-        verify(
-            gpu.commit(&updates, 1) == Err(Errno::EIO),
-            b"second head malformed completion",
-        );
+        let topology = gpu.topology().unwrap();
+        let async_updates = updates.map(|update| libsaeos::display::PresentUpdate::Frame {
+            update,
+            damage: None,
+        });
+        gpu.submit(topology.generation, &async_updates, 1).unwrap();
+        gpu.submit(topology.generation, &async_updates, 2).unwrap();
+        for cookie in [1, 2] {
+            let result = gpu.wait_present_result().unwrap();
+            assert_eq!(result.cookie, cookie);
+            assert_eq!(result.status, Err(Errno::EIO));
+        }
         verify(
             gpu.read_completion() == Err(Errno::EIO),
             b"failed batch has no success event",
@@ -351,6 +509,7 @@ pub(super) fn run(test: Option<&[u8]>) -> i32 {
         competitor.release().unwrap();
         mark("one released");
         alias.release().unwrap();
+        check_async(&competitor, wide);
         run_modetest(&["modetest", "--list-gpus"]);
         run_modetest(&[
             "modetest",

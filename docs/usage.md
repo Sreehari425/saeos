@@ -4,8 +4,9 @@
 
 A normal boot starts one getty per configured terminal. On QEMU, COM1
 (`/dev/ttyS0`) opens a shell as `sae` in `/home/sae` on its first launch.
-The graphical terminal (`/dev/tty1`) asks for a password from boot. Log in
-as `sae` with the demo password `1234`. Type `logout` or `exit` to return
+The graphical terminals (`/dev/tty1` and `/dev/tty2`) ask for a password
+from boot. Switch with Ctrl+Alt+F1 and Ctrl+Alt+F2. Log in as `sae` with the
+demo password `1234`. Type `logout` or `exit` to return
 to a login prompt on that terminal. Each login rereads the account and
 group files. Type `help` in the shell or use `id` to see the current account.
 
@@ -32,7 +33,7 @@ the `video` group access to `/dev/fb0` and the `sound` group access to
 
 Move the mouse on the VGA or UEFI framebuffer console. Drag with the left
 button to copy text, then click the middle button to paste into the active
-display TTY. In split mode, the text goes to `/dev/tty1`. Paste is disabled
+display TTY. In split mode, the text goes to the active virtual terminal. Paste is disabled
 while the TTY has echo turned off, such as at a password prompt.
 
 **TTY mouse selection** and **USB mouse input** are enabled by default in

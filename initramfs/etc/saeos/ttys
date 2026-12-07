@@ -1,3 +1,4 @@
 # Terminal device, TERM, login mode
 /dev/ttyS0 vt100 console-policy
 /dev/tty1 linux password
+/dev/tty2 linux password

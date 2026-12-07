@@ -5,6 +5,7 @@ use crate::{Result, errno::check, raw};
 pub const O_NONBLOCK: u32 = 0o4000;
 pub const O_CLOEXEC: u32 = 0o2000000;
 pub const POLLIN: i16 = 0x001;
+pub const POLLPRI: i16 = 0x002;
 pub const POLLOUT: i16 = 0x004;
 pub const POLLERR: i16 = 0x008;
 pub const POLLHUP: i16 = 0x010;

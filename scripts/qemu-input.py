@@ -14,6 +14,7 @@ from arriving before the program reads it (UEFI firmware reads serial too).
 import json
 import socket
 import sys
+import subprocess
 import time
 
 log_path, marker, mode, target, payload = sys.argv[1:6]
@@ -77,6 +78,32 @@ elif mode == "serial":
         for byte in data:
             fifo.write(bytes([byte]))
             time.sleep(0.01)
+elif mode == "dbus-resize":
+    for line in payload.splitlines():
+        mark, size = line.split("|", 1)
+        console, width, height = size.split()
+        wait_for_marker(mark)
+        subprocess.run(
+            ["gdbus", "call", "--session", "--dest", "org.qemu",
+             "--object-path", f"/org/qemu/Display1/Console_{console}",
+             "--method", "org.qemu.Display1.Console.SetUIInfo",
+             "0", "0", "0", "0", width, height],
+            check=True,
+        )
+elif mode == "key-steps":
+    with connect(target) as monitor:
+        monitor.settimeout(0.2)
+        for line in payload.splitlines():
+            marker, keys = line.split("|", 1)
+            wait_for_marker(marker)
+            time.sleep(0.3)
+            for key in keys.split():
+                monitor.sendall(f"sendkey {key}\n".encode())
+                time.sleep(0.15)
+                try:
+                    monitor.recv(65536)
+                except socket.timeout:
+                    pass
 elif mode == "screendumps":
     with connect(target) as monitor, monitor.makefile("rwb") as stream:
         monitor.settimeout(5)

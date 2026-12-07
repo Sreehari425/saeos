@@ -3,6 +3,10 @@
 use super::errno::{Errno, FsResult};
 use super::inode::Inode;
 use super::lock::Mutex;
+#[cfg(host_model)]
+use super::lock::Mutex as DescriptorLock;
+#[cfg(not(host_model))]
+use crate::sync::IrqSpinMutex as DescriptorLock;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -120,7 +124,7 @@ struct Descriptor {
 }
 
 pub struct FileTable {
-    slots: Mutex<Vec<Option<Descriptor>>>,
+    slots: DescriptorLock<Vec<Option<Descriptor>>>,
 }
 
 impl Default for FileTable {
@@ -132,7 +136,7 @@ impl Default for FileTable {
 impl FileTable {
     pub const fn new() -> Self {
         Self {
-            slots: Mutex::new(Vec::new()),
+            slots: DescriptorLock::new(Vec::new()),
         }
     }
 
@@ -161,6 +165,40 @@ impl FileTable {
             });
         }
         Ok([first as Fd, second as Fd])
+    }
+
+    #[cfg(not(host_model))]
+    pub(crate) fn receive_descriptors(
+        &self,
+        files: &[Arc<OpenFile>],
+        close_on_exec: bool,
+        publish: impl FnOnce(&[Fd]) -> FsResult<()>,
+    ) -> FsResult<()> {
+        let mut slots = self.slots.lock();
+        let mut free = (0..MAX_FDS).filter(|&index| slots.get(index).is_none_or(Option::is_none));
+        let mut selected = [0; 4];
+        for entry in &mut selected[..files.len()] {
+            *entry = free.next().ok_or(Errno::EMFILE)? as Fd;
+        }
+        let selected = &selected[..files.len()];
+        if let Some(&last) = selected.last() {
+            let required = last as usize + 1;
+            let additional = required.saturating_sub(slots.len());
+            slots.try_reserve(additional).map_err(|_| Errno::ENOMEM)?;
+        }
+        publish(selected)?;
+        if let Some(&last) = selected.last()
+            && last as usize >= slots.len()
+        {
+            slots.resize(last as usize + 1, None);
+        }
+        for (&index, file) in selected.iter().zip(files) {
+            slots[index as usize] = Some(Descriptor {
+                file: file.clone(),
+                close_on_exec,
+            });
+        }
+        Ok(())
     }
 
     fn insert_descriptor(&self, descriptor: Descriptor) -> FsResult<Fd> {
@@ -297,7 +335,7 @@ impl FileTable {
     /// descriptors, sharing offsets with the parent's (POSIX).
     pub fn fork(&self) -> Self {
         Self {
-            slots: Mutex::new(self.slots.lock().clone()),
+            slots: DescriptorLock::new(self.slots.lock().clone()),
         }
     }
 }

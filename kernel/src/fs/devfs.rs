@@ -326,6 +326,7 @@ impl DevFs {
         // Physical terminals have fixed inodes below the dynamic PTY inodes.
         for (name, ino, terminal) in [
             ("tty1", 1u64 << 33, &ttys.display),
+            ("tty2", (1u64 << 33) + 2, &ttys.display2),
             ("ttyS0", (1u64 << 33) + 1, &ttys.serial),
         ] {
             if let Some(terminal) = terminal {

@@ -37,6 +37,8 @@ pub mod errno;
 pub mod file;
 pub mod initramfs;
 pub mod inode;
+#[cfg(not(host_model))]
+pub(crate) mod local;
 pub mod lock;
 pub mod path;
 pub(crate) mod physical_tty;

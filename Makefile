@@ -590,7 +590,7 @@ GPU_BATCH_A := -vga std -nic none -device '{"driver":"virtio-gpu-pci","id":"saeo
 GPU_BATCH_PASS := usertest: gpu modeset PASS
 
 define GPU_BATCH_RUNS
-	CMDLINE='$(MULTI_FB_TEST) -- gpu-modeset' QEMU_TEST_EXPECT='$(GPU_BATCH_PASS)' \
+	CMDLINE='$(MULTI_FB_TEST) saeos.test.gpu-delay=00:05.0 -- gpu-modeset' QEMU_TEST_EXPECT='$(GPU_BATCH_PASS)' \
 	QEMU_TEST_SCREENDUMPS="$$(printf '%s\n' \
 		'usertest: gpu modeset baseline|$(abspath $(2))-a-old.ppm|saeos-gpu-a|0' \
 		'usertest: gpu modeset baseline|$(abspath $(2))-b-old.ppm|saeos-gpu-a|1' \
@@ -601,7 +601,9 @@ define GPU_BATCH_RUNS
 		'usertest: gpu modeset restored|$(abspath $(2))-a-restored.ppm|saeos-gpu-a|0' \
 		'usertest: gpu modeset restored|$(abspath $(2))-b-restored.ppm|saeos-gpu-a|1' \
 		'usertest: gpu modeset one released|$(abspath $(2))-a-released.ppm|saeos-gpu-a|0' \
-		'usertest: gpu modeset one released|$(abspath $(2))-b-still-drawing.ppm|saeos-gpu-a|1')" \
+		'usertest: gpu modeset one released|$(abspath $(2))-b-still-drawing.ppm|saeos-gpu-a|1' \
+		'usertest: gpu modeset async damage first|$(abspath $(2))-damage-first.ppm|saeos-gpu-a|0' \
+		'usertest: gpu modeset async damage second|$(abspath $(2))-damage-second.ppm|saeos-gpu-a|0')" \
 	QEMU_TEST_POSTCHECK="./scripts/check-screen.py solid $(2)-a-old.ppm 1024x768 ff0000 && \
 		./scripts/check-screen.py solid $(2)-b-old.ppm 800x600 0000ff && \
 		cmp $(2)-a-old.ppm $(2)-a-invalid.ppm && cmp $(2)-b-old.ppm $(2)-b-invalid.ppm && \
@@ -610,9 +612,11 @@ define GPU_BATCH_RUNS
 		./scripts/check-screen.py solid $(2)-a-restored.ppm 1024x768 ffffff && \
 		./scripts/check-screen.py solid $(2)-b-restored.ppm 800x600 0000ff && \
 		cmp $(2)-a-restored.ppm $(2)-a-released.ppm && \
-		./scripts/check-screen.py solid $(2)-b-still-drawing.ppm 800x600 ff00ff" \
+		./scripts/check-screen.py solid $(2)-b-still-drawing.ppm 800x600 ff00ff && \
+		./scripts/check-screen.py split $(2)-damage-first.ppm 1280x720 204080 204080 ff0000 && \
+		./scripts/check-screen.py split $(2)-damage-second.ppm 1280x720 112233 112233 00ff00" \
 	$(USER_TEST_RUN) $(1) -m 2G $(GPU_BATCH_A) $(call MULTI_GPU_B)
-	CMDLINE='$(MULTI_FB_TEST) saeos.test.gpu-fail=00:05.0 -- gpu-modeset fault' \
+	CMDLINE='$(MULTI_FB_TEST) saeos.test.gpu-delay=00:05.0 saeos.test.gpu-fail=00:05.0 -- gpu-modeset fault' \
 	QEMU_TEST_EXPECT="$$(printf '%s\n' 'invalid VirtIO GPU completion descriptor or length' '$(GPU_BATCH_PASS)')" \
 	QEMU_TEST_SCREENDUMPS='usertest: gpu modeset fault isolated|$(abspath $(2))-other.ppm|saeos-gpu-b' \
 	QEMU_TEST_POSTCHECK="./scripts/check-screen.py solid $(2)-other.ppm 800x600 9966ff" \
@@ -810,9 +814,38 @@ help:
 	@echo "  menuconfig defconfig tinyconfig olddefconfig savedefconfig"
 	@echo "  test boot-test iommu-test smp-test smp-stress user-test net-test net-peer-test tcp-test ssh-test rng-test usb-keyboard-test sound-test fb-test virtio-gpu-test badapple-test iso-test usb-keyboard-iso host-test miri mm-stress mm-stress-uefi mm-guard-test fault-test panic-lock-test"
 	@echo "  fb-multi-test modeset-test gpu-modeset-test virtio-gpu-virgl-test (the VirGL test needs a QEMU OpenGL display backend)"
+	@echo "  compositor-test gpu-topology-test (the topology test needs a QEMU D-Bus display backend)"
 	@echo "  kani-mapping kani-buddy (bounded Kani checks of production MM code)"
 	@echo "  verify (Kani + Lean + Verus, 8 GiB cap; override with VERIFY_MEMORY_MAX)"
 	@echo "  fmt-check clippy"
 	@echo "  authors (regenerate AUTHORS from Git history)"
 	@echo "  debug debug-uefi gdb gdb-uefi symbolize LOG=<file>"
 	@echo "  clean distclean mrproper nix-gc"
+
+.PHONY: compositor-test
+define COMPOSITOR_RUN
+	CMDLINE='saeos.test.seat-overflow init=/test/bin/usertest -- compositor' QEMU_TEST_EXPECT="$$(printf '%s\n' 'seat: activation survives input overflow' 'usertest: compositor PASS')" \
+	QEMU_TEST_KEY_STEPS="$$(printf '%s\n' 'compositor: tty1 clients|ctrl-alt-f2' 'compositor: tty2 frame|x' 'compositor: tty2 key|ctrl-alt-f1')" \
+	QEMU_TEST_SCREENDUMPS="$$(printf '%s\n' 'compositor: tty1 clients|$(abspath $(2))-clients.ppm|saeos-gpu-a' 'compositor: tty2 frame|$(abspath $(2))-tty2.ppm|saeos-gpu-a' 'compositor: tty1 resumed|$(abspath $(2))-resumed.ppm|saeos-gpu-a' 'compositor: tty1 console restored|$(abspath $(2))-text.ppm')" \
+	QEMU_TEST_POSTCHECK="./scripts/check-screen.py split $(2)-clients.ppm 1024x768 ff0000 00ff00 && \
+		./scripts/check-screen.py solid $(2)-tty2.ppm 1024x768 0000ff && \
+		./scripts/check-screen.py split $(2)-resumed.ppm 1024x768 000000 00ff00 0000ff && \
+		./scripts/check-screen.py console $(2)-text.ppm" \
+	$(USER_TEST_RUN) $(1) -m 2G -vga std -nic none $(MULTI_GPU_A_DEVICE) $(3)
+endef
+
+compositor-test: initramfs-test
+	cargo build -p $(KERNEL) --target $(BIOS_TARGET) --features $(BIOS_TEST_FEATURES),user-test,virtio-gpu
+	$(call COMPOSITOR_RUN,$(BIOS_TEST_IMAGE),target/compositor-bios)
+	CMDLINE='init=/test/bin/usertest -- local-backlog' QEMU_TEST_EXPECT='usertest: local backlog PASS' $(USER_TEST_RUN) $(BIOS_TEST_IMAGE) -m 2G -vga std -nic none
+	cargo build -p $(KERNEL) --target $(UEFI_TARGET) --features $(subst $(COMMA)keyboard,,$(UEFI_TEST_FEATURES)),usb-keyboard,user-test,virtio-gpu
+	$(call COMPOSITOR_RUN,$(UEFI_TEST_IMAGE),target/compositor-uefi,-device qemu-xhci$(COMMA)id=xhci -device usb-kbd$(COMMA)bus=xhci.0$(COMMA)usb_version=1)
+
+.PHONY: gpu-topology-test
+gpu-topology-test: initramfs-test
+	cargo build -p $(KERNEL) --target $(BIOS_TARGET) --features $(BIOS_TEST_FEATURES),user-test,virtio-gpu
+	CMDLINE='$(MULTI_FB_TEST) -- gpu-topology' QEMU_TEST_EXPECT='usertest: gpu topology PASS' \
+	QEMU_TEST_DISPLAY=dbus QEMU_TEST_DBUS_RESIZE="$$(printf '%s\n' 'usertest: gpu topology waiting for connection|2 800 600' 'usertest: gpu topology waiting for resize|1 1152 864')" \
+	QEMU_TEST_SCREENDUMPS="$$(printf '%s\n' 'usertest: gpu topology resized|$(abspath target/topology-resized.ppm)|saeos-gpu-a|0' 'usertest: gpu topology resized|$(abspath target/topology-connected.ppm)|saeos-gpu-a|1')" \
+	QEMU_TEST_POSTCHECK='./scripts/check-screen.py solid target/topology-resized.ppm 1152x864 663399 && ./scripts/check-screen.py solid target/topology-connected.ppm 1024x768 408080' \
+	INITRAMFS=$(INITRAMFS_TEST_IMAGE) dbus-run-session -- ./scripts/run-qemu-test.sh $(BIOS_TEST_IMAGE) -m 2G -vga std -nic none $(MULTI_GPU_A_DEVICE),max_outputs=2

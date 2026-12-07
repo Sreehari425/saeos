@@ -102,7 +102,7 @@ fn init_ps2() -> Option<()> {
 }
 
 /// Track button edges independently for each physical device.
-pub struct Input {
+pub(crate) struct Input {
     source: usize,
     buttons: u8,
 }
@@ -117,7 +117,9 @@ impl Input {
     }
 
     pub fn report(&mut self, motion: Motion) {
-        super::console::mouse_motion(motion, self.source, self.buttons);
+        if !super::seat::pointer(motion) {
+            super::console::mouse_motion(motion, self.source, self.buttons);
+        }
         self.buttons = motion.buttons;
     }
 }

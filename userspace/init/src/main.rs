@@ -16,7 +16,7 @@ entry!(main);
 
 const GETTY: &str = "/bin/getty";
 const CONSOLE: &str = "/dev/console";
-const TERMINALS: [&str; 2] = ["/dev/ttyS0", "/dev/tty1"];
+const TERMINALS: [&str; 3] = ["/dev/ttyS0", "/dev/tty1", "/dev/tty2"];
 
 fn configure_devices() -> Result<()> {
     let groups = fs::read_to_string("/etc/group")?;

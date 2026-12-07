@@ -5,6 +5,7 @@ usage: check-screen.py drawn SCREEN.ppm [WIDTHxHEIGHT]
        check-screen.py console SCREEN.ppm [WIDTHxHEIGHT]
        check-screen.py fbtest SCREEN.ppm WIDTHxHEIGHT
        check-screen.py solid SCREEN.ppm WIDTHxHEIGHT RRGGBB
+       check-screen.py split SCREEN.ppm WIDTHxHEIGHT LEFT RIGHT [CHANGED]
        check-screen.py console-active AFTER.ppm BEFORE.ppm
        check-screen.py bav-final SCREEN.ppm
        check-screen.py --self-test
@@ -207,9 +208,22 @@ def main():
     if sys.argv[1:] == ["--self-test"]:
         self_test()
         return
-    if len(sys.argv) < 3 or sys.argv[1] not in ("drawn", "console", "bav-final", "fbtest", "console-active", "solid"):
+    if len(sys.argv) < 3 or sys.argv[1] not in ("drawn", "console", "bav-final", "fbtest", "console-active", "solid", "split"):
         raise SystemExit(__doc__)
     image = read_ppm(sys.argv[2])
+    if sys.argv[1] == "split":
+        width, height = map(int, sys.argv[3].split("x"))
+        left, right = (bytes.fromhex(colour) for colour in sys.argv[4:6])
+        half = width // 2
+        row = left * half + right * (width - half)
+        first_row = row
+        if len(sys.argv) == 7:
+            point = half * 3
+            first_row = row[:point] + bytes.fromhex(sys.argv[6]) + row[point + 3:]
+        if image != (width, height, first_row + row * (height - 1)):
+            raise SystemExit(f"check-screen: {sys.argv[2]} does not match the two client surfaces")
+        print(f"check-screen: {sys.argv[2]}: two client surfaces: PASS")
+        return
     if sys.argv[1] == "solid":
         width, height = map(int, sys.argv[3].split("x"))
         expected = width, height, bytes.fromhex(sys.argv[4]) * (width * height)

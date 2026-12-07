@@ -25,6 +25,7 @@ const INTERRUPT_CAPACITY: usize = 8;
 pub(crate) enum Backend {
     Shared,
     Display,
+    Display2,
     Serial,
 }
 
@@ -32,6 +33,7 @@ pub(crate) enum Backend {
 pub(super) struct PhysicalTtys {
     shared: Option<Arc<PhysicalTty>>,
     pub(super) display: Option<Arc<PhysicalTty>>,
+    pub(super) display2: Option<Arc<PhysicalTty>>,
     pub(super) serial: Option<Arc<PhysicalTty>>,
 }
 
@@ -42,6 +44,8 @@ impl PhysicalTtys {
             shared: shared.then(|| PhysicalTty::new(Backend::Shared, sessions.clone())),
             display: (!shared && display)
                 .then(|| PhysicalTty::new(Backend::Display, sessions.clone())),
+            display2: (!shared && display)
+                .then(|| PhysicalTty::new(Backend::Display2, sessions.clone())),
             serial: (!shared && serial)
                 .then(|| PhysicalTty::new(Backend::Serial, sessions.clone())),
         }
@@ -57,7 +61,14 @@ impl PhysicalTtys {
 
     fn input(&self, backend: Backend) -> Option<&Arc<PhysicalTty>> {
         self.shared.as_ref().or(match backend {
-            Backend::Display => self.display.as_ref(),
+            Backend::Display => {
+                #[cfg(not(host_model))]
+                if !crate::drivers::seat::visible(0) {
+                    return self.display2.as_ref();
+                }
+                self.display.as_ref()
+            }
+            Backend::Display2 => self.display2.as_ref(),
             Backend::Serial => self.serial.as_ref(),
             Backend::Shared => None,
         })
@@ -65,7 +76,7 @@ impl PhysicalTtys {
 
     #[cfg(not(host_model))]
     fn endpoints(&self) -> impl Iterator<Item = &Arc<PhysicalTty>> {
-        [&self.shared, &self.display, &self.serial]
+        [&self.shared, &self.display, &self.display2, &self.serial]
             .into_iter()
             .flatten()
     }
@@ -80,10 +91,13 @@ impl PhysicalTtys {
 static SYSTEM: TerminalLock<Option<PhysicalTtys>> = TerminalLock::new(None);
 
 #[cfg(not(host_model))]
-static READ_WAIT: [TerminalLock<WaitQueue>; 3] = [
+static READ_WAIT: [TerminalLock<WaitQueue>; 4] = [
     TerminalLock::new(WaitQueue::new(crate::scheduler::CONSOLE_READ_WAIT_ID)),
     TerminalLock::new(WaitQueue::new(crate::scheduler::DISPLAY_READ_WAIT_ID)),
     TerminalLock::new(WaitQueue::new(crate::scheduler::SERIAL_READ_WAIT_ID)),
+    TerminalLock::new(WaitQueue::new(
+        crate::scheduler::SECOND_DISPLAY_READ_WAIT_ID,
+    )),
 ];
 
 #[cfg(not(host_model))]
@@ -148,6 +162,8 @@ impl State {
 pub(super) struct PhysicalTty {
     #[cfg(not(host_model))]
     backend: Backend,
+    #[cfg(not(host_model))]
+    transcript: TerminalLock<VecDeque<u8>>,
     state: TerminalLock<State>,
 }
 
@@ -158,6 +174,8 @@ impl PhysicalTty {
         Arc::new(Self {
             #[cfg(not(host_model))]
             backend,
+            #[cfg(not(host_model))]
+            transcript: TerminalLock::new(VecDeque::new()),
             state: TerminalLock::new(State {
                 terminal: TerminalState::new(sessions),
                 generation: 0,
@@ -173,10 +191,29 @@ impl PhysicalTty {
     }
 
     #[cfg(not(host_model))]
+    fn local_vt(&self) -> Option<usize> {
+        match self.backend {
+            Backend::Display => Some(0),
+            Backend::Display2 => Some(1),
+            _ => None,
+        }
+    }
+
+    // Call with the terminal state locked so acquire and revocation agree
+    // on the foreground job and cannot publish transitions out of order.
+    #[cfg(not(host_model))]
+    fn notify_foreground(&self, foreground: Option<Job>) {
+        if let Some(vt) = self.local_vt() {
+            crate::drivers::seat::foreground_changed(vt, foreground);
+        }
+    }
+
+    #[cfg(not(host_model))]
     fn read_wait(&self) -> &'static TerminalLock<WaitQueue> {
         &READ_WAIT[match self.backend {
             Backend::Shared => 0,
             Backend::Display => 1,
+            Backend::Display2 => 3,
             Backend::Serial => 2,
         }]
     }
@@ -189,11 +226,27 @@ impl PhysicalTty {
         }
         let output = alloc::string::String::from_utf8_lossy(bytes);
         crate::klog::record(format_args!("{output}"));
-        if self.backend != Backend::Serial {
-            console::write_display(format_args!("{output}"));
-        }
-        if self.backend != Backend::Display {
-            console::write_serial(format_args!("{output}"));
+        match self.backend {
+            Backend::Shared => {
+                console::write_display(format_args!("{output}"));
+                console::write_serial(format_args!("{output}"));
+            }
+            Backend::Serial => console::write_serial(format_args!("{output}")),
+            Backend::Display | Backend::Display2 => {
+                const HISTORY: usize = 32 * 1024;
+                let mut history = self.transcript.lock();
+                let retained = if bytes.len() > HISTORY {
+                    &bytes[bytes.len() - HISTORY..]
+                } else {
+                    bytes
+                };
+                let discard = (history.len() + retained.len()).saturating_sub(HISTORY);
+                history.drain(..discard);
+                history.extend(retained.iter().copied());
+                if crate::drivers::seat::visible(usize::from(self.backend == Backend::Display2)) {
+                    console::write_display(format_args!("{output}"));
+                }
+            }
         }
     }
 }
@@ -207,6 +260,17 @@ pub struct ConsoleFile {
 }
 
 impl ConsoleFile {
+    #[cfg(not(host_model))]
+    pub(crate) fn graphical(&self, caller: Job) -> FsResult<Arc<crate::drivers::seat::SeatFile>> {
+        let vt = self.tty.local_vt().ok_or(Errno::ENOTTY)?;
+        let state = self.tty.state.lock();
+        self.check(&state)?;
+        if state.terminal.foreground != Some(caller) {
+            return Err(Errno::EACCES);
+        }
+        crate::drivers::seat::acquire(vt, caller, self.stat)
+    }
+
     pub(super) fn open(tty: &Arc<PhysicalTty>, stat: Stat) -> Arc<dyn Inode> {
         Arc::new(Self {
             tty: tty.clone(),
@@ -233,6 +297,8 @@ impl ConsoleFile {
         self.check(&state)?;
         state.generation = state.generation.checked_add(1).ok_or(Errno::EIO)?;
         state.detach();
+        #[cfg(not(host_model))]
+        self.tty.notify_foreground(None);
         state.terminal.discipline.set_echo(true);
         self.generation.store(state.generation, Ordering::Relaxed);
         drop(state);
@@ -320,6 +386,7 @@ impl Terminal for ConsoleFile {
         let result = operation(&mut state.terminal);
         #[cfg(not(host_model))]
         if state.terminal.foreground != previous {
+            self.tty.notify_foreground(state.terminal.foreground);
             drop(state);
             use core::sync::atomic::AtomicBool;
             static WORKER_STARTED: AtomicBool = AtomicBool::new(false);
@@ -446,6 +513,7 @@ pub(crate) fn detach_session(session: ProcessId) {
             .is_some_and(|job| job.session == session)
         {
             state.detach();
+            tty.notify_foreground(None);
             drop(state);
             crate::scheduler::wake_all(tty.read_wait());
         }
@@ -661,5 +729,30 @@ mod tests {
             screen.with_terminal(|tty| tty.foreground(screen_job)),
             Ok(screen_job.group)
         );
+    }
+}
+
+#[cfg(not(host_model))]
+pub(crate) fn local_vts() -> bool {
+    SYSTEM
+        .lock()
+        .as_ref()
+        .is_some_and(|ttys| ttys.display2.is_some())
+}
+
+#[cfg(not(host_model))]
+pub(crate) fn redraw_vt(vt: usize) {
+    let tty = SYSTEM.lock().as_ref().and_then(|ttys| {
+        if vt == 0 {
+            ttys.display.clone()
+        } else {
+            ttys.display2.clone()
+        }
+    });
+    if let Some(tty) = tty {
+        let mut history = tty.transcript.lock();
+        let text = alloc::string::String::from_utf8_lossy(history.make_contiguous());
+        crate::drivers::console::clear_screen();
+        crate::drivers::console::write_display(format_args!("{text}"));
     }
 }

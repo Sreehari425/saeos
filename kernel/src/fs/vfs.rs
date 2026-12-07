@@ -535,6 +535,41 @@ impl Vfs {
         self.walk(path, &Credentials::ROOT).map(|(inode, _)| inode)
     }
 
+    #[cfg(not(host_model))]
+    pub(crate) fn bind_socket(
+        &self,
+        path: &str,
+        socket: &Arc<super::local::Socket>,
+        credentials: &Credentials,
+    ) -> FsResult<()> {
+        let parent = self.parent(path, credentials)?;
+        let directory = parent
+            .directory
+            .as_any()
+            .downcast_ref::<super::ramfs::RamDir>()
+            .ok_or(Errno::EROFS)?;
+        directory.bind_socket(
+            &parent.name,
+            socket,
+            Permissions::new(credentials.uid, credentials.gid, 0o600),
+        )
+    }
+
+    #[cfg(not(host_model))]
+    pub(crate) fn socket_address(
+        &self,
+        path: &str,
+        credentials: &Credentials,
+    ) -> FsResult<alloc::sync::Weak<super::local::Socket>> {
+        let (inode, _) = self.walk(path, credentials)?;
+        inode.permissions().check(credentials, WRITE)?;
+        inode
+            .as_any()
+            .downcast_ref::<super::local::Address>()
+            .map(|address| address.socket.clone())
+            .ok_or(Errno::ECONNREFUSED)
+    }
+
     pub fn executable(&self, path: &str, credentials: &Credentials) -> FsResult<Arc<dyn Inode>> {
         let (inode, _) = self.walk(path, credentials)?;
         let permissions = inode.permissions();

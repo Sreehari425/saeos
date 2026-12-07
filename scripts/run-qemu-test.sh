@@ -9,7 +9,10 @@
 # Typed input, once QEMU_TEST_INPUT_AFTER (a log marker) appears:
 # QEMU_TEST_KEYS is QEMU key names typed on the PS/2 keyboard
 # ("h i ret ctrl-d"); QEMU_TEST_SERIAL is text (with \r, \x7f escapes)
-# sent to the serial port. See scripts/qemu-input.py.
+# sent to the serial port. QEMU_TEST_KEY_STEPS accepts lines of
+# `marker|keys`; QEMU_TEST_DBUS_RESIZE accepts lines of
+# `marker|console width height` on a private D-Bus session.
+# See scripts/qemu-input.py.
 #
 # QEMU_TEST_SCREENDUMPS takes screenshots: lines of `marker|/path.ppm[|device[|head]]`,
 # each saved once its marker appears in the log.
@@ -33,12 +36,20 @@ FAIL_STATUS=35
 LOG_FILE="$(mktemp -t saeos-qemu-test.XXXXXX)"
 WORK_DIR="$(mktemp -d -t saeos-qemu-input.XXXXXX)"
 SCREEN_PID=
-trap 'if [ -n "$SCREEN_PID" ]; then kill "$SCREEN_PID" 2>/dev/null || true; fi; rm -rf "$LOG_FILE" "$WORK_DIR"' EXIT
+INPUT_PID=
+trap 'if [ -n "$INPUT_PID" ]; then kill "$INPUT_PID" 2>/dev/null || true; fi; if [ -n "$SCREEN_PID" ]; then kill "$SCREEN_PID" 2>/dev/null || true; fi; rm -rf "$LOG_FILE" "$WORK_DIR"' EXIT
 
 EXTRA=()
 INPUT_MARKER="${QEMU_TEST_INPUT_AFTER:-}"
 MONITOR="$WORK_DIR/monitor.sock"
-if [ -n "${QEMU_TEST_KEYS:-}" ]; then
+if [ -n "${QEMU_TEST_DBUS_RESIZE:-}" ]; then
+    "$(dirname "$0")/qemu-input.py" "$LOG_FILE" "$INPUT_MARKER" dbus-resize '' "$QEMU_TEST_DBUS_RESIZE" &
+    INPUT_PID=$!
+elif [ -n "${QEMU_TEST_KEY_STEPS:-}" ]; then
+    EXTRA+=(-monitor "unix:$MONITOR,server,nowait")
+    "$(dirname "$0")/qemu-input.py" "$LOG_FILE" '' key-steps "$MONITOR" "$QEMU_TEST_KEY_STEPS" &
+    INPUT_PID=$!
+elif [ -n "${QEMU_TEST_KEYS:-}" ]; then
     EXTRA+=(-monitor "unix:$MONITOR,server,nowait")
     "$(dirname "$0")/qemu-input.py" "$LOG_FILE" "$INPUT_MARKER" keys "$MONITOR" "$QEMU_TEST_KEYS" &
 fi

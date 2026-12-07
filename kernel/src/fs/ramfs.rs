@@ -284,6 +284,41 @@ impl RamDir {
     }
 }
 
+#[cfg(not(host_model))]
+impl RamDir {
+    pub(crate) fn bind_socket(
+        &self,
+        name: &str,
+        socket: &Arc<super::local::Socket>,
+        permissions: Permissions,
+    ) -> FsResult<()> {
+        check_name(name)?;
+        let mut entries = self.entries.lock();
+        if self.is_dead() {
+            return Err(Errno::ENOENT);
+        }
+        if entries.contains_key(name) {
+            return Err(Errno::EADDRINUSE);
+        }
+        let mtime_ns = self.shared.mtime_now();
+        let inode = super::local::Address::new(
+            socket,
+            Stat {
+                ino: self.shared.allocate_ino(),
+                fs_id: self.shared.fs_id,
+                kind: InodeKind::Socket,
+                size: 0,
+                nlink: 1,
+                mtime_ns,
+                permissions,
+            },
+        );
+        entries.insert(name.to_string(), Arc::new(inode));
+        self.mtime_ns.store(mtime_ns, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
 impl Inode for RamDir {
     fn stat(&self) -> Stat {
         let entries = self.entries.lock();

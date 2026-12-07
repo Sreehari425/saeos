@@ -270,6 +270,23 @@ mod registers {
             device: &PciDevice,
             field: u32,
         ) -> Result<u32, &'static str> {
+            let base = self.config_u32_address(device, field)?;
+            for _ in 0..64 {
+                let before = read::<u8>(self.common, 0x15);
+                let value = read::<u32>(base, 0);
+                if before == read::<u8>(self.common, 0x15) {
+                    return Ok(value);
+                }
+            }
+            Err("VirtIO device configuration did not stabilize")
+        }
+
+        #[cfg(feature = "virtio-gpu")]
+        pub(crate) fn config_u32_address(
+            self,
+            device: &PciDevice,
+            field: u32,
+        ) -> Result<u64, &'static str> {
             use super::{CAP_VENDOR, checked_region};
             const CAP_DEVICE: u8 = 4;
 
@@ -296,15 +313,7 @@ mod registers {
                 .offset
                 .checked_add(field)
                 .ok_or("VirtIO device configuration offset overflow")?;
-            let base = map_region(device, region.bar, offset, 4)?;
-            for _ in 0..64 {
-                let before = read::<u8>(self.common, 0x15);
-                let value = read::<u32>(base, 0);
-                if before == read::<u8>(self.common, 0x15) {
-                    return Ok(value);
-                }
-            }
-            Err("VirtIO device configuration did not stabilize")
+            map_region(device, region.bar, offset, 4)
         }
 
         pub(crate) fn select_queue(

@@ -289,6 +289,104 @@ pub struct GpuCompletion {
     pub outputs: Vec<OutputCompletion>,
 }
 
+/// The rectangle is relative to this buffer's previous upload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Damage {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PresentUpdate {
+    Frame {
+        update: GpuUpdate,
+        damage: Option<Damage>,
+    },
+    Disable {
+        output: u32,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PresentResult {
+    pub cookie: u64,
+    pub completed_ns: u64,
+    pub status: Result<()>,
+    pub outputs: Vec<OutputCompletion>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostOutput {
+    pub id: u32,
+    pub size: Option<(u32, u32)>,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Topology {
+    pub generation: u64,
+    pub outputs: Vec<HostOutput>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeatEvent {
+    Activated,
+    Deactivated,
+    Key { code: u32, pressed: bool },
+    Pointer { dx: i32, dy: i32, buttons: u32 },
+    InputLost,
+}
+
+pub struct GraphicalSeat(u32);
+
+impl GraphicalSeat {
+    pub fn acquire(tty: u32) -> Result<Self> {
+        check(raw::ioctl(tty, abi::VT_ACQUIRE, 0)).map(|fd| Self(fd as u32))
+    }
+
+    pub fn fd(&self) -> u32 {
+        self.0
+    }
+
+    pub fn open_gpu(&self, index: u32) -> Result<GpuDisplay> {
+        check(raw::ioctl(self.0, abi::VT_OPEN_GPU, index.into()))
+            .map(|fd| GpuDisplay { fd: fd as u32 })
+    }
+
+    pub fn read_event(&self) -> Result<SeatEvent> {
+        let mut record = [0; 24];
+        read_record(self.0, &mut record)?;
+        let [a, b, c] = [3, 4, 5].map(|index| abi::word(&record, index));
+        match abi::word(&record, 2) {
+            1 => Ok(SeatEvent::Activated),
+            2 => Ok(SeatEvent::Deactivated),
+            3 => Ok(SeatEvent::Key {
+                code: a,
+                pressed: b != 0,
+            }),
+            4 => Ok(SeatEvent::Pointer {
+                dx: a as i32,
+                dy: b as i32,
+                buttons: c,
+            }),
+            5 => Ok(SeatEvent::InputLost),
+            _ => Err(Errno::EIO),
+        }
+    }
+
+    pub fn wait_event(&self) -> Result<SeatEvent> {
+        wait_event(self.0, || self.read_event())
+    }
+}
+
+impl Drop for GraphicalSeat {
+    fn drop(&mut self) {
+        raw::close(self.0);
+    }
+}
+
 /// A modesetting session on /dev/gpu/N/modeset.
 pub struct GpuDisplay {
     fd: u32,
@@ -414,6 +512,116 @@ impl GpuDisplay {
             abi::set_words(entry, &[update.output, update.mode, update.buffer, 0]);
         }
         self.ioctl(abi::GPU_COMMIT, &mut record).map(|_| ())
+    }
+
+    /// Read a coherent snapshot and acknowledge pending POLLPRI notifications.
+    pub fn topology(&self) -> Result<Topology> {
+        let count = self.info()?.output_count as usize;
+        let mut record = [0; abi::GPU_TOPOLOGY_SIZE];
+        self.ioctl(abi::GPU_TOPOLOGY, &mut record)?;
+        let outputs = record[8..]
+            .as_chunks::<{ abi::GPU_ENTRY_SIZE }>()
+            .0
+            .iter()
+            .take(count)
+            .map(|entry| {
+                let flags = abi::word(entry, 1);
+                HostOutput {
+                    id: abi::word(entry, 0),
+                    size: (flags & abi::OUTPUT_CONNECTED != 0)
+                        .then(|| (abi::word(entry, 2), abi::word(entry, 3))),
+                    enabled: flags & abi::OUTPUT_ENABLED != 0,
+                }
+            })
+            .collect();
+        Ok(Topology {
+            generation: abi::wide(&record, 0),
+            outputs,
+        })
+    }
+
+    pub fn submit(&self, generation: u64, updates: &[PresentUpdate], cookie: u64) -> Result<()> {
+        self.submit_flags(generation, updates, cookie, 0)
+    }
+
+    pub fn test_submit(&self, generation: u64, updates: &[PresentUpdate]) -> Result<()> {
+        self.submit_flags(generation, updates, 0, abi::COMMIT_TEST_ONLY)
+    }
+
+    fn submit_flags(
+        &self,
+        generation: u64,
+        updates: &[PresentUpdate],
+        cookie: u64,
+        flags: u32,
+    ) -> Result<()> {
+        if !(1..=abi::GPU_MAX_OUTPUTS).contains(&updates.len()) {
+            return Err(Errno::EINVAL);
+        }
+        let mut record = [0; abi::GPU_SUBMIT_SIZE];
+        abi::set_words(&mut record, &[flags, updates.len() as u32]);
+        abi::set_wide(&mut record, 8, cookie);
+        abi::set_wide(&mut record, 16, generation);
+        for (update, entry) in updates.iter().zip(
+            record[24..]
+                .as_chunks_mut::<{ abi::GPU_SUBMIT_ENTRY_SIZE }>()
+                .0,
+        ) {
+            match update {
+                PresentUpdate::Frame { update, damage } => {
+                    let flags = if damage.is_some() {
+                        abi::UPDATE_DAMAGE
+                    } else {
+                        0
+                    };
+                    abi::set_words(entry, &[update.output, update.mode, update.buffer, flags]);
+                    if let Some(damage) = damage {
+                        abi::set_words(
+                            &mut entry[16..],
+                            &[damage.x, damage.y, damage.width, damage.height],
+                        );
+                    }
+                }
+                PresentUpdate::Disable { output } => {
+                    abi::set_words(entry, &[*output, 0, 0, abi::UPDATE_DISABLE]);
+                }
+            }
+        }
+        self.ioctl(abi::GPU_SUBMIT, &mut record).map(|_| ())
+    }
+
+    pub fn read_present_result(&self) -> Result<PresentResult> {
+        let mut record = [0; abi::GPU_RESULT_SIZE];
+        self.ioctl(abi::GPU_RESULT, &mut record)?;
+        let status = abi::word(&record, 4) as i32;
+        let outputs = record[24..]
+            .as_chunks::<{ abi::GPU_ENTRY_SIZE }>()
+            .0
+            .iter()
+            .take(abi::word(&record, 5) as usize)
+            .map(|entry| {
+                let retired = abi::word(entry, 2);
+                OutputCompletion {
+                    output: abi::word(entry, 0),
+                    buffer: abi::word(entry, 1),
+                    retired: (retired != 0).then_some(retired),
+                }
+            })
+            .collect();
+        Ok(PresentResult {
+            cookie: abi::wide(&record, 0),
+            completed_ns: abi::wide(&record, 8),
+            status: if status == 0 {
+                Ok(())
+            } else {
+                Err(Errno(status))
+            },
+            outputs,
+        })
+    }
+
+    pub fn wait_present_result(&self) -> Result<PresentResult> {
+        wait_event(self.fd, || self.read_present_result())
     }
 
     pub fn read_completion(&self) -> Result<GpuCompletion> {

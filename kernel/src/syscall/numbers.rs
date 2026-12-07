@@ -70,3 +70,7 @@ pub const TGKILL: u64 = 234;
 pub const ACCEPT4: u64 = 288;
 pub const PIPE2: u64 = 293;
 pub const CLOSE_RANGE: u64 = 436;
+
+pub const SENDMSG: u64 = 46;
+pub const RECVMSG: u64 = 47;
+pub const SAEOS_SHM_CREATE: u64 = 0x5341_0001;

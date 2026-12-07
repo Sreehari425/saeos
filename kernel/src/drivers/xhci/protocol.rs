@@ -119,6 +119,7 @@ const CAPS_LOCK: u8 = 0x39;
 pub(super) struct Keys {
     pressed: [u8; 6],
     caps_lock: bool,
+    modifiers: u8,
 }
 
 #[cfg_attr(not(host_model), cfg(feature = "usb-keyboard"))]
@@ -133,13 +134,63 @@ impl Keys {
         if keys.iter().any(|key| (1..=3).contains(key)) {
             return;
         }
+        #[cfg(not(host_model))]
+        let captured = {
+            let mut captured = false;
+            let special = [0x1d, 0x2a, 0x38, 0x15b, 0x11d, 0x36, 0x138, 0x15c];
+            for (index, code) in special.into_iter().enumerate() {
+                let bit = 1 << index;
+                if (*modifiers ^ self.modifiers) & bit != 0 {
+                    captured |= crate::drivers::seat::key(code, *modifiers & bit != 0);
+                }
+            }
+            let code = |key: u8| match key {
+                0x3a..=0x43 => Some(u16::from(key - 0x3a + 0x3b)),
+                0x44..=0x45 => Some(u16::from(key - 0x44 + 0x57)),
+                0x39 => Some(0x3a),
+                0x49 => Some(0x152),
+                0x4a => Some(0x147),
+                0x4b => Some(0x149),
+                0x4c => Some(0x153),
+                0x4d => Some(0x14f),
+                0x4e => Some(0x151),
+                0x4f => Some(0x14d),
+                0x50 => Some(0x14b),
+                0x51 => Some(0x150),
+                0x52 => Some(0x148),
+                _ => HID_TO_SET1
+                    .get(usize::from(key.wrapping_sub(4)))
+                    .copied()
+                    .filter(|&code| code != 0)
+                    .map(u16::from),
+            };
+            for &key in &self.pressed {
+                if !keys.contains(&key)
+                    && let Some(code) = code(key)
+                {
+                    captured |= crate::drivers::seat::key(code, false);
+                }
+            }
+            for (index, &key) in keys.iter().enumerate() {
+                if !self.pressed.contains(&key)
+                    && !keys[..index].contains(&key)
+                    && let Some(code) = code(key)
+                {
+                    captured |= crate::drivers::seat::key(code, true);
+                }
+            }
+            captured
+        };
+        #[cfg(host_model)]
+        let captured = false;
+        self.modifiers = *modifiers;
         if keys.contains(&CAPS_LOCK) && !self.pressed.contains(&CAPS_LOCK) {
             self.caps_lock = !self.caps_lock;
         }
         let shift = modifiers & 0x22 != 0;
         let control = modifiers & 0x11 != 0;
         for (index, &key) in keys.iter().enumerate() {
-            if self.pressed.contains(&key) || keys[..index].contains(&key) {
+            if captured || self.pressed.contains(&key) || keys[..index].contains(&key) {
                 continue;
             }
             if let Some(&scancode) = HID_TO_SET1.get(usize::from(key.wrapping_sub(4)))

@@ -14,6 +14,8 @@
 
 pub mod abi;
 mod descriptor;
+#[cfg(not(host_model))]
+mod local;
 pub mod memory;
 #[cfg(all(feature = "net", not(host_model)))]
 mod net;
@@ -208,6 +210,24 @@ pub fn dispatch<M: UserMemory>(context: &Context<M>, number: u64, args: [u64; 6]
         FUTEX => futex(context, a0, a1, a2, a3),
         CLONE => context.process.clone_thread(a0, a1, a2, a3, a4),
         TGKILL => tgkill(context, a0, a1, a2),
+        #[cfg(not(host_model))]
+        SOCKET if a0 == 1 => local::socket(context, a1, a2),
+        #[cfg(not(host_model))]
+        BIND if local::is_socket(context, a0) => local::bind(context, a0, a1, a2),
+        #[cfg(not(host_model))]
+        CONNECT if local::is_socket(context, a0) => local::connect(context, a0, a1, a2),
+        #[cfg(not(host_model))]
+        LISTEN if local::is_socket(context, a0) => local::listen(context, a0, a1),
+        #[cfg(not(host_model))]
+        ACCEPT if local::is_socket(context, a0) => local::accept(context, a0, a1, a2, 0),
+        #[cfg(not(host_model))]
+        ACCEPT4 if local::is_socket(context, a0) => local::accept(context, a0, a1, a2, a3),
+        #[cfg(not(host_model))]
+        SENDMSG => local::sendmsg(context, a0, a1, a2),
+        #[cfg(not(host_model))]
+        RECVMSG => local::recvmsg(context, a0, a1, a2),
+        #[cfg(not(host_model))]
+        SAEOS_SHM_CREATE => local::shm_create(context, a0, a1),
         #[cfg(all(feature = "net", not(host_model)))]
         SOCKET => net::socket(context, a0, a1, a2),
         #[cfg(all(feature = "net", not(host_model)))]
@@ -431,7 +451,34 @@ fn ioctl<M: UserMemory>(
 ) -> Result<u64, Errno> {
     let file = context.files.get(fd(fd_value)?)?;
     let inode = file.inode.as_any();
+    #[cfg(not(host_model))]
+    if request == abi::display::VT_OPEN_GPU {
+        let seat = inode
+            .downcast_ref::<crate::drivers::seat::SeatFile>()
+            .ok_or(Errno::ENOTTY)?;
+        let flags = crate::fs::OpenFlags::READ_WRITE
+            | crate::fs::OpenFlags::NONBLOCK
+            | crate::fs::OpenFlags::CLOEXEC;
+        return context
+            .files
+            .insert(crate::fs::file::OpenFile::new(
+                seat.open_gpu(argument as usize)?,
+                flags,
+            ))
+            .map(u64::from);
+    }
     if let Some(console) = inode.downcast_ref::<crate::fs::devfs::ConsoleFile>() {
+        #[cfg(not(host_model))]
+        if request == abi::display::VT_ACQUIRE {
+            let seat = console.graphical(context.process.job(0)?)?;
+            let flags = crate::fs::OpenFlags::READ
+                | crate::fs::OpenFlags::NONBLOCK
+                | crate::fs::OpenFlags::CLOEXEC;
+            return context
+                .files
+                .insert(crate::fs::file::OpenFile::new(seat, flags))
+                .map(u64::from);
+        }
         if request == abi::SAEOS_CONSOLE_RENEW {
             console.check_current()?;
             if context.process.getpid() != 1 || context.process.credentials().uid != 0 {
@@ -503,6 +550,9 @@ fn ioctl<M: UserMemory>(
         display::GPU_CLAIM => (4, 0, true),
         display::GPU_ALLOCATE => (8, 0, true),
         display::GPU_BUFFER => (4, display::GPU_BUFFER_SIZE, false),
+        display::GPU_SUBMIT => (display::GPU_SUBMIT_SIZE, 0, true),
+        display::GPU_TOPOLOGY => (0, display::GPU_TOPOLOGY_SIZE, false),
+        display::GPU_RESULT => (0, display::GPU_RESULT_SIZE, false),
         display::GPU_COMMIT => (display::GPU_COMMIT_SIZE, 0, true),
         abi::vfio::GET_INFO => (0, abi::vfio::GET_INFO_OUT_SIZE, false),
         abi::vfio::BIND_DEVICE => (
@@ -529,8 +579,8 @@ fn ioctl<M: UserMemory>(
         if !writable && !file.flags.contains(crate::fs::OpenFlags::READ) {
             return Err(Errno::EBADF);
         }
-        const MAX_RECORD: usize = if display::GPU_COMMIT_SIZE > abi::vfio::MAX_RECORD_SIZE {
-            display::GPU_COMMIT_SIZE
+        const MAX_RECORD: usize = if display::GPU_SUBMIT_SIZE > abi::vfio::MAX_RECORD_SIZE {
+            display::GPU_SUBMIT_SIZE
         } else {
             abi::vfio::MAX_RECORD_SIZE
         };

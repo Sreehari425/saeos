@@ -21,9 +21,11 @@
 mod gpu;
 mod native;
 
+pub use gpu::start as start_workers;
+
 use super::pci::config::Address;
 use crate::fs::{Errno, FsResult, Inode, InodeKind, Stat, inode::DeviceMapping};
-use crate::sync::SpinMutex;
+use crate::sync::IrqSpinMutex;
 use crate::syscall::abi::{
     FB_PRESENT_SIZE, FBIOGET_FSCREENINFO, FBIOGET_VSCREENINFO, SAEOS_FB_PRESENT, ScreenInfo,
     encode_fix_screeninfo, encode_var_screeninfo,
@@ -107,6 +109,7 @@ pub(crate) struct ScanoutUpdate<'a> {
     pub handle: u32,
     pub mode: ScanoutMode,
     pub pixels: &'a ScanoutPixels,
+    pub damage: Option<Rect>,
 }
 
 pub(crate) trait GpuDriver: Send {
@@ -114,8 +117,15 @@ pub(crate) trait GpuDriver: Send {
         None
     }
     fn failed(&self) -> bool;
+    fn enabled_heads(&self) -> u32;
+    fn topology(&mut self) -> FsResult<Option<HostOutputs>>;
+    #[cfg(feature = "user-test")]
+    fn delay_async(&mut self) {}
     fn present(&mut self, head: u32, rect: Rect) -> FsResult<()>;
-    fn commit(&mut self, updates: &[ScanoutUpdate<'_>]) -> FsResult<()>;
+    fn commit(&mut self, updates: &[ScanoutUpdate<'_>]) -> FsResult<()> {
+        self.apply(updates, &[])
+    }
+    fn apply(&mut self, updates: &[ScanoutUpdate<'_>], disabled: &[u32]) -> FsResult<()>;
     fn destroy_scanout(&mut self, head: u32, handle: u32) -> FsResult<()>;
     fn release_scanout(&mut self, head: u32) -> FsResult<()>;
 }
@@ -124,12 +134,17 @@ enum Backend {
     Fixed(Box<dyn Display>),
     #[cfg_attr(not(feature = "virtio-gpu"), allow(dead_code))]
     Gpu(Box<dyn GpuDriver>),
+    Busy {
+        render: Option<&'static str>,
+        enabled: u32,
+    },
 }
 
 impl Backend {
     fn gpu(&mut self) -> FsResult<&mut dyn GpuDriver> {
         match self {
             Self::Fixed(_) => Err(Errno::EOPNOTSUPP),
+            Self::Busy { .. } => Err(Errno::EAGAIN),
             Self::Gpu(driver) => Ok(driver.as_mut()),
         }
     }
@@ -138,16 +153,28 @@ impl Backend {
         matches!(self, Self::Gpu(driver) if driver.failed())
     }
 
+    fn enabled_heads(&self) -> u32 {
+        match self {
+            Self::Fixed(_) => 0,
+            Self::Gpu(driver) => driver.enabled_heads(),
+            Self::Busy { enabled, .. } => *enabled,
+        }
+    }
+
     fn render_driver(&self) -> Option<&'static str> {
         match self {
             Self::Gpu(driver) => driver.render_driver(),
             Self::Fixed(_) => None,
+            Self::Busy { render, .. } => *render,
         }
     }
 }
 
+pub(crate) type HostOutputs = [Option<(u32, u32)>; crate::syscall::abi::display::GPU_MAX_OUTPUTS];
+
 #[derive(Default)]
 struct DisplayState {
+    head: u32,
     users: usize,
     owner: Option<native::Owner>,
 }
@@ -155,18 +182,49 @@ struct DisplayState {
 struct ControllerState {
     backend: Backend,
     outputs: Vec<DisplayState>,
+    pending: alloc::collections::VecDeque<gpu::Submission>,
+    host: HostOutputs,
+    generation: u64,
+    parked: Vec<(usize, native::Owner)>,
+}
+
+impl ControllerState {
+    fn idle(&self) -> bool {
+        !matches!(self.backend, Backend::Busy { .. }) && self.pending.is_empty()
+    }
 }
 
 struct Controller {
-    // One lock for ownership, transactions, and the hardware of all heads.
-    state: SpinMutex<ControllerState>,
+    // The worker takes the backend out while it performs a queued transaction.
+    state: IrqSpinMutex<ControllerState>,
 }
 
 impl Controller {
+    fn idle(&self) -> impl core::ops::DerefMut<Target = ControllerState> + '_ {
+        loop {
+            let state = self.state.lock();
+            if state.idle() {
+                return state;
+            }
+            drop(state);
+            crate::scheduler::wait_io(|| {
+                if self.state.lock().idle() {
+                    core::ops::ControlFlow::Break(())
+                } else {
+                    core::ops::ControlFlow::Continue(None)
+                }
+            });
+        }
+    }
+
     fn new(backend: Backend, outputs: usize) -> Arc<Self> {
         Arc::new(Self {
-            state: SpinMutex::new(ControllerState {
+            state: IrqSpinMutex::new(ControllerState {
                 backend,
+                pending: alloc::collections::VecDeque::new(),
+                host: Default::default(),
+                generation: 1,
+                parked: Vec::new(),
                 outputs: (0..outputs).map(|_| DisplayState::default()).collect(),
             }),
         })
@@ -199,7 +257,7 @@ struct Registry {
 
 // Keep the displays and their mappings alive for the boot, even after the
 // last file closes or a device stops responding.
-static DISPLAYS: SpinMutex<Registry> = SpinMutex::new(Registry {
+static DISPLAYS: IrqSpinMutex<Registry> = IrqSpinMutex::new(Registry {
     displays: Vec::new(),
     gpus: Vec::new(),
     finalized: false,
@@ -251,6 +309,7 @@ pub(crate) fn register_gpu(
     modes: &[GpuScanoutMode],
     extra: &[(u32, u32)],
     driver: Box<dyn GpuDriver>,
+    host: HostOutputs,
 ) -> bool {
     use crate::syscall::abi::display::GPU_MAX_OUTPUTS;
     let mut heads = 0;
@@ -272,6 +331,13 @@ pub(crate) fn register_gpu(
         return false;
     }
     let controller = Controller::new(Backend::Gpu(driver), modes.len());
+    {
+        let mut state = controller.state.lock();
+        state.host = host;
+        for (output, (head, _, _)) in state.outputs.iter_mut().zip(modes) {
+            output.head = *head;
+        }
+    }
     registry.gpus.push((address, controller.clone()));
     for (slot, (head, mode, frames)) in modes.iter().enumerate() {
         registry.displays.push(Arc::new(Registered {
@@ -287,6 +353,71 @@ pub(crate) fn register_gpu(
         }));
     }
     true
+}
+
+pub(crate) fn open_seat_gpu(index: usize, stat: Stat, seat: u64) -> FsResult<Arc<dyn Inode>> {
+    gpu::open_for_seat(index, stat, seat)
+}
+
+pub(crate) fn legacy_gpu_in_use() -> bool {
+    let gpus = DISPLAYS.lock().gpus.clone();
+    gpus.iter().any(|(_, controller)| {
+        controller.state.lock().outputs.iter().any(|output| {
+            output.users > 0 || output.owner.as_ref().is_some_and(|owner| owner.seat == 0)
+        })
+    })
+}
+
+pub(crate) fn prune_parked_seats(live: [u64; 2]) {
+    let gpus = DISPLAYS.lock().gpus.clone();
+    for (_, controller) in gpus {
+        controller
+            .state
+            .lock()
+            .parked
+            .retain(|(_, owner)| live.contains(&owner.seat));
+    }
+}
+
+pub(crate) fn switch_seat(active: u64, live: [u64; 2]) {
+    let gpus = DISPLAYS.lock().gpus.clone();
+    for (_, controller) in gpus {
+        let mut state = controller.idle();
+        let ControllerState {
+            backend,
+            outputs,
+            parked,
+            ..
+        } = &mut *state;
+        parked.retain(|(_, owner)| live.contains(&owner.seat));
+        for (slot, output) in outputs.iter_mut().enumerate() {
+            if output
+                .owner
+                .as_ref()
+                .is_some_and(|owner| owner.seat != 0 && owner.seat != active)
+            {
+                let mut owner = output.owner.take().unwrap();
+                let head = output.head;
+                let _ = backend.gpu().and_then(|gpu| gpu.release_scanout(head));
+                owner.activate(0);
+                owner.clear_event();
+                if live.contains(&owner.seat) {
+                    parked.push((slot, owner));
+                }
+            }
+        }
+        if active != 0 {
+            let mut index = 0;
+            while index < parked.len() {
+                if parked[index].1.seat == active {
+                    let (slot, owner) = parked.swap_remove(index);
+                    outputs[slot].owner = Some(owner);
+                } else {
+                    index += 1;
+                }
+            }
+        }
+    }
 }
 
 pub(crate) fn gpu_count() -> usize {
@@ -468,7 +599,15 @@ pub fn open(index: usize, ino: u64, fs_id: u64) -> FsResult<Arc<dyn Inode>> {
     let mode = registered.mode;
     {
         let mut controller = registered.controller.state.lock();
-        let ControllerState { backend, outputs } = &mut *controller;
+        let ControllerState {
+            backend, outputs, ..
+        } = &mut *controller;
+        if registered.address.is_some()
+            && !matches!(backend, Backend::Fixed(_))
+            && !super::seat::permits(0)
+        {
+            return Err(Errno::EACCES);
+        }
         let state = &mut outputs[registered.slot];
         if state.owner.is_some() {
             return Err(Errno::EBUSY);
@@ -589,7 +728,9 @@ impl Inode for FbHandle {
         if width == 0 || height == 0 {
             return Ok(());
         }
-        let result = match &mut self.registered.controller.state.lock().backend {
+        let result = match &mut self.registered.controller.idle().backend {
+            Backend::Busy { .. } => unreachable!(),
+            Backend::Gpu(_) if !super::seat::permits(0) => Err(Errno::EACCES),
             Backend::Fixed(_) => Ok(()),
             Backend::Gpu(driver) => driver.present(
                 self.registered.head,
@@ -645,7 +786,9 @@ impl Inode for FbHandle {
 impl Drop for FbHandle {
     fn drop(&mut self) {
         let mut controller = self.registered.controller.state.lock();
-        let ControllerState { backend, outputs } = &mut *controller;
+        let ControllerState {
+            backend, outputs, ..
+        } = &mut *controller;
         let state = &mut outputs[self.registered.slot];
         state.users -= 1;
         if state.users == 0 {

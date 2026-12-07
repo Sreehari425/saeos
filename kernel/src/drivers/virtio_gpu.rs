@@ -263,13 +263,12 @@ impl ControlQueue {
         self.command(RESOURCE_UNREF, &[resource, 0])
     }
 
-    fn scanouts(&mut self, device: &PciDevice) -> Result<Vec<(u32, usize, usize)>, &'static str> {
-        let count = self.transport.read_config_u32(device, NUM_SCANOUTS)?;
+    fn scanouts(&mut self, count: u32) -> Result<fb::HostOutputs, &'static str> {
         if !(1..=MAX_SCANOUTS).contains(&count) {
             return Err("invalid VirtIO GPU scanout count");
         }
         let display = self.request(GET_DISPLAY_INFO, 0, &[], OK_DISPLAY_INFO)?;
-        let mut modes = Vec::new();
+        let mut modes: fb::HostOutputs = Default::default();
         for (head, entry) in display
             .as_chunks::<24>()
             .0
@@ -289,10 +288,7 @@ impl ControlQueue {
             {
                 return Err("VirtIO GPU scanout is too large");
             }
-            modes.push((head as u32, width, height));
-        }
-        if modes.is_empty() {
-            modes.push((0, 1024, 768));
+            modes[head] = Some((width as u32, height as u32));
         }
         Ok(modes)
     }
@@ -391,32 +387,59 @@ struct Gpu {
     control: Option<ControlQueue>,
     legacy: Vec<LegacyScanout>,
     native: Vec<ScanoutResource>,
+    disabled: u32,
+    active_resources: [u32; MAX_SCANOUTS as usize],
+    host: fb::HostOutputs,
+    scanout_count: u32,
+    events_read: u64,
+    events_clear: u64,
     #[cfg(feature = "virtio-gpu-virgl")]
     virgl_available: bool,
     #[cfg(feature = "user-test")]
     truncate_on_head: Option<u32>,
     #[cfg(feature = "user-test")]
     fail_batch_reserve: bool,
+    #[cfg(feature = "user-test")]
+    delay_async: bool,
 }
 
 impl Gpu {
     fn initialize(device: &PciDevice) -> Result<Self, &'static str> {
+        // The queue is live. Make Gpu::drop responsible for stopping it
+        // before issuing any further fallible configuration or control requests.
         let mut gpu = Self {
             control: Some(ControlQueue::start(device)?),
+            host: Default::default(),
+            scanout_count: 0,
+            events_read: 0,
+            events_clear: 0,
             legacy: Vec::new(),
             native: Vec::new(),
+            disabled: 0,
+            active_resources: [0; MAX_SCANOUTS as usize],
             #[cfg(feature = "virtio-gpu-virgl")]
             virgl_available: false,
             #[cfg(feature = "user-test")]
             truncate_on_head: None,
             #[cfg(feature = "user-test")]
             fail_batch_reserve: false,
+            #[cfg(feature = "user-test")]
+            delay_async: false,
         };
         let queue = gpu.control.as_mut().unwrap();
         let transport = queue.transport;
-        for (head, width, height) in queue.scanouts(device)? {
-            gpu.legacy
-                .push(LegacyScanout::new(transport, head, width, height)?);
+        gpu.events_read = transport.config_u32_address(device, 0)?;
+        gpu.events_clear = transport.config_u32_address(device, 4)?;
+        gpu.scanout_count = transport.read_config_u32(device, NUM_SCANOUTS)?;
+        gpu.host = queue.scanouts(gpu.scanout_count)?;
+        for head in 0..gpu.scanout_count {
+            let (width, height) = gpu.host[head as usize].unwrap_or((1024, 768));
+            gpu.legacy.push(LegacyScanout::new(
+                transport,
+                head,
+                width as usize,
+                height as usize,
+            )?);
         }
         for output in &mut gpu.legacy {
             queue.create_2d(
@@ -425,13 +448,11 @@ impl Gpu {
                 output.mode.height as u32,
                 output.backing.as_ref().unwrap(),
             )?;
-            queue.set_scanout(
-                output.head,
-                output.id,
-                output.mode.width as u32,
-                output.mode.height as u32,
-            )?;
-            output.submit(queue, output.rect())?;
+            if gpu.host[output.head as usize].is_some() {
+                output.restore(queue)?;
+                gpu.active_resources[output.head as usize] = output.id;
+                output.submit(queue, output.rect())?;
+            }
         }
         #[cfg(feature = "virtio-gpu-virgl")]
         {
@@ -509,44 +530,71 @@ impl Gpu {
                 &resource.backing,
             )?;
         }
-        let mut targets = [(0, 0, 0, 0); MAX_SCANOUTS as usize];
+        let mut targets = [(0, 0, 0, 0, full_rect(0, 0)); MAX_SCANOUTS as usize];
         for (update, target) in updates.iter().zip(&mut targets) {
-            let resource = self
+            let index = self
                 .native
-                .iter_mut()
-                .find(|resource| (resource.head, resource.handle) == (update.head, update.handle))
+                .iter()
+                .position(|resource| {
+                    (resource.head, resource.handle) == (update.head, update.handle)
+                })
                 .unwrap();
-            update.pixels.copy_into(&mut resource.backing);
-            queue.transfer(
+            let resource = &mut self.native[index];
+            let rect = update
+                .damage
+                .filter(|_| index < first_new)
+                .unwrap_or_else(|| full_rect(resource.width, resource.height));
+            let stride = update.mode.stride as usize;
+            update.pixels.copy_rect(&mut resource.backing, stride, rect);
+            let offset = (rect.y * stride + rect.x * 4) as u64;
+            queue.transfer(resource.id, rect, offset, &resource.backing)?;
+            *target = (
+                update.head,
                 resource.id,
-                full_rect(resource.width, resource.height),
-                0,
-                &resource.backing,
-            )?;
-            *target = (update.head, resource.id, resource.width, resource.height);
+                resource.width,
+                resource.height,
+                rect,
+            );
         }
-        for &(head, id, width, height) in &targets[..updates.len()] {
+        for &(head, id, width, height, damage) in &targets[..updates.len()] {
             #[cfg(feature = "user-test")]
             if self.truncate_on_head == Some(head) {
                 self.truncate_on_head = None;
                 queue.truncate_next = true;
             }
-            queue.set_scanout(head, id, width, height)?;
-            queue.flush(id, full_rect(width, height))?;
+            let active = &mut self.active_resources[head as usize];
+            let flush = if *active == id {
+                damage
+            } else {
+                queue.set_scanout(head, id, width, height)?;
+                *active = id;
+                full_rect(width, height)
+            };
+            queue.flush(id, flush)?;
+            self.disabled &= !(1 << head);
         }
         Ok(())
     }
 
     fn restore_legacy(&mut self, head: u32) -> Result<(), &'static str> {
         let queue = self.control.as_mut().unwrap();
-        if self.native.iter().all(|resource| resource.head != head) {
+        if self.disabled & (1 << head) == 0
+            && self.native.iter().all(|resource| resource.head != head)
+        {
             return Ok(());
         }
-        self.legacy
-            .iter()
-            .find(|output| output.head == head)
-            .unwrap()
-            .restore(queue)?;
+        if self.host[head as usize].is_some() {
+            let legacy = self
+                .legacy
+                .iter()
+                .find(|output| output.head == head)
+                .unwrap();
+            legacy.restore(queue)?;
+            self.active_resources[head as usize] = legacy.id;
+        } else {
+            self.active_resources[head as usize] = 0;
+        }
+        self.disabled &= !(1 << head);
         while let Some(index) = self
             .native
             .iter()
@@ -612,13 +660,61 @@ impl GpuDriver for Gpu {
         self.control.is_none()
     }
 
-    fn commit(&mut self, updates: &[ScanoutUpdate<'_>]) -> FsResult<()> {
+    fn enabled_heads(&self) -> u32 {
+        if self.failed() {
+            return 0;
+        }
+        self.active_resources
+            .iter()
+            .enumerate()
+            .fold(0, |mask, (head, resource)| {
+                mask | (u32::from(*resource != 0) << head)
+            })
+    }
+
+    #[cfg(feature = "user-test")]
+    fn delay_async(&mut self) {
+        if core::mem::take(&mut self.delay_async) {
+            crate::scheduler::sleep_ms(250);
+        }
+    }
+
+    fn topology(&mut self) -> FsResult<Option<fb::HostOutputs>> {
+        if self.failed() || read::<u32>(self.events_read, 0) & 1 == 0 {
+            return Ok(None);
+        }
+        write(self.events_clear, 0, 1u32);
+        let queue = self.control.as_mut().unwrap();
+        let changed = queue.scanouts(self.scanout_count).and_then(|host| {
+            for (head, size) in host.iter().enumerate() {
+                if size.is_none() && self.active_resources[head] != 0 {
+                    queue.set_scanout(head as u32, 0, 0, 0)?;
+                    self.active_resources[head] = 0;
+                }
+            }
+            self.host = host;
+            Ok(host)
+        });
+        match changed {
+            Ok(host) => Ok(Some(host)),
+            Err(error) => self.finish_runtime(Err(error)).map(|()| None),
+        }
+    }
+
+    fn apply(&mut self, updates: &[ScanoutUpdate<'_>], disabled: &[u32]) -> FsResult<()> {
         if self.failed() {
             return Err(Errno::EIO);
         }
         let first_new = self.native.len();
         self.reserve_batch(updates)?;
-        let result = self.submit_batch(updates, first_new);
+        let result = self.submit_batch(updates, first_new).and_then(|()| {
+            for &head in disabled {
+                self.control.as_mut().unwrap().set_scanout(head, 0, 0, 0)?;
+                self.disabled |= 1 << head;
+                self.active_resources[head as usize] = 0;
+            }
+            Ok(())
+        });
         self.finish_runtime(result)
     }
 
@@ -651,7 +747,14 @@ impl GpuDriver for Gpu {
             .iter_mut()
             .find(|output| output.head == head)
             .ok_or(Errno::EINVAL)?;
-        let result = output.submit(queue, rect);
+        let result = output.submit(queue, rect).and_then(|()| {
+            let index = head as usize;
+            if self.host[index].is_some() && self.active_resources[index] != output.id {
+                output.restore(queue)?;
+                self.active_resources[index] = output.id;
+            }
+            Ok(())
+        });
         self.finish_runtime(result)
     }
 }
@@ -684,6 +787,10 @@ pub fn probe(device: &PciDevice) -> Result<(), &'static str> {
         {
             gpu.truncate_on_head = Some(1);
         }
+        gpu.delay_async = params
+            .get("saeos.test.gpu-delay")
+            .and_then(fb::parse_address)
+            == Some(device.address);
         gpu.fail_batch_reserve = params
             .get("saeos.test.gpu-reserve-fail")
             .and_then(fb::parse_address)
@@ -701,12 +808,14 @@ pub fn probe(device: &PciDevice) -> Result<(), &'static str> {
             (output.head, output.mode, frames)
         })
         .collect();
+    let host = gpu.host;
     fb::register_gpu(
         device.address,
         "VirtIO GPU",
         &modes,
         &[(1024, 768), (1280, 720)],
         Box::new(gpu),
+        host,
     )
     .then_some(())
     .ok_or("duplicate VirtIO GPU display")

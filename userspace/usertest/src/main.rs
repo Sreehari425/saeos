@@ -10,6 +10,7 @@
 
 extern crate alloc;
 
+mod compositor;
 mod gpu_modeset;
 mod modeset;
 mod pty;
@@ -78,6 +79,11 @@ fn main(args: Args) -> i32 {
         Some(b"fb-virtio") => fb(Some(b"1024x768"), true),
         Some(b"fb-multi") => fb_multi(args.get(2)),
         Some(b"modeset") => return modeset::run(args.get(2)),
+        Some(b"local-backlog") => return compositor::backlog(),
+        Some(b"compositor") => return compositor::run(),
+        Some(b"compositor-vt") => return compositor::vt(args.get(2).unwrap()),
+        Some(b"compositor-client") => return compositor::client(args.get(2).unwrap()),
+        Some(b"gpu-topology") => return gpu_modeset::topology(),
         Some(b"gpu-modeset") => return gpu_modeset::run(args.get(2)),
         Some(b"account-devices") => return account_devices(args.get(2) == Some(b"allowed")),
         Some(b"login-refresh") => return login_refresh(),
