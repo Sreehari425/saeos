@@ -22,6 +22,19 @@ pub mod serial;
 #[cfg(feature = "gpm")]
 mod text_mouse;
 pub mod tty;
+#[cfg(feature = "iommu")]
+pub mod vfio;
+#[cfg(not(feature = "iommu"))]
+pub mod vfio {
+    use crate::fs::credentials::Credentials;
+    use crate::fs::errno::{Errno, FsResult};
+    use crate::fs::inode::{Inode, Stat};
+    use alloc::sync::Arc;
+
+    pub fn open(_stat: Stat, _credentials: &Credentials) -> FsResult<Arc<dyn Inode>> {
+        Err(Errno::ENODEV)
+    }
+}
 pub mod vga;
 #[cfg(feature = "virtio-gpu")]
 pub mod virtio_gpu;

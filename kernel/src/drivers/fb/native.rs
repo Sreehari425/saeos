@@ -167,6 +167,8 @@ impl Buffer {
             physical: self.pixels.memory.physical_address().0,
             frames,
             write_combining: false,
+            uncacheable: false,
+            dontfork: false,
             owner: Some(self.pixels.clone()),
         })
     }

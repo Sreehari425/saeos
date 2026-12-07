@@ -78,11 +78,11 @@ impl DeviceTableEntry {
     pub const EMPTY: Self = Self { words: [0; 4] };
 
     const V: u64 = 1 << 0;
-    const TV: u64 = 1 << 1;
+    pub const TV: u64 = 1 << 1;
     const MODE_SHIFT: u64 = 9;
     const ADDR_MASK: u64 = 0x000f_ffff_ffff_f000;
-    const IR: u64 = 1 << 61;
-    const IW: u64 = 1 << 62;
+    pub const IR: u64 = 1 << 61;
+    pub const IW: u64 = 1 << 62;
 
     // `words[1]` (DTE bits 127:64)
     /// `I` (DTE bit 96 = `words[1]` bit 32): IOTLB / PCIe ATS Enable.
@@ -566,6 +566,18 @@ impl AmdEvent {
     pub const CODE_DEV_TAB_HW_ERROR: u8 = 0x03;
     pub const CODE_PAGE_TAB_HW_ERROR: u8 = 0x04;
     pub const CODE_ILLEGAL_COMMAND_ERROR: u8 = 0x05;
+    pub const CODE_COMMAND_HW_ERROR: u8 = 0x06;
+
+    /// True if AMD-Vi Event Log `code` carries a valid PCI DeviceID in
+    /// `words[0][15:0]`. Command-buffer errors (`0x05`, `0x06`) carry the low
+    /// command-buffer address instead and must never be attributed to a PCI
+    /// device or VFIO domain.
+    pub const fn is_device_scoped(code: u8) -> bool {
+        !matches!(
+            code,
+            Self::CODE_ILLEGAL_COMMAND_ERROR | Self::CODE_COMMAND_HW_ERROR
+        )
+    }
 
     pub const fn decode(words: [u32; 4]) -> Self {
         let code = (words[1] >> 28) as u8;

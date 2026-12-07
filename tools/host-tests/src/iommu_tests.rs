@@ -932,3 +932,85 @@ fn pcie_ats_extended_capability_and_dev_tlb_descriptors() {
     assert_eq!(amd_all.words[2], 0xffff_f001);
     assert_eq!(amd_all.words[3], 0x7fff_ffff);
 }
+
+#[test]
+fn iommu_groups_union_find_merges_bridges_and_aliases_in_any_scan_order() {
+    let mk_dev = |bus: u8, dev: u8, func: u8, bridge: Option<(u8, u8)>| PciDevice {
+        address: Address::new(bus, dev, func),
+        vendor: 0x1234,
+        device_id: 0x5678,
+        class: if bridge.is_some() { 0x06 } else { 0x00 },
+        subclass: if bridge.is_some() { 0x04 } else { 0xff },
+        prog_if: 0,
+        revision: 0,
+        header_type: u8::from(bridge.is_some()),
+        multifunction: false,
+        bridge_buses: bridge,
+        bars: [None; 6],
+        interrupt_line: 0,
+        interrupt_pin: 1,
+        capabilities: vec![],
+    };
+
+    // Conventional bridge B1 (00:03.0 -> bus 1..2) + nested conventional bridge
+    // B2 (01:00.0 -> bus 2..2) + endpoint E (02:00.0) + standalone alias pair D1->D2.
+    let b1 = mk_dev(0, 3, 0, Some((1, 2)));
+    let b2 = mk_dev(1, 0, 0, Some((2, 2)));
+    let ep = mk_dev(2, 0, 0, None);
+    let d1 = mk_dev(0, 8, 0, None);
+    let d2 = mk_dev(0, 9, 0, None);
+    let hints = vec![AliasHint {
+        segment: 0,
+        dev_id: d1.address.requester_id(),
+        alias_id: d2.address.requester_id(),
+    }];
+
+    // Test both scan orders (D1 before D2, and D2 before D1) and assert groups
+    // have pairwise-disjoint requester_ids and merge B1/B2/E and D1/D2 cleanly.
+    for devices in [
+        vec![b1.clone(), b2.clone(), ep.clone(), d1.clone(), d2.clone()],
+        vec![d2.clone(), ep.clone(), d1.clone(), b2.clone(), b1.clone()],
+    ] {
+        let groups = build_groups(&devices, &hints);
+        assert_eq!(groups.len(), 2);
+        // Pairwise-disjoint requester_ids invariant!
+        for i in 0..groups.len() {
+            for j in (i + 1)..groups.len() {
+                assert!(
+                    !groups[i]
+                        .requester_ids
+                        .iter()
+                        .any(|rid| groups[j].requester_ids.contains(rid)),
+                    "overlapping requester_ids across groups {:?} and {:?}",
+                    groups[i],
+                    groups[j]
+                );
+            }
+        }
+        let bridge_group = groups
+            .iter()
+            .find(|g| g.contains_device(ep.address))
+            .unwrap();
+        assert!(bridge_group.contains_device(b1.address));
+        assert!(bridge_group.contains_device(b2.address));
+        let alias_group = groups
+            .iter()
+            .find(|g| g.contains_device(d1.address))
+            .unwrap();
+        assert!(alias_group.contains_device(d2.address));
+    }
+}
+
+#[test]
+fn amdvi_non_device_scoped_command_errors_are_flagged() {
+    assert!(AmdEvent::is_device_scoped(AmdEvent::CODE_IO_PAGE_FAULT));
+    assert!(AmdEvent::is_device_scoped(
+        AmdEvent::CODE_ILLEGAL_DEV_TAB_ENTRY
+    ));
+    assert!(AmdEvent::is_device_scoped(AmdEvent::CODE_DEV_TAB_HW_ERROR));
+    assert!(AmdEvent::is_device_scoped(AmdEvent::CODE_PAGE_TAB_HW_ERROR));
+    assert!(!AmdEvent::is_device_scoped(
+        AmdEvent::CODE_ILLEGAL_COMMAND_ERROR
+    ));
+    assert!(!AmdEvent::is_device_scoped(AmdEvent::CODE_COMMAND_HW_ERROR));
+}

@@ -622,6 +622,8 @@ impl Inode for FbHandle {
                 physical: slice.first().copied().unwrap_or(self.mode.physical),
                 frames: Some(slice.to_vec()),
                 write_combining: self.mode.write_combining,
+                uncacheable: false,
+                dontfork: false,
                 owner: None,
             });
         }
@@ -629,6 +631,8 @@ impl Inode for FbHandle {
             physical: self.mode.physical + offset,
             frames: None,
             write_combining: self.mode.write_combining,
+            uncacheable: false,
+            dontfork: false,
             owner: None,
         })
     }

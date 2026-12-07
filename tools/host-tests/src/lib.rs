@@ -83,6 +83,8 @@ mod password;
 pub mod pci;
 #[cfg(test)]
 mod pci_tests;
+#[path = "../../../kernel/src/mm/refcount.rs"]
+pub mod refcount;
 #[cfg(test)]
 mod resample_tests;
 #[path = "../../../userspace/sh/src/parse.rs"]
@@ -125,6 +127,8 @@ pub mod user_lines;
 pub mod user_startinfo;
 #[path = "../../../userspace/libsaeos/src/tls_layout.rs"]
 pub mod user_tls_layout;
+#[cfg(test)]
+mod vfio_tests;
 #[path = "../../../kernel/src/mm/vma.rs"]
 pub mod vma;
 #[cfg(test)]

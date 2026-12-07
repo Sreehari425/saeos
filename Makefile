@@ -76,7 +76,7 @@ UEFI_TEST_IMAGE := ./scripts/runner-uefi-x86_64.sh target/$(UEFI_TARGET)/debug/$
 .PHONY: fb-multi-test modeset-test gpu-modeset-test virtio-gpu-virgl-test
 .PHONY: dev-gpu dev-gpu-bios
 .PHONY: authors
-.PHONY: headers_check headers_install clean distclean mrproper nix-gc fmt-check clippy host-test kani kani-mapping kani-buddy verus-check lean-check verify mm-test miri mm-stress mm-stress-uefi mm-guard-test fault-test panic-lock-test boot-test iommu-test smp-test smp-stress user-test sound-test fb-test virtio-gpu-test badapple-test badapple-data iso iso-test test help
+.PHONY: headers_check headers_install clean distclean mrproper nix-gc fmt-check clippy host-test kani kani-mapping kani-buddy verus-check lean-check verify mm-test miri mm-stress mm-stress-uefi mm-guard-test fault-test panic-lock-test boot-test iommu-test vfio-test smp-test smp-stress user-test sound-test fb-test virtio-gpu-test badapple-test badapple-data iso iso-test test help
 
 all: bios
 
@@ -274,6 +274,20 @@ iommu-test: initramfs-test
 	CMDLINE='$(TEST_CMDLINE) saeos.test.pci=q35 saeos.iommu.intremap=off saeos.test.iommu=intel-vtd saeos.test.iommu.intremap=off saeos.test.iommu.x2apic=off' $(IOMMU_RUN) $(UEFI_TEST_IMAGE) -m $(TEST_MEM) -smp 4 $(IOMMU_VTD_DEVICES)
 	CMDLINE='$(TEST_CMDLINE) saeos.test.pci=q35 saeos.iommu=passthrough saeos.test.iommu=passthrough saeos.test.iommu.intremap=on saeos.test.iommu.x2apic=on' $(IOMMU_RUN) $(UEFI_TEST_IMAGE) -m $(TEST_MEM) $(IOMMU_VTD_DEVICES)
 	CMDLINE='$(TEST_CMDLINE) saeos.test.pci=q35 saeos.iommu=off saeos.test.iommu=off saeos.test.iommu.intremap=off saeos.test.iommu.x2apic=off' $(IOMMU_RUN) $(UEFI_TEST_IMAGE) -m $(TEST_MEM) $(IOMMU_AMD_DEVICES)
+
+# VFIO-lite userspace PCI passthrough (/dev/vfio) tests on QEMU Q35:
+# explicit-IOVA (>4 GiB) DMA, remapped MSI IRQ delivery via poll/read,
+# uncacheable BAR mmap, CoW-safe user page pinning, hardware DMA fault
+# quarantine + FLR recovery, crash teardown + rebind, and no-IOMMU rejection
+# across Intel VT-d (BIOS + UEFI) and AMD-Vi (BIOS).
+vfio-test: initramfs-test
+	cargo build -p $(KERNEL) --target $(BIOS_TARGET) --features $(BIOS_TEST_FEATURES),user-test
+	CMDLINE='init=/test/bin/usertest -- vfio' QEMU_TEST_EXPECT='usertest: vfio PASS' $(USER_TEST_RUN) $(BIOS_TEST_IMAGE) -m 6G -smp 4 $(IOMMU_VTD_DEVICES)
+	CMDLINE='init=/test/bin/usertest -- vfio' QEMU_TEST_EXPECT='usertest: vfio PASS' $(USER_TEST_RUN) $(BIOS_TEST_IMAGE) -m 6G -smp 4 $(IOMMU_AMD_DEVICES)
+	CMDLINE='saeos.iommu=off init=/test/bin/usertest -- vfio no-iommu' QEMU_TEST_EXPECT='usertest: vfio no-iommu PASS' $(USER_TEST_RUN) $(BIOS_TEST_IMAGE) -m 2G -smp 4 $(IOMMU_AMD_DEVICES)
+	CMDLINE='saeos.iommu.intremap=off init=/test/bin/usertest -- vfio no-ir' QEMU_TEST_EXPECT='usertest: vfio no-ir PASS' $(USER_TEST_RUN) $(BIOS_TEST_IMAGE) -m 2G -smp 4 $(IOMMU_VTD_DEVICES)
+	cargo build -p $(KERNEL) --target $(UEFI_TARGET) --features $(UEFI_TEST_FEATURES),user-test
+	CMDLINE='init=/test/bin/usertest -- vfio' QEMU_TEST_EXPECT='usertest: vfio PASS' $(USER_TEST_RUN) $(UEFI_TEST_IMAGE) -m 6G -smp 4 $(IOMMU_VTD_DEVICES)
 
 # Symmetric Multiprocessing (SMP) tests across BIOS and UEFI: 4-CPU bring-up,
 # parallel task execution, cross-CPU WaitQueue wakeups, synchronous TLB

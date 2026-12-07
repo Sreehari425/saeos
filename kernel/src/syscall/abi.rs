@@ -286,3 +286,6 @@ pub fn encode_fix_screeninfo(info: &ScreenInfo) -> [u8; FB_FIX_SCREENINFO_SIZE] 
 
 #[path = "../../../shared/graphics/display_abi.rs"]
 pub mod display;
+
+#[path = "../../../shared/vfio_abi.rs"]
+pub mod vfio;

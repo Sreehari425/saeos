@@ -11,6 +11,7 @@ pub mod dmar;
 pub mod group;
 pub mod iova;
 pub mod ivrs;
+pub mod vfio_map;
 pub mod vtd_tables;
 
 #[cfg(not(host_model))]
@@ -25,18 +26,23 @@ mod kernel {
     use super::group::{AliasHint, IommuGroup, build_groups};
     use super::iova::IovaAllocator;
     use super::ivrs::{self, Ivhd, IvhdDeviceEntry};
+    use super::vfio_map::{
+        VfioDomainIdPool, VfioFaultRecord, VfioMapError, VfioRegion, VfioRegionTable,
+    };
     use super::vtd::{Slpt, VtdBackend, VtdGroupTable, VtdUnit};
     use crate::arch::x86_64::{acpi, interrupt_controller};
     use crate::drivers::pci::{config::Address, device::PciDevice};
+    use crate::fs::Errno;
     pub use crate::mm::dma::DmaAccess;
     use crate::mm::dma::{DmaConstraints, DmaError};
     use crate::mm::frame::{self, AllocationOrder, PhysAddr, PhysFrame};
     use crate::sync::IrqSpinMutex;
     use alloc::boxed::Box;
     use alloc::string::String;
+    use alloc::sync::Arc;
     use alloc::vec::Vec;
     use core::fmt::Write;
-    use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 
     const FAULT_RING_CAPACITY: usize = 32;
 
@@ -82,6 +88,9 @@ mod kernel {
         pub source_id: u16,
         pub address: u64,
         pub is_write: bool,
+        /// False for non-device-scoped IOMMU events (e.g. AMD-Vi command-buffer
+        /// errors `0x05`/`0x06` whose low word is a command address, not a BDF).
+        pub device_scoped: bool,
         pub reason: u8,
         pub reason_str: &'static str,
     }
@@ -144,9 +153,34 @@ mod kernel {
     static FAULT_COUNT: AtomicU64 = AtomicU64::new(0);
     static FAULT_RING: IrqSpinMutex<FaultRing> = IrqSpinMutex::new(FaultRing::new());
 
-    pub(super) fn record_fault(event: FaultEvent) {
+    /// Record a drained hardware fault event. Returns `true` if a live VFIO
+    /// domain was matched and quarantined (caller wakes `IO_WAIT` once outside
+    /// any fault-unit lock).
+    pub(super) fn record_fault(event: FaultEvent) -> bool {
         let count = FAULT_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
         FAULT_RING.lock().push(event);
+        let wake_vfio = if event.device_scoped {
+            let domains = VFIO_DOMAINS.lock();
+            let mut matched = false;
+            for domain in domains.iter() {
+                if domain.active.load(Ordering::Acquire)
+                    && domain.segment == event.segment
+                    && domain.requester_ids.contains(&event.source_id)
+                {
+                    domain.quarantined.store(true, Ordering::Release);
+                    domain.inner.lock().regions.record_fault(VfioFaultRecord {
+                        address: event.address,
+                        source_id: event.source_id,
+                        reason: event.reason,
+                        is_write: event.is_write,
+                    });
+                    matched = true;
+                }
+            }
+            matched
+        } else {
+            false
+        };
         if count <= 16 {
             let addr = Address::from_requester_id_in_segment(event.segment, event.source_id);
             crate::kwarn!(
@@ -161,6 +195,7 @@ mod kernel {
         } else if count == 17 {
             crate::kwarn!("iommu: further DMA fault logs suppressed (see /proc/iommu)");
         }
+        wake_vfio
     }
 
     enum DomainTable {
@@ -212,9 +247,90 @@ mod kernel {
         /// `(rid, mip_or_max_pend)` for PCIe ATS-enabled endpoints in this domain.
         ats_rids: Vec<(u16, u8)>,
         reserved_regions: usize,
+        reserved_ranges: Vec<(u64, u64)>,
         /// Per-domain lock (`Rank::IommuDomain`): protects `iova` and `table`.
         inner: IrqSpinMutex<DomainInner>,
     }
+
+    struct VfioDomainInner {
+        regions: VfioRegionTable,
+        table: Option<DomainTable>,
+    }
+
+    struct VfioDomain {
+        domain_id: u16,
+        group_id: u16,
+        segment: u16,
+        unit_index: usize,
+        aw_bits: u8,
+        allow_1g: bool,
+        allow_2m: bool,
+        caching_mode: bool,
+        members: Vec<Address>,
+        requester_ids: Vec<u16>,
+        ats_rids: Vec<(u16, u8)>,
+        /// Set once hardware rebind onto this domain has completed so pre-bind
+        /// faults cannot falsely quarantine a domain under construction.
+        active: AtomicBool,
+        /// Lock-free mirror of `inner.regions.is_quarantined()` for `poll_events`
+        /// and `read_stream` under `wait_io` (`IF=0`).
+        quarantined: AtomicBool,
+        inner: IrqSpinMutex<VfioDomainInner>,
+    }
+
+    /// Active explicit-IOVA VFIO domain bound to an entire IOMMU group.
+    pub struct VfioDomainHandle {
+        domain: Arc<VfioDomain>,
+    }
+
+    impl VfioDomainHandle {
+        pub fn domain_id(&self) -> u16 {
+            self.domain.domain_id
+        }
+
+        pub fn group_id(&self) -> u16 {
+            self.domain.group_id
+        }
+
+        pub fn aw_bits(&self) -> u8 {
+            self.domain.aw_bits
+        }
+
+        pub fn members(&self) -> &[Address] {
+            &self.domain.members
+        }
+
+        /// Lock-free quarantine check safe under `wait_io` (`IF=0`).
+        pub fn is_quarantined(&self) -> bool {
+            self.domain.quarantined.load(Ordering::Acquire)
+        }
+    }
+
+    /// Hardware capabilities summary returned to `/dev/vfio` (`VFIO_GET_INFO`).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct VfioInfo {
+        pub backend: BackendKind,
+        pub mode: IommuMode,
+        pub aw_bits: u8,
+        pub allow_2m: bool,
+        pub allow_1g: bool,
+        pub ir_enabled: bool,
+        pub ats_enabled: bool,
+    }
+
+    /// Snapshot of a VFIO domain's DMA fault and quarantine state.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct VfioFaultStatus {
+        pub quarantined: bool,
+        pub fault_count: u64,
+        pub last_fault: Option<VfioFaultRecord>,
+    }
+
+    /// Registry of live dynamic VFIO domains (used for uniqueness and fault routing).
+    static VFIO_DOMAINS: IrqSpinMutex<Vec<Arc<VfioDomain>>> = IrqSpinMutex::new(Vec::new());
+    /// Dynamic domain ID allocator pool.
+    static VFIO_DOMAIN_IDS: IrqSpinMutex<VfioDomainIdPool> =
+        IrqSpinMutex::new(VfioDomainIdPool::new());
 
     struct VtdUnitRoute {
         segment: u16,
@@ -392,7 +508,12 @@ mod kernel {
                         Ok((backend, group_tables)) => {
                             let domains = build_vtd_domains(&backend, &groups, group_tables, mode);
                             let unit_count = backend.units.len();
-                            let aw = backend.units[0].aw.bits();
+                            let aw = backend
+                                .units
+                                .iter()
+                                .map(|u| u.aw.bits())
+                                .min()
+                                .unwrap_or(39);
                             let qi = backend.qi_enabled();
                             let ir = backend.ir_enabled();
                             let x2apic = backend.x2apic_enabled();
@@ -576,7 +697,7 @@ mod kernel {
             let (iova, table) = match (mode, slpt) {
                 (IommuMode::Strict, Some(slpt)) => {
                     let mut alloc = IovaAllocator::new(unit.aw.bits());
-                    for (start, end) in rmrr_ranges {
+                    for &(start, end) in &rmrr_ranges {
                         alloc.reserve(start, end);
                     }
                     (Some(alloc), DomainTable::Vtd(slpt))
@@ -594,6 +715,7 @@ mod kernel {
                 requester_ids: group.requester_ids.clone(),
                 ats_rids,
                 reserved_regions,
+                reserved_ranges: rmrr_ranges,
                 inner: IrqSpinMutex::new(DomainInner { iova, table }),
             });
         }
@@ -616,7 +738,7 @@ mod kernel {
             let (iova, table) = match (mode, pt) {
                 (IommuMode::Strict, Some(pt)) => {
                     let mut alloc = IovaAllocator::new(48);
-                    for (start, end) in ivmd_ranges {
+                    for &(start, end) in &ivmd_ranges {
                         alloc.reserve(start, end);
                     }
                     (Some(alloc), DomainTable::AmdVi(pt))
@@ -634,6 +756,7 @@ mod kernel {
                 requester_ids: group.requester_ids.clone(),
                 ats_rids,
                 reserved_regions,
+                reserved_ranges: ivmd_ranges,
                 inner: IrqSpinMutex::new(DomainInner { iova, table }),
             });
         }
@@ -1020,6 +1143,578 @@ mod kernel {
         }
     }
 
+    fn vfio_map_error_to_errno(err: VfioMapError) -> Errno {
+        match err {
+            VfioMapError::Unaligned | VfioMapError::Empty | VfioMapError::OutOfRange => {
+                Errno::EINVAL
+            }
+            VfioMapError::ReservedOverlap | VfioMapError::Overlap => Errno::EEXIST,
+            VfioMapError::NotFound => Errno::ENOENT,
+            VfioMapError::Quarantined => Errno::EIO,
+        }
+    }
+
+    fn alloc_vfio_domain_id(rt: &IommuRuntime, max_did: u16) -> Option<u16> {
+        let max_static = rt.domains.iter().map(|d| d.id).max().unwrap_or(0);
+        let min_id = max_static.checked_add(1)?;
+        VFIO_DOMAIN_IDS.lock().alloc(min_id, max_did)
+    }
+
+    fn free_vfio_domain_id(domain_id: u16) {
+        VFIO_DOMAIN_IDS.lock().free(domain_id);
+    }
+
+    fn destroy_domain_table(table: DomainTable) {
+        let freed = match table {
+            DomainTable::Vtd(slpt) => slpt.destroy(),
+            DomainTable::AmdVi(pt) => pt.destroy(),
+            DomainTable::Passthrough => Vec::new(),
+        };
+        for frame in freed {
+            frame::release_contiguous(frame, AllocationOrder::ZERO);
+        }
+    }
+
+    /// Return VFIO hardware capabilities summary (available even before binding).
+    pub fn vfio_info() -> Option<VfioInfo> {
+        let rt = runtime()?;
+        if rt.mode != IommuMode::Strict || rt.backend_kind == BackendKind::None {
+            return None;
+        }
+        let (aw_bits, allow_2m, allow_1g) = match &rt.units {
+            BackendUnits::IntelVtd { aw_bits, .. } => {
+                let has_domains = !rt.domains.is_empty();
+                (
+                    *aw_bits,
+                    has_domains && rt.domains.iter().all(|d| d.allow_2m),
+                    has_domains && rt.domains.iter().all(|d| d.allow_1g),
+                )
+            }
+            BackendUnits::AmdVi { .. } => (48, true, true),
+            BackendUnits::None => return None,
+        };
+        Some(VfioInfo {
+            backend: rt.backend_kind,
+            mode: rt.mode,
+            aw_bits,
+            allow_2m,
+            allow_1g,
+            ir_enabled: rt.ir_enabled,
+            ats_enabled: rt.ats_devices > 0,
+        })
+    }
+
+    /// Return all PCI member addresses belonging to `device`'s IOMMU group.
+    ///
+    /// Requires strict hardware IOMMU translation, active Interrupt Remapping,
+    /// and a translated (non-passthrough) default domain.
+    pub fn vfio_group_members(device: Address) -> Result<Vec<Address>, Errno> {
+        let rt = runtime().ok_or(Errno::ENODEV)?;
+        if rt.mode != IommuMode::Strict || rt.backend_kind == BackendKind::None || !rt.ir_enabled {
+            return Err(Errno::ENODEV);
+        }
+        let domain = rt
+            .domains
+            .iter()
+            .find(|d| d.members.contains(&device))
+            .ok_or(Errno::ENODEV)?;
+        if matches!(domain.inner.lock().table, DomainTable::Passthrough) {
+            return Err(Errno::EINVAL);
+        }
+        Ok(domain.members.clone())
+    }
+
+    /// Allocate a fresh explicit-IOVA VFIO domain and atomically rebind the
+    /// entire IOMMU group containing `device` onto it.
+    pub fn create_vfio_domain(device: Address) -> Result<VfioDomainHandle, Errno> {
+        let rt = runtime().ok_or(Errno::ENODEV)?;
+        if rt.mode != IommuMode::Strict || rt.backend_kind == BackendKind::None || !rt.ir_enabled {
+            return Err(Errno::ENODEV);
+        }
+        let default_domain = rt
+            .domains
+            .iter()
+            .find(|d| d.members.contains(&device))
+            .ok_or(Errno::ENODEV)?;
+
+        let default_root = {
+            let inner = default_domain.inner.lock();
+            match &inner.table {
+                DomainTable::Vtd(slpt) => slpt.root_phys(),
+                DomainTable::AmdVi(pt) => pt.root_phys(),
+                DomainTable::Passthrough => return Err(Errno::EINVAL),
+            }
+        };
+
+        // Drain any stale pre-bind hardware faults before constructing the domain.
+        poll_faults();
+
+        // Check group uniqueness before allocating page tables or hardware state.
+        if VFIO_DOMAINS
+            .lock()
+            .iter()
+            .any(|d| d.group_id == default_domain.id)
+        {
+            return Err(Errno::EBUSY);
+        }
+
+        let (max_did, aw_bits, mut new_table, new_root_phys) = match &rt.units {
+            BackendUnits::IntelVtd { units, .. } => {
+                let (max_did, aw, coherent, snoop) = {
+                    let u = units[default_domain.unit_index].lock();
+                    (u.max_domain_id(), u.aw(), u.coherent(), u.snoop())
+                };
+                let slpt = Slpt::new(aw, coherent, snoop).ok_or(Errno::ENOMEM)?;
+                let root = slpt.root_phys();
+                (max_did, aw.bits(), DomainTable::Vtd(slpt), root)
+            }
+            BackendUnits::AmdVi { .. } => {
+                let pt = AmdPageTable::new().ok_or(Errno::ENOMEM)?;
+                let root = pt.root_phys();
+                (u16::MAX, 48, DomainTable::AmdVi(pt), root)
+            }
+            BackendUnits::None => return Err(Errno::ENODEV),
+        };
+
+        // Identity-map firmware RMRR/IVMD unity ranges into the VFIO table while
+        // keeping them reserved in `VfioRegionTable` so firmware DMA works and
+        // userspace can never overlap or unmap them.
+        for &(res_start, res_end) in &default_domain.reserved_ranges {
+            let start = res_start & !0xfff;
+            let end = res_end.checked_next_multiple_of(4096).unwrap_or(start);
+            let pages = ((end.saturating_sub(start)) / 4096) as usize;
+            if pages == 0 {
+                continue;
+            }
+            let map_res = match &mut new_table {
+                DomainTable::Vtd(slpt) => slpt.map_pages(
+                    start,
+                    start,
+                    pages,
+                    DmaAccess::READ_WRITE,
+                    default_domain.allow_1g,
+                    default_domain.allow_2m,
+                ),
+                DomainTable::AmdVi(pt) => pt.map_pages(
+                    start,
+                    start,
+                    pages,
+                    DmaAccess::READ_WRITE,
+                    default_domain.allow_1g,
+                    default_domain.allow_2m,
+                ),
+                DomainTable::Passthrough => Ok(()),
+            };
+            if map_res.is_err() {
+                destroy_domain_table(new_table);
+                return Err(Errno::ENOMEM);
+            }
+        }
+
+        let Some(domain_id) = alloc_vfio_domain_id(rt, max_did) else {
+            destroy_domain_table(new_table);
+            return Err(Errno::ENOSPC);
+        };
+
+        let vfio_domain = Arc::new(VfioDomain {
+            domain_id,
+            group_id: default_domain.id,
+            segment: default_domain.segment,
+            unit_index: default_domain.unit_index,
+            aw_bits,
+            allow_1g: default_domain.allow_1g,
+            allow_2m: default_domain.allow_2m,
+            caching_mode: default_domain.caching_mode,
+            members: default_domain.members.clone(),
+            requester_ids: default_domain.requester_ids.clone(),
+            ats_rids: default_domain.ats_rids.clone(),
+            active: AtomicBool::new(false),
+            quarantined: AtomicBool::new(false),
+            inner: IrqSpinMutex::new(VfioDomainInner {
+                regions: VfioRegionTable::new(aw_bits, default_domain.reserved_ranges.clone()),
+                table: Some(new_table),
+            }),
+        });
+
+        // Reserve group slot in VFIO_DOMAINS (inactive until hardware rebind succeeds).
+        {
+            let mut list = VFIO_DOMAINS.lock();
+            if list.iter().any(|d| d.group_id == default_domain.id) {
+                drop(list);
+                if let Some(table) = vfio_domain.inner.lock().table.take() {
+                    destroy_domain_table(table);
+                }
+                free_vfio_domain_id(domain_id);
+                return Err(Errno::EBUSY);
+            }
+            list.push(Arc::clone(&vfio_domain));
+        }
+
+        // Rebind every Requester ID in the group from default_domain -> vfio_domain.
+        let rebind_res = match &rt.units {
+            BackendUnits::IntelVtd { units, .. } => units[default_domain.unit_index]
+                .lock()
+                .rebind_context_entries(
+                    &default_domain.requester_ids,
+                    &default_domain.ats_rids,
+                    default_domain.id,
+                    domain_id,
+                    new_root_phys,
+                ),
+            BackendUnits::AmdVi { units, .. } => units[default_domain.unit_index]
+                .lock()
+                .rebind_device_domain(
+                    &default_domain.requester_ids,
+                    &default_domain.ats_rids,
+                    default_domain.id,
+                    domain_id,
+                    new_root_phys,
+                ),
+            BackendUnits::None => Err("iommu: no backend"),
+        };
+
+        match rebind_res {
+            Ok(ats_flushed) => {
+                if ats_flushed > 0 {
+                    rt.ats_invalidations
+                        .fetch_add(ats_flushed, Ordering::Relaxed);
+                }
+                vfio_domain.active.store(true, Ordering::Release);
+                Ok(VfioDomainHandle {
+                    domain: vfio_domain,
+                })
+            }
+            Err(error) => {
+                crate::kerror!("iommu: vfio rebind failed: {}; rolling back", error);
+                let rollback_ok = match &rt.units {
+                    BackendUnits::IntelVtd { units, .. } => units[default_domain.unit_index]
+                        .lock()
+                        .rebind_context_entries(
+                            &default_domain.requester_ids,
+                            &default_domain.ats_rids,
+                            domain_id,
+                            default_domain.id,
+                            default_root,
+                        )
+                        .is_ok(),
+                    BackendUnits::AmdVi { units, .. } => units[default_domain.unit_index]
+                        .lock()
+                        .rebind_device_domain(
+                            &default_domain.requester_ids,
+                            &default_domain.ats_rids,
+                            domain_id,
+                            default_domain.id,
+                            default_root,
+                        )
+                        .is_ok(),
+                    BackendUnits::None => false,
+                };
+                VFIO_DOMAINS.lock().retain(|d| d.domain_id != domain_id);
+                if rollback_ok {
+                    if let Some(table) = vfio_domain.inner.lock().table.take() {
+                        destroy_domain_table(table);
+                    }
+                    free_vfio_domain_id(domain_id);
+                } else {
+                    // Hardware may still point at `new_root_phys`/`domain_id`:
+                    // intentionally skip `destroy_domain_table` (and DID recycle)
+                    // so page-table frames stay allocated and prevent DMA UAF.
+                    crate::kerror!(
+                        "iommu: vfio rollback failed for did={}; leaking page tables to prevent UAF",
+                        domain_id
+                    );
+                    let _ = vfio_domain.inner.lock().table.take();
+                }
+                Err(Errno::EIO)
+            }
+        }
+    }
+
+    /// Pre-validate an explicit-IOVA mapping (alignment, AW bounds, reserved
+    /// apertures, overlaps, and quarantine) BEFORE pinning user RAM pages.
+    pub fn vfio_validate_map(
+        handle: &VfioDomainHandle,
+        iova: u64,
+        user_vaddr: u64,
+        size: u64,
+        access: DmaAccess,
+    ) -> Result<(), Errno> {
+        let region = VfioRegion {
+            iova,
+            size,
+            access,
+            user_vaddr,
+        };
+        handle
+            .domain
+            .inner
+            .lock()
+            .regions
+            .validate_insert(region)
+            .map_err(vfio_map_error_to_errno)
+    }
+
+    /// Map pinned user frames at exact `iova` into `handle`'s VFIO domain.
+    pub fn vfio_map_frames(
+        handle: &VfioDomainHandle,
+        iova: u64,
+        user_vaddr: u64,
+        frames: &[PhysFrame],
+        access: DmaAccess,
+    ) -> Result<(), Errno> {
+        let rt = runtime().ok_or(Errno::ENODEV)?;
+        let pages = frames.len();
+        let size = (pages as u64).checked_mul(4096).ok_or(Errno::EINVAL)?;
+        let region = VfioRegion {
+            iova,
+            size,
+            access,
+            user_vaddr,
+        };
+
+        let mut inner = handle.domain.inner.lock();
+        inner
+            .regions
+            .validate_insert(region)
+            .map_err(vfio_map_error_to_errno)?;
+
+        let contiguous = frames
+            .windows(2)
+            .all(|pair| pair[1].0 == pair[0].0.saturating_add(4096));
+        let map_result = match inner.table.as_mut() {
+            Some(DomainTable::Vtd(slpt)) => {
+                if contiguous {
+                    slpt.map_pages(
+                        iova,
+                        frames[0].0,
+                        pages,
+                        access,
+                        handle.domain.allow_1g,
+                        handle.domain.allow_2m,
+                    )
+                } else {
+                    slpt.map_scatter(iova, frames, access)
+                }
+            }
+            Some(DomainTable::AmdVi(pt)) => {
+                if contiguous {
+                    pt.map_pages(
+                        iova,
+                        frames[0].0,
+                        pages,
+                        access,
+                        handle.domain.allow_1g,
+                        handle.domain.allow_2m,
+                    )
+                } else {
+                    pt.map_scatter(iova, frames, access)
+                }
+            }
+            _ => return Err(Errno::ENODEV),
+        };
+
+        if let Err(error) = map_result {
+            crate::kerror!("iommu: vfio_map_frames failed: {}", error);
+            return Err(Errno::ENOMEM);
+        }
+
+        if handle.domain.caching_mode
+            && let BackendUnits::IntelVtd { units, .. } = &rt.units
+            && let Err(error) = units[handle.domain.unit_index]
+                .lock()
+                .invalidate_iotlb_pages(handle.domain.domain_id, iova, pages)
+        {
+            crate::kerror!("iommu: vfio caching-mode IOTLB flush failed: {}", error);
+            handle.domain.quarantined.store(true, Ordering::Release);
+            inner.regions.record_fault(VfioFaultRecord {
+                address: iova,
+                source_id: handle.domain.requester_ids.first().copied().unwrap_or(0),
+                reason: 0xff,
+                is_write: false,
+            });
+            return Err(Errno::EIO);
+        }
+
+        inner
+            .regions
+            .insert(region)
+            .map_err(vfio_map_error_to_errno)?;
+        Ok(())
+    }
+
+    /// Unmap exact `(iova, size)` from `handle`'s VFIO domain and flush hardware
+    /// IOTLB + ATS Device-TLB BEFORE returning so callers can safely unpin frames.
+    ///
+    /// On hardware invalidation failure, quarantines the domain, leaks pruned
+    /// page-table frames, and returns `Err(EIO)` so callers keep user RAM pinned.
+    pub fn vfio_unmap_range(handle: &VfioDomainHandle, iova: u64, size: u64) -> Result<(), Errno> {
+        let rt = runtime().ok_or(Errno::ENODEV)?;
+        let freed_tables = {
+            let mut inner = handle.domain.inner.lock();
+            let removed = inner
+                .regions
+                .remove(iova, size)
+                .map_err(vfio_map_error_to_errno)?;
+            let pages = removed.pages();
+            let freed = match inner.table.as_mut() {
+                Some(DomainTable::Vtd(slpt)) => slpt.unmap_pages(iova, pages),
+                Some(DomainTable::AmdVi(pt)) => pt.unmap_pages(iova, pages),
+                _ => Vec::new(),
+            };
+
+            let mut ats_flushed = 0u64;
+            let flush_res: Result<(), &'static str> = (|| match &rt.units {
+                BackendUnits::IntelVtd { units, .. } => {
+                    let mut unit = units[handle.domain.unit_index].lock();
+                    unit.invalidate_iotlb_pages(handle.domain.domain_id, iova, pages)?;
+                    if !handle.domain.ats_rids.is_empty() {
+                        ats_flushed =
+                            unit.invalidate_dev_tlb(&handle.domain.ats_rids, iova, pages)?;
+                    }
+                    Ok(())
+                }
+                BackendUnits::AmdVi { units, .. } => {
+                    let mut unit = units[handle.domain.unit_index].lock();
+                    unit.invalidate_pages(handle.domain.domain_id, iova, pages)?;
+                    if !handle.domain.ats_rids.is_empty() {
+                        ats_flushed =
+                            unit.invalidate_dev_tlb(&handle.domain.ats_rids, iova, pages)?;
+                    }
+                    Ok(())
+                }
+                BackendUnits::None => Err("iommu: no backend"),
+            })();
+
+            if let Err(error) = flush_res {
+                crate::kerror!(
+                    "iommu: vfio_unmap_range flush failed ({}); quarantining and leaking {} table frame(s)",
+                    error,
+                    freed.len()
+                );
+                handle.domain.quarantined.store(true, Ordering::Release);
+                inner.regions.record_fault(VfioFaultRecord {
+                    address: iova,
+                    source_id: handle.domain.requester_ids.first().copied().unwrap_or(0),
+                    reason: 0xff,
+                    is_write: false,
+                });
+                // Do NOT release `freed` or let caller unpin user RAM!
+                return Err(Errno::EIO);
+            }
+
+            if ats_flushed > 0 {
+                rt.ats_invalidations
+                    .fetch_add(ats_flushed, Ordering::Relaxed);
+            }
+            freed
+        };
+
+        for frame in freed_tables {
+            frame::release_contiguous(frame, AllocationOrder::ZERO);
+        }
+        Ok(())
+    }
+
+    /// Rebind the group back to its original kernel default domain, flush all
+    /// hardware caches, destroy the VFIO page tables, and recycle its domain ID.
+    ///
+    /// Returns `true` if hardware rebind succeeded and callers may safely unpin
+    /// user DMA frames; returns `false` if hardware rebind failed (page tables
+    /// and DID are intentionally leaked to prevent DMA UAF).
+    pub fn destroy_vfio_domain(handle: VfioDomainHandle) -> bool {
+        let domain = handle.domain;
+        let domain_id = domain.domain_id;
+
+        let mut rebind_ok = false;
+        if let Some(rt) = runtime()
+            && let Some(default_domain) = rt.domains.iter().find(|d| d.id == domain.group_id)
+        {
+            let default_root = {
+                let inner = default_domain.inner.lock();
+                match &inner.table {
+                    DomainTable::Vtd(slpt) => Some(slpt.root_phys()),
+                    DomainTable::AmdVi(pt) => Some(pt.root_phys()),
+                    DomainTable::Passthrough => None,
+                }
+            };
+            if let Some(root_phys) = default_root {
+                let res = match &rt.units {
+                    BackendUnits::IntelVtd { units, .. } => {
+                        units[domain.unit_index].lock().rebind_context_entries(
+                            &domain.requester_ids,
+                            &domain.ats_rids,
+                            domain_id,
+                            default_domain.id,
+                            root_phys,
+                        )
+                    }
+                    BackendUnits::AmdVi { units, .. } => {
+                        units[domain.unit_index].lock().rebind_device_domain(
+                            &domain.requester_ids,
+                            &domain.ats_rids,
+                            domain_id,
+                            default_domain.id,
+                            root_phys,
+                        )
+                    }
+                    BackendUnits::None => Err("iommu: no backend"),
+                };
+                match res {
+                    Ok(ats_flushed) => {
+                        if ats_flushed > 0 {
+                            rt.ats_invalidations
+                                .fetch_add(ats_flushed, Ordering::Relaxed);
+                        }
+                        rebind_ok = true;
+                    }
+                    Err(error) => {
+                        crate::kerror!(
+                            "iommu: destroy_vfio_domain rebind failed for did={}: {}; leaking tables & DID",
+                            domain_id,
+                            error
+                        );
+                    }
+                }
+            }
+        }
+
+        // Remove from VFIO_DOMAINS AFTER hardware rebind completes so teardown
+        // faults stay attributed and concurrent creates cannot race with rebind.
+        domain.active.store(false, Ordering::Release);
+        VFIO_DOMAINS.lock().retain(|d| d.domain_id != domain_id);
+
+        let table = {
+            let mut inner = domain.inner.lock();
+            inner.regions.drain_all();
+            inner.table.take()
+        };
+        if rebind_ok {
+            if let Some(table) = table {
+                destroy_domain_table(table);
+            }
+            free_vfio_domain_id(domain_id);
+        } else {
+            // Intentionally skip `destroy_domain_table` and DID recycle so
+            // hardware-reachable page-table frames are never freed.
+            let _ = table;
+        }
+        rebind_ok
+    }
+
+    pub fn vfio_fault_status(handle: &VfioDomainHandle) -> VfioFaultStatus {
+        let inner = handle.domain.inner.lock();
+        VfioFaultStatus {
+            quarantined: inner.regions.is_quarantined(),
+            fault_count: inner.regions.fault_count(),
+            last_fault: inner.regions.last_fault(),
+        }
+    }
+
+    pub fn vfio_clear_quarantine(handle: &VfioDomainHandle) {
+        handle.domain.inner.lock().regions.clear_quarantine();
+        handle.domain.quarantined.store(false, Ordering::Release);
+    }
+
     pub fn backend() -> BackendKind {
         runtime().map_or(BackendKind::None, |rt| rt.backend_kind)
     }
@@ -1074,20 +1769,46 @@ mod kernel {
         let Some(rt) = runtime() else {
             return 0;
         };
-        rt.domains
+        let static_pages: usize = rt
+            .domains
             .iter()
             .map(|d| d.inner.lock().table.mapped_2m_pages())
-            .sum()
+            .sum();
+        let vfio_pages: usize = VFIO_DOMAINS
+            .lock()
+            .iter()
+            .map(|d| {
+                d.inner
+                    .lock()
+                    .table
+                    .as_ref()
+                    .map_or(0, DomainTable::mapped_2m_pages)
+            })
+            .sum();
+        static_pages + vfio_pages
     }
 
     pub fn mapped_1g_pages() -> usize {
         let Some(rt) = runtime() else {
             return 0;
         };
-        rt.domains
+        let static_pages: usize = rt
+            .domains
             .iter()
             .map(|d| d.inner.lock().table.mapped_1g_pages())
-            .sum()
+            .sum();
+        let vfio_pages: usize = VFIO_DOMAINS
+            .lock()
+            .iter()
+            .map(|d| {
+                d.inner
+                    .lock()
+                    .table
+                    .as_ref()
+                    .map_or(0, DomainTable::mapped_1g_pages)
+            })
+            .sum();
+        static_pages + vfio_pages
     }
 
     pub fn fault_count() -> u64 {
@@ -1296,6 +2017,24 @@ mod kernel {
                 }
             }
             text.push('\n');
+        }
+
+        let vfio_domains: Vec<Arc<VfioDomain>> = VFIO_DOMAINS.lock().clone();
+        let _ = writeln!(text, "vfio_domains: {}", vfio_domains.len());
+        for d in vfio_domains {
+            let (pages, quarantined, faults) = {
+                let inner = d.inner.lock();
+                (
+                    inner.regions.total_mapped_pages(),
+                    inner.regions.is_quarantined(),
+                    inner.regions.fault_count(),
+                )
+            };
+            let _ = writeln!(
+                text,
+                "vfio_domain {}: group={} pages={} quarantined={} faults={}",
+                d.domain_id, d.group_id, pages, quarantined, faults
+            );
         }
 
         let faults = recent_faults();

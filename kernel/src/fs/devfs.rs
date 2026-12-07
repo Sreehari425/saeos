@@ -37,6 +37,8 @@ enum Device {
     Display(usize),
     #[cfg(not(host_model))]
     Gpu(usize),
+    #[cfg(not(host_model))]
+    Vfio,
 }
 
 const DEVICES: [(&str, Device); 6] = [
@@ -93,7 +95,7 @@ impl Inode for DeviceNode {
             }
             Device::Urandom => crate::random::fill(buf),
             #[cfg(not(host_model))]
-            Device::Display(_) | Device::Gpu(_) => Err(Errno::EINVAL),
+            Device::Display(_) | Device::Gpu(_) | Device::Vfio => Err(Errno::EINVAL),
             Device::Console | Device::Dsp | Device::Fb(_) => Err(Errno::EINVAL),
         }
     }
@@ -130,6 +132,8 @@ impl Inode for DeviceNode {
             Device::Display(index) => crate::drivers::fb::open_native(index, self.stat()).map(Some),
             #[cfg(not(host_model))]
             Device::Gpu(index) => crate::drivers::fb::open_gpu(index, self.stat()).map(Some),
+            #[cfg(not(host_model))]
+            Device::Vfio => crate::drivers::vfio::open(self.stat(), _credentials).map(Some),
             #[cfg(host_model)]
             Device::Dsp | Device::Fb(_) => Err(Errno::ENODEV),
             _ => Ok(None),
@@ -233,7 +237,7 @@ impl DevFs {
                     Device::Null | Device::Zero => 0o666,
                     Device::Urandom => 0o444,
                     #[cfg(not(host_model))]
-                    Device::Display(_) | Device::Gpu(_) => 0o600,
+                    Device::Display(_) | Device::Gpu(_) | Device::Vfio => 0o600,
                     Device::Console | Device::Dsp | Device::Fb(_) => 0o600,
                 };
                 let permissions = Mutex::new(Permissions::root(mode));
@@ -308,6 +312,17 @@ impl DevFs {
                 ));
             }
         }
+        #[cfg(not(host_model))]
+        nodes.push((
+            "vfio".to_string(),
+            Arc::new(DeviceNode {
+                ino: (1u64 << 34) + 1,
+                fs_id,
+                device: Device::Vfio,
+                permissions: Mutex::new(Permissions::root(0o600)),
+                console: None,
+            }),
+        ));
         // Physical terminals have fixed inodes below the dynamic PTY inodes.
         for (name, ino, terminal) in [
             ("tty1", 1u64 << 33, &ttys.display),

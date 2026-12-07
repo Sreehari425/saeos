@@ -698,6 +698,8 @@ impl crate::fs::Inode for FakeDevice {
             physical: DEVICE_MEMORY + offset,
             frames: None,
             write_combining: true,
+            uncacheable: false,
+            dontfork: false,
             owner: None,
         })
     }
@@ -1270,4 +1272,71 @@ fn syscall_futex_and_tgkill_narrow_32bit_args() {
         world.call(TGKILL, &[1, 1, u32::MAX as u64]),
         errno(Errno::EINVAL)
     );
+}
+
+#[test]
+fn ioctl_record_rejects_unmapped_output_tail_before_mutating() {
+    use crate::syscall::abi::vfio as vfio_abi;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingIoctlInode {
+        stat: crate::fs::inode::Stat,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl crate::fs::inode::Inode for CountingIoctlInode {
+        fn stat(&self) -> crate::fs::inode::Stat {
+            self.stat
+        }
+        fn kind(&self) -> crate::fs::inode::InodeKind {
+            crate::fs::inode::InodeKind::CharDevice
+        }
+        fn ioctl_record(&self, _request: u64, _record: &mut [u8]) -> crate::fs::FsResult<u64> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            Ok(0)
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let world = World::new();
+    let inode = Arc::new(CountingIoctlInode {
+        stat: crate::fs::inode::Stat {
+            ino: 9999,
+            fs_id: 99,
+            kind: crate::fs::inode::InodeKind::CharDevice,
+            size: 0,
+            nlink: 1,
+            mtime_ns: 0,
+            permissions: crate::fs::credentials::Permissions::root(0o600),
+        },
+        calls: Arc::clone(&calls),
+    });
+    let fd = world
+        .files
+        .insert(crate::fs::file::OpenFile::new(
+            inode,
+            crate::fs::file::OpenFlags::READ_WRITE,
+        ))
+        .unwrap();
+
+    // Place a 120-byte BIND_DEVICE argument only 8 bytes before the end of
+    // FakeUser memory (input = 8 bytes fits, output = 120 bytes overflows!).
+    // `ioctl_record` must NOT be invoked before output-buffer writability fails.
+    let near_end = BASE + 64 * 1024 - 8;
+    assert_eq!(
+        world.call(IOCTL, &[fd as u64, vfio_abi::BIND_DEVICE, near_end]),
+        errno(Errno::EFAULT)
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+
+    // A valid in-bounds buffer reaches `ioctl_record` normally.
+    let valid = world.put(64, &[0u8; vfio_abi::BIND_DEVICE_OUT_SIZE]);
+    assert_eq!(
+        world.call(IOCTL, &[fd as u64, vfio_abi::BIND_DEVICE, valid]),
+        0
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
 }

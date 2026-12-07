@@ -84,79 +84,99 @@ fn conventional_ancestor(devices: &[PciDevice], segment: u16, bus: u8) -> Option
 
 /// Partition discovered PCI devices into per-segment IOMMU isolation groups.
 ///
+/// Any two devices in the same PCI segment that share at least one Requester ID
+/// (direct BDF, conventional bridge alias, or firmware `AliasHint`) are merged
+/// transitively via union-find so every returned group's `requester_ids` set is
+/// pairwise disjoint regardless of PCI scan order or bridge nesting depth.
+///
 /// Group IDs start at 1 (0 is reserved as invalid/unassigned).
 pub fn build_groups(devices: &[PciDevice], alias_hints: &[AliasHint]) -> Vec<IommuGroup> {
-    let mut groups: Vec<IommuGroup> = Vec::new();
-    // Track conventional bridge groups by `(segment, outermost bridge RID)`.
-    let mut bridge_group_map: Vec<(u16, u16, usize)> = Vec::new();
+    if devices.is_empty() {
+        return Vec::new();
+    }
 
+    // 1. Compute each device's initial requester-ID set (its own BDF + any
+    //    outermost conventional bridge alias + any firmware alias hints).
+    let mut per_dev_rids: Vec<Vec<u16>> = Vec::with_capacity(devices.len());
     for device in devices {
         let segment = device.address.segment;
         let req_id = device.address.requester_id();
-        // Check firmware alias hints first (e.g. AMD-Vi IVHD Alias Select/Range).
-        let firmware_alias = alias_hints
-            .iter()
-            .find(|hint| hint.segment == segment && hint.dev_id == req_id)
-            .map(|hint| hint.alias_id);
-
+        let mut rids = alloc::vec![req_id];
         if let Some((bridge_addr, secondary_bus)) =
             conventional_ancestor(devices, segment, device.address.bus)
         {
-            let bridge_rid = bridge_addr.requester_id();
+            push_unique(&mut rids, bridge_addr.requester_id());
             let secondary_rid =
                 Address::new_in_segment(segment, secondary_bus, 0, 0).requester_id();
-            let group_index = if let Some(&(_, _, idx)) = bridge_group_map
+            push_unique(&mut rids, secondary_rid);
+        }
+        for hint in alias_hints {
+            if hint.segment == segment && hint.dev_id == req_id {
+                push_unique(&mut rids, hint.alias_id);
+            }
+        }
+        per_dev_rids.push(rids);
+    }
+
+    // 2. Union-find across devices in the same segment sharing any requester ID.
+    let mut parent: Vec<usize> = (0..devices.len()).collect();
+    fn find(parent: &mut [usize], mut x: usize) -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    }
+    fn union(parent: &mut [usize], a: usize, b: usize) {
+        let ra = find(parent, a);
+        let rb = find(parent, b);
+        if ra != rb {
+            // Keep the smaller index as root for deterministic group ordering.
+            if ra < rb {
+                parent[rb] = ra;
+            } else {
+                parent[ra] = rb;
+            }
+        }
+    }
+
+    for i in 0..devices.len() {
+        let seg_i = devices[i].address.segment;
+        for j in (i + 1)..devices.len() {
+            if devices[j].address.segment != seg_i {
+                continue;
+            }
+            if per_dev_rids[i]
                 .iter()
-                .find(|&&(seg, rid, _)| seg == segment && rid == bridge_rid)
+                .any(|rid| per_dev_rids[j].contains(rid))
             {
-                idx
-            } else {
-                let idx = groups.len();
-                let id = (idx + 1) as u16;
-                groups.push(IommuGroup {
-                    id,
-                    segment,
-                    members: Vec::new(),
-                    requester_ids: Vec::new(),
-                });
-                bridge_group_map.push((segment, bridge_rid, idx));
-                idx
-            };
-            let group = &mut groups[group_index];
-            push_unique(&mut group.members, device.address);
-            push_unique(&mut group.requester_ids, req_id);
-            push_unique(&mut group.requester_ids, bridge_rid);
-            push_unique(&mut group.requester_ids, secondary_rid);
-            if let Some(alias) = firmware_alias {
-                push_unique(&mut group.requester_ids, alias);
+                union(&mut parent, i, j);
             }
-        } else if let Some(alias) = firmware_alias {
-            // Merge devices sharing the same firmware alias requester ID in the same segment.
-            if let Some(group) = groups
-                .iter_mut()
-                .find(|group| group.segment == segment && group.requester_ids.contains(&alias))
-            {
-                push_unique(&mut group.members, device.address);
-                push_unique(&mut group.requester_ids, req_id);
-            } else {
-                let id = (groups.len() + 1) as u16;
-                let mut rids = alloc::vec![req_id];
-                push_unique(&mut rids, alias);
-                groups.push(IommuGroup {
-                    id,
-                    segment,
-                    members: alloc::vec![device.address],
-                    requester_ids: rids,
-                });
-            }
+        }
+    }
+
+    // 3. Assemble groups in deterministic first-seen root order.
+    let mut groups: Vec<IommuGroup> = Vec::new();
+    let mut root_to_group: Vec<(usize, usize)> = Vec::new();
+    for (idx, device) in devices.iter().enumerate() {
+        let root = find(&mut parent, idx);
+        let group_idx = if let Some(&(_, g)) = root_to_group.iter().find(|&&(r, _)| r == root) {
+            g
         } else {
-            let id = (groups.len() + 1) as u16;
+            let g = groups.len();
             groups.push(IommuGroup {
-                id,
-                segment,
-                members: alloc::vec![device.address],
-                requester_ids: alloc::vec![req_id],
+                id: (g + 1) as u16,
+                segment: device.address.segment,
+                members: Vec::new(),
+                requester_ids: Vec::new(),
             });
+            root_to_group.push((root, g));
+            g
+        };
+        let group = &mut groups[group_idx];
+        push_unique(&mut group.members, device.address);
+        for &rid in &per_dev_rids[idx] {
+            push_unique(&mut group.requester_ids, rid);
         }
     }
 

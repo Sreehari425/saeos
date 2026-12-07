@@ -268,13 +268,18 @@ struct OwnedMapping {
 struct DevicePage {
     virtual_address: VirtAddr,
     frame: PhysFrame,
-    // Dropped only after the translation is removed (or the root is torn down).
-    _owner: Option<Arc<dyn Send + Sync>>,
+    /// When true, `fork_cow` omits this device page from the child space.
+    dontfork: bool,
+    // Dropped only after the translation is removed (or the root is torn down)
+    // and all address-space locks are released.
+    owner: Option<Arc<dyn Send + Sync>>,
 }
 
 struct AddressSpaceState {
+    /// Sorted by `virtual_address.0` for `O(log N)` binary search + fallible
+    /// `try_reserve(1)` growth.
     owned: Vec<OwnedMapping>,
-    /// Shared as-is with a forked child, retaining any backing owner.
+    /// Shared with a forked child (unless `dontfork`), retaining any backing owner.
     devices: Vec<DevicePage>,
 }
 
@@ -308,13 +313,20 @@ impl Drop for AddressSpace {
                 }
             }
         }
-        let owned = {
+        // Extract both lists under `self.state` and drop device owners AFTER
+        // releasing `self.state` so owner `Drop` impls (e.g. VFIO FLR) never
+        // execute while holding an `IrqSpinMutex`.
+        let (owned, devices) = {
             let mut state = self.state.lock();
-            core::mem::take(&mut state.owned)
+            (
+                core::mem::take(&mut state.owned),
+                core::mem::take(&mut state.devices),
+            )
         };
         for mapping in owned.iter() {
             frame::free_frame(mapping.frame);
         }
+        drop(devices);
         frame::free_frame(self.root);
     }
 }
@@ -415,10 +427,17 @@ impl AddressSpace {
         }
         self.map(virtual_address, physical_frame, flags)?;
         let mut state = self.state.lock();
-        state.owned.push(OwnedMapping {
+        let entry = OwnedMapping {
             virtual_address,
             frame: physical_frame,
-        });
+        };
+        match state
+            .owned
+            .binary_search_by_key(&virtual_address.0, |m| m.virtual_address.0)
+        {
+            Ok(idx) => state.owned[idx] = entry,
+            Err(idx) => state.owned.insert(idx, entry),
+        }
         Ok(())
     }
 
@@ -428,6 +447,7 @@ impl AddressSpace {
         virtual_address: VirtAddr,
         physical_frame: PhysFrame,
         flags: PageFlags,
+        dontfork: bool,
         owner: Option<Arc<dyn Send + Sync>>,
     ) -> Result<(), AddressSpaceError> {
         self.state
@@ -439,7 +459,8 @@ impl AddressSpace {
         self.state.lock().devices.push(DevicePage {
             virtual_address,
             frame: physical_frame,
-            _owner: owner,
+            dontfork,
+            owner,
         });
         Ok(())
     }
@@ -448,6 +469,18 @@ impl AddressSpace {
         &self,
         virtual_address: VirtAddr,
     ) -> Result<UnmappedMapping, AddressSpaceError> {
+        let (mapping, dropped_owner) = self.unmap_mapping_deferred(virtual_address)?;
+        drop(dropped_owner);
+        Ok(mapping)
+    }
+
+    /// Unmap `virtual_address` and return any removed device owner separately
+    /// so callers holding outer spinlocks (such as `OWNED`) can defer dropping
+    /// the owner until all spinlocks are released and interrupts are enabled.
+    pub fn unmap_mapping_deferred(
+        &self,
+        virtual_address: VirtAddr,
+    ) -> Result<(UnmappedMapping, Option<Arc<dyn Send + Sync>>), AddressSpaceError> {
         let (frame, entry) = {
             let _guard = self.state.lock();
             let entry = self.page_entry_inner(virtual_address)?;
@@ -455,38 +488,44 @@ impl AddressSpace {
             (frame, entry)
         };
         self.flush_if_active(virtual_address);
-        let ownership = self.remove_owned(virtual_address, frame);
-        Ok(UnmappedMapping {
-            frame,
-            ownership,
-            permissions: PageFlags(entry & !ADDRESS_MASK),
-            cache_attributes: entry & (PWT | PCD),
-        })
+        let (ownership, dropped_owner) = self.remove_owned(virtual_address, frame);
+        Ok((
+            UnmappedMapping {
+                frame,
+                ownership,
+                permissions: PageFlags(entry & !ADDRESS_MASK),
+                cache_attributes: entry & (PWT | PCD),
+            },
+            dropped_owner,
+        ))
     }
 
-    fn remove_owned(&self, virtual_address: VirtAddr, frame: PhysFrame) -> MappingOwnership {
+    fn remove_owned(
+        &self,
+        virtual_address: VirtAddr,
+        frame: PhysFrame,
+    ) -> (MappingOwnership, Option<Arc<dyn Send + Sync>>) {
         let mut state = self.state.lock();
         if let Some(index) = state
             .devices
             .iter()
             .position(|mapping| mapping.virtual_address == virtual_address)
         {
-            state.devices.swap_remove(index);
-            return MappingOwnership::Borrowed;
+            let removed = state.devices.swap_remove(index);
+            return (MappingOwnership::Borrowed, removed.owner);
         }
-        if let Some(index) = state
+        if let Ok(index) = state
             .owned
-            .iter()
-            .position(|mapping| mapping.virtual_address == virtual_address)
+            .binary_search_by_key(&virtual_address.0, |m| m.virtual_address.0)
         {
-            let mapping = state.owned.swap_remove(index);
+            let mapping = state.owned.remove(index);
             return if mapping.frame == frame {
-                MappingOwnership::Owned
+                (MappingOwnership::Owned, None)
             } else {
-                MappingOwnership::Borrowed
+                (MappingOwnership::Borrowed, None)
             };
         }
-        MappingOwnership::Borrowed
+        (MappingOwnership::Borrowed, None)
     }
 
     pub fn map_user_page(
@@ -635,7 +674,9 @@ impl AddressSpace {
     fn update_leaf_flags_no_flush(&self, slot: *mut u64, flags: u64) {
         unsafe {
             let frame = PhysFrame(*slot & ADDRESS_MASK);
-            let shared = frame::frame_refcount(frame).unwrap_or(1) > 1;
+            // Check page-table mapcount (excluding DMA pins) so `mprotect(RW)`
+            // on a singly-mapped DMA-pinned buffer keeps it writable in-place.
+            let shared = frame::frame_mapcount(frame).unwrap_or(1) > 1;
             let flags = if flags & WRITABLE != 0 && shared {
                 (flags & !WRITABLE) | COPY_ON_WRITE
             } else {
@@ -648,44 +689,78 @@ impl AddressSpace {
         }
     }
 
-    /// The child's address space for `fork`: every user page refers to the
-    /// same frame as here (one more reference each). Writable pages become
-    /// read-only + COW in both spaces, so whichever side writes first gets
-    /// its own copy (`resolve_cow`); read-only pages are simply shared.
-    /// Device pages are mapped into the child exactly as they are here:
-    /// shared memory, never copied.
-    pub fn fork_cow(&self) -> Result<AddressSpace, AddressSpaceError> {
+    /// The child's address space for `fork`: ordinary user pages are shared
+    /// copy-on-write, whereas DMA-pinned frames are eagerly copied into the
+    /// child so the parent stays writable on its pinned frame and device DMA
+    /// can never corrupt child memory. Device pages marked `dontfork` are
+    /// omitted and their page addresses are returned so the caller can remove
+    /// them from the child's VMA map.
+    pub fn fork_cow(&self) -> Result<(AddressSpace, Vec<u64>), AddressSpaceError> {
         let child = AddressSpace::new()?;
         let state = self.state.lock();
         let mut child_state = child.state.lock();
+        let mut skipped_dontfork = Vec::new();
         child_state
             .owned
             .try_reserve(state.owned.len())
             .map_err(|_| AddressSpaceError::OutOfFrames)?;
+        let inheritable_devices = state.devices.iter().filter(|d| !d.dontfork).count();
         child_state
             .devices
-            .try_reserve(state.devices.len())
+            .try_reserve(inheritable_devices)
             .map_err(|_| AddressSpaceError::OutOfFrames)?;
         let mapped = (|| {
             for mapping in &state.owned {
-                let slot = self.leaf_slot(mapping.virtual_address)?;
+                let virtual_address = mapping.virtual_address;
+                let frame = mapping.frame;
+                let slot = self.leaf_slot(virtual_address)?;
                 let entry = unsafe { *slot };
-                let mut flags = entry & !ADDRESS_MASK;
-                if flags & WRITABLE != 0 {
-                    flags = (flags & !WRITABLE) | COPY_ON_WRITE;
-                    unsafe { *slot = (entry & ADDRESS_MASK) | flags };
+                let orig_flags = entry & !ADDRESS_MASK;
+
+                if frame::frame_is_pinned(frame) {
+                    // Eagerly copy DMA-pinned frames for the child so the parent
+                    // keeps its live writable PTE on the pinned frame and device
+                    // DMA cannot mutate the child's private memory.
+                    let copy = frame::alloc_frame().ok_or(AddressSpaceError::OutOfFrames)?;
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            phys_to_virt(PhysAddr(frame.0)).0 as *const u8,
+                            phys_to_virt(PhysAddr(copy.0)).0 as *mut u8,
+                            PAGE_SIZE as usize,
+                        );
+                    }
+                    let child_flags = orig_flags & !COPY_ON_WRITE;
+                    let result =
+                        unsafe { map_page_in_root(child.root, virtual_address, copy, child_flags) };
+                    if let Err(error) = result {
+                        frame::free_frame(copy);
+                        return Err(error);
+                    }
+                    child_state.owned.push(OwnedMapping {
+                        virtual_address,
+                        frame: copy,
+                    });
+                } else {
+                    let mut flags = orig_flags;
+                    if flags & WRITABLE != 0 {
+                        flags = (flags & !WRITABLE) | COPY_ON_WRITE;
+                        unsafe { *slot = (entry & ADDRESS_MASK) | flags };
+                    }
+                    frame::frame_get(frame).map_err(|_| AddressSpaceError::OutOfFrames)?;
+                    let result =
+                        unsafe { map_page_in_root(child.root, virtual_address, frame, flags) };
+                    if let Err(error) = result {
+                        frame::free_frame(frame);
+                        return Err(error);
+                    }
+                    child_state.owned.push(*mapping);
                 }
-                frame::frame_get(mapping.frame).map_err(|_| AddressSpaceError::OutOfFrames)?;
-                let result = unsafe {
-                    map_page_in_root(child.root, mapping.virtual_address, mapping.frame, flags)
-                };
-                if let Err(error) = result {
-                    frame::free_frame(mapping.frame);
-                    return Err(error);
-                }
-                child_state.owned.push(*mapping);
             }
             for mapping in &state.devices {
+                if mapping.dontfork {
+                    skipped_dontfork.push(mapping.virtual_address.0);
+                    continue;
+                }
                 let entry = unsafe { *self.leaf_slot(mapping.virtual_address)? };
                 unsafe {
                     map_page_in_root(
@@ -707,11 +782,11 @@ impl AddressSpace {
             crate::arch::x86_64::tlb::shootdown_all(mask);
         }
         mapped?;
-        Ok(child)
+        Ok((child, skipped_dontfork))
     }
 
     /// Handle a write fault on a COW page: copy it (or, if this space is
-    /// now its only user, just make it writable again).
+    /// now its only mapping, just make it writable again).
     pub fn resolve_cow(&self, virtual_address: VirtAddr) -> CowResolution {
         let page = VirtAddr(virtual_address.0 & !(PAGE_SIZE - 1));
         let mut state = self.state.lock();
@@ -724,7 +799,7 @@ impl AddressSpace {
         }
         let old = PhysFrame(entry & ADDRESS_MASK);
         let flags = (entry & !ADDRESS_MASK & !COPY_ON_WRITE) | WRITABLE;
-        let freed_old = if frame::frame_refcount(old).unwrap_or(1) <= 1 {
+        let freed_old = if frame::frame_mapcount(old).unwrap_or(1) <= 1 {
             unsafe { *slot = old.0 | flags };
             None
         } else {
@@ -739,12 +814,11 @@ impl AddressSpace {
                 );
                 *slot = copy.0 | flags;
             }
-            if let Some(mapping) = state
+            if let Ok(idx) = state
                 .owned
-                .iter_mut()
-                .find(|mapping| mapping.virtual_address == page)
+                .binary_search_by_key(&page.0, |m| m.virtual_address.0)
             {
-                mapping.frame = copy;
+                state.owned[idx].frame = copy;
             }
             Some(old)
         };
@@ -754,6 +828,48 @@ impl AddressSpace {
             frame::free_frame(old_frame);
         }
         CowResolution::Resolved
+    }
+
+    /// Pin a single page-aligned owned user RAM page for DMA, resolving
+    /// copy-on-write first if `writable` is requested, and atomically
+    /// incrementing both its reference count and DMA pin count under
+    /// `self.state.lock()`.
+    pub fn pin_owned_page(
+        &self,
+        virtual_address: VirtAddr,
+        writable: bool,
+    ) -> Result<PhysFrame, crate::fs::Errno> {
+        use crate::fs::Errno;
+
+        if virtual_address.0 & (PAGE_SIZE - 1) != 0 {
+            return Err(Errno::EINVAL);
+        }
+        if writable {
+            match self.resolve_cow(virtual_address) {
+                CowResolution::Resolved | CowResolution::NotCow => {}
+                CowResolution::OutOfMemory => return Err(Errno::ENOMEM),
+            }
+        }
+        let state = self.state.lock();
+        let entry = self
+            .page_entry_inner(virtual_address)
+            .map_err(|_| Errno::EFAULT)?;
+        if entry & USER == 0 {
+            return Err(Errno::EFAULT);
+        }
+        if writable && (entry & WRITABLE == 0 || entry & COPY_ON_WRITE != 0) {
+            return Err(Errno::EACCES);
+        }
+        let frame = PhysFrame(entry & ADDRESS_MASK);
+        let is_owned = state
+            .owned
+            .binary_search_by_key(&virtual_address.0, |m| m.virtual_address.0)
+            .is_ok_and(|idx| state.owned[idx].frame == frame);
+        if !is_owned {
+            return Err(Errno::EINVAL);
+        }
+        frame::frame_pin(frame).map_err(|_| Errno::ENOMEM)?;
+        Ok(frame)
     }
 
     pub fn query(&self, virtual_address: VirtAddr) -> Result<u64, AddressSpaceError> {

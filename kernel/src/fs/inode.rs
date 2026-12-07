@@ -23,6 +23,11 @@ pub struct DeviceMapping {
     /// `PhysFrame(physical + i * PAGE_SIZE)`.
     pub frames: Option<Vec<u64>>,
     pub write_combining: bool,
+    /// Strong uncacheable (`PCD=1, PWT=1`) for non-prefetchable PCI MMIO BARs.
+    pub uncacheable: bool,
+    /// If true, forked children do not inherit this device mapping (used for
+    /// `/dev/vfio` BAR MMIO mappings).
+    pub dontfork: bool,
     /// Keeps reclaimable backing alive while the page tables reference it.
     pub owner: Option<Arc<dyn Send + Sync>>,
 }

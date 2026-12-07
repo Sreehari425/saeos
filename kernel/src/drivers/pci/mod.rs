@@ -22,12 +22,130 @@ pub mod msi;
 pub mod msix;
 pub mod scan;
 
+/// True if `device` is a regular PCI endpoint assignable to `/dev/vfio`.
+/// Rejects bridges (header type 1 / class `0x06`: host, ISA, PCI-to-PCI) and
+/// IOMMU system peripherals (`class 0x08, subclass 0x06`).
+pub fn is_vfio_assignable(device: &device::PciDevice) -> bool {
+    if device.is_bridge() {
+        return false;
+    }
+    if device.class == 0x06 {
+        return false;
+    }
+    if device.class == 0x08 && device.subclass == 0x06 {
+        return false;
+    }
+    true
+}
+
+/// Clear Bus Master, Memory, and I/O decoding, mask legacy `INTx#`, and disable
+/// MSI / MSI-X enable bits on `device` through `config`.
+pub fn disable_device_on(config: &dyn config::ConfigSpace, device: &device::PciDevice) {
+    let address = device.address;
+    if let Some(msi_off) = device.has_capability(config::CAPABILITY_MSI) {
+        let cap = msi::MsiCapability::read(config, address, msi_off);
+        msi::disable(config, address, &cap);
+    }
+    if let Some(msix_off) = device.has_capability(config::CAPABILITY_MSIX) {
+        let cap = msix::MsixCapability::read(config, address, msix_off);
+        msix::set_control(config, address, &cap, false, true);
+    }
+    let mut cmd = config.read16(address, config::COMMAND);
+    cmd &= !(config::COMMAND_BUS_MASTER | config::COMMAND_MEMORY | config::COMMAND_IO);
+    cmd |= config::COMMAND_INTX_DISABLE;
+    config.write16(address, config::COMMAND, cmd);
+    let _ = config.read16(address, config::COMMAND);
+}
+
+/// Quiesce `device` and run PCIe Function Level Reset (FLR) per PCIe Base Spec
+/// §6.6.2 through `config`, returning `true` if hardware FLR ran.
+///
+/// - Never disables or clobbers PCI-to-PCI bridges (`device.is_bridge()`).
+/// - Guards `pcie_cap` offset against `u8` overflow (`pcie_cap <= 0xf4`).
+/// - Saves/restores Type-0 BARs (`BAR0..BAR5`), `PCIE_DEV_CTL`, and PCIe ATS
+///   Control Enable so IOMMU `ats_rids` stay synchronized with hardware.
+pub fn reset_device_flr_on(
+    config: &dyn config::ConfigSpace,
+    device: &device::PciDevice,
+    mut sleep_ms: impl FnMut(u64),
+) -> bool {
+    if device.is_bridge() {
+        return false;
+    }
+    disable_device_on(config, device);
+    let address = device.address;
+    let Some(pcie_cap) = device.has_capability(config::CAPABILITY_PCIE) else {
+        return false;
+    };
+    let Some(dev_cap_off) = pcie_cap.checked_add(config::PCIE_DEV_CAP) else {
+        return false;
+    };
+    let Some(dev_ctl_off) = pcie_cap.checked_add(config::PCIE_DEV_CTL) else {
+        return false;
+    };
+    let Some(dev_sts_off) = pcie_cap.checked_add(config::PCIE_DEV_STS) else {
+        return false;
+    };
+    if pcie_cap > 0xf4 {
+        return false;
+    }
+
+    let dev_cap = config.read32(address, dev_cap_off);
+    if (dev_cap & config::PCIE_DEV_CAP_FLR) == 0 {
+        return false;
+    }
+
+    // Wait up to 100 ms for in-flight PCIe transactions to drain prior to FLR.
+    for _ in 0..100 {
+        if config.read16(address, dev_sts_off) & config::PCIE_DEV_STS_TRANS_PENDING == 0 {
+            break;
+        }
+        sleep_ms(1);
+    }
+
+    // Save Type-0 BARs, PCIe Device Control, and ATS Control Enable across FLR.
+    let mut saved_bars = [0u32; 6];
+    for (i, slot) in saved_bars.iter_mut().enumerate() {
+        *slot = config.read32(address, config::BAR0 + (i as u8) * 4);
+    }
+    let saved_dev_ctl = config.read16(address, dev_ctl_off) & !config::PCIE_DEV_CTL_INITIATE_FLR;
+    let saved_ats =
+        ats::AtsCapability::find(config, address).filter(|cap| cap.is_enabled(config, address));
+
+    config.write16(
+        address,
+        dev_ctl_off,
+        saved_dev_ctl | config::PCIE_DEV_CTL_INITIATE_FLR,
+    );
+
+    // PCIe Base Spec §6.6.2 requires at least 100 ms before touching config space.
+    sleep_ms(100);
+    for _ in 0..100 {
+        let vendor = config.read16(address, config::VENDOR_ID);
+        let pending = config.read16(address, dev_sts_off) & config::PCIE_DEV_STS_TRANS_PENDING;
+        if vendor != config::NO_DEVICE && pending == 0 {
+            break;
+        }
+        sleep_ms(1);
+    }
+
+    for (i, &val) in saved_bars.iter().enumerate() {
+        config.write32(address, config::BAR0 + (i as u8) * 4, val);
+    }
+    config.write16(address, dev_ctl_off, saved_dev_ctl);
+    if let Some(ats_cap) = saved_ats {
+        let _ = ats::set_enabled(config, address, &ats_cap, true, 0);
+    }
+    disable_device_on(config, device);
+    true
+}
+
 #[cfg(not(host_model))]
 mod kernel {
     use super::ats::{self, AtsCapability};
     use super::config::{
-        Address, CAPABILITY_MSI, CAPABILITY_MSIX, COMMAND, COMMAND_BUS_MASTER, COMMAND_IO,
-        COMMAND_MEMORY, ConfigSpace, EcamConfig,
+        Address, CAPABILITY_MSI, CAPABILITY_MSIX, COMMAND, COMMAND_BUS_MASTER,
+        COMMAND_INTX_DISABLE, COMMAND_IO, COMMAND_MEMORY, ConfigSpace, EcamConfig,
     };
     use super::device::{Bar, PciDevice};
     use super::mcfg;
@@ -38,8 +156,15 @@ mod kernel {
     use alloc::vec::Vec;
     use core::fmt::Write;
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum PciOwner {
+        Kernel(&'static str),
+        Vfio(u64),
+    }
+
     static CONFIG: EcamConfig = EcamConfig::new();
     static DEVICES: SpinMutex<Vec<PciDevice>> = SpinMutex::new(Vec::new());
+    static CLAIMED: SpinMutex<Vec<(Address, PciOwner)>> = SpinMutex::new(Vec::new());
 
     /// Parse ACPI `MCFG` (if present) so PCI configuration space uses
     /// multi-segment ECAM MMIO with automatic port `0xCF8`/`0xCFC` fallback.
@@ -162,8 +287,15 @@ mod kernel {
             match driver {
                 Some(driver) => {
                     crate::kinfo!("{} -> {}", line, driver.name);
-                    if let Err(error) = (driver.probe)(device) {
-                        crate::kerror!("pci: {} {}: {}", device.address, driver.name, error);
+                    match (driver.probe)(device) {
+                        Ok(()) => {
+                            CLAIMED
+                                .lock()
+                                .push((device.address, PciOwner::Kernel(driver.name)));
+                        }
+                        Err(error) => {
+                            crate::kerror!("pci: {} {}: {}", device.address, driver.name, error);
+                        }
                     }
                 }
                 None => crate::kinfo!("{} (no driver)", line),
@@ -195,6 +327,71 @@ mod kernel {
 
     pub fn by_class(class: u8, subclass: u8) -> Option<PciDevice> {
         find(|device| device.class == class && device.subclass == subclass)
+    }
+
+    pub fn by_address(address: Address) -> Option<PciDevice> {
+        find(|device| device.address == address)
+    }
+
+    /// Record that a built-in kernel subsystem (e.g. `amd-vi`) owns `address`
+    /// so `/dev/vfio` refuses to bind or reset it.
+    pub fn claim_kernel_device(address: Address, driver: &'static str) {
+        let mut claimed = CLAIMED.lock();
+        if !claimed.iter().any(|(a, _)| *a == address) {
+            claimed.push((address, PciOwner::Kernel(driver)));
+        }
+    }
+
+    /// Atomically claim every PCI function in `members` for VFIO session
+    /// `session_id`, failing with `EBUSY` if any member is already owned by a
+    /// kernel driver or another VFIO session.
+    pub fn claim_group_for_vfio(
+        members: &[Address],
+        session_id: u64,
+    ) -> Result<(), crate::fs::Errno> {
+        let mut claimed = CLAIMED.lock();
+        for &addr in members {
+            if claimed.iter().any(|(a, _)| *a == addr) {
+                return Err(crate::fs::Errno::EBUSY);
+            }
+        }
+        for &addr in members {
+            claimed.push((addr, PciOwner::Vfio(session_id)));
+        }
+        Ok(())
+    }
+
+    /// Release all PCI functions previously claimed by VFIO session `session_id`.
+    pub fn release_group_from_vfio(members: &[Address], session_id: u64) {
+        let mut claimed = CLAIMED.lock();
+        claimed.retain(|&(addr, owner)| {
+            !(members.contains(&addr) && owner == PciOwner::Vfio(session_id))
+        });
+    }
+
+    /// Clear Bus Master, Memory, and I/O decoding, mask legacy INTx#, and
+    /// disable MSI / MSI-X so a PCI function cannot initiate further DMA or
+    /// interrupts.
+    pub fn disable_device(address: Address) {
+        if let Some(device) = by_address(address) {
+            super::disable_device_on(&CONFIG, &device);
+        } else {
+            let mut cmd = CONFIG.read16(address, COMMAND);
+            cmd &= !(COMMAND_BUS_MASTER | COMMAND_MEMORY | COMMAND_IO);
+            cmd |= COMMAND_INTX_DISABLE;
+            CONFIG.write16(address, COMMAND, cmd);
+            let _ = CONFIG.read16(address, COMMAND);
+        }
+    }
+
+    /// Quiesce a PCI endpoint and execute PCIe Function Level Reset (FLR) if
+    /// supported by its PCIe capability. Skips PCI-to-PCI bridges. Returns
+    /// `true` if hardware FLR ran.
+    pub fn reset_device_flr(address: Address) -> bool {
+        let Some(device) = by_address(address) else {
+            return false;
+        };
+        super::reset_device_flr_on(&CONFIG, &device, crate::scheduler::sleep_ms)
     }
 
     /// Which decoders to turn on.
@@ -316,15 +513,24 @@ mod kernel {
         }
     }
 
-    impl Drop for Msi {
-        fn drop(&mut self) {
-            // Off first: a vector or IRTE freed while the device can still send
-            // it would land on its next owner.
+    impl Msi {
+        /// Disable device MSI and release its IRTE while keeping the IDT vector
+        /// reserved until `Drop`. Lets callers disarm per-vector handler slots
+        /// before `vectors::free` can recycle the vector to another owner.
+        pub fn quiesce(&mut self) {
             msi::disable(&CONFIG, self.address, &self.capability);
             #[cfg(feature = "iommu")]
             if let Some(handle) = self.ir_handle.take() {
                 crate::arch::x86_64::iommu::free_irte(handle);
             }
+        }
+    }
+
+    impl Drop for Msi {
+        fn drop(&mut self) {
+            // Off first: a vector or IRTE freed while the device can still send
+            // it would land on its next owner.
+            self.quiesce();
             vectors::free(self.vector);
         }
     }
@@ -337,7 +543,7 @@ mod kernel {
         owner: &'static str,
         handler: vectors::Handler,
     ) -> Result<Msi, MsiError> {
-        enable_msi_inner(device, owner, handler, 0, true)
+        enable_msi_inner(device, owner, handler, 0, true, |_| {})
     }
 
     /// Like [`enable_msi`], targeting online logical CPU `cpu_index`.
@@ -347,7 +553,19 @@ mod kernel {
         handler: vectors::Handler,
         cpu_index: usize,
     ) -> Result<Msi, MsiError> {
-        enable_msi_inner(device, owner, handler, cpu_index, true)
+        enable_msi_inner(device, owner, handler, cpu_index, true, |_| {})
+    }
+
+    /// Like [`enable_msi_on_cpu`], invoking `before_program(vector)` after the
+    /// IDT vector is allocated and BEFORE MSI is enabled on the PCI device.
+    pub fn enable_msi_on_cpu_with_setup(
+        device: &PciDevice,
+        owner: &'static str,
+        handler: vectors::Handler,
+        cpu_index: usize,
+        before_program: impl FnOnce(u8),
+    ) -> Result<Msi, MsiError> {
+        enable_msi_inner(device, owner, handler, cpu_index, true, before_program)
     }
 
     /// Same as [`enable_msi`], but always programs a direct physical-format MSI
@@ -357,7 +575,7 @@ mod kernel {
         owner: &'static str,
         handler: vectors::Handler,
     ) -> Result<Msi, MsiError> {
-        enable_msi_inner(device, owner, handler, 0, false)
+        enable_msi_inner(device, owner, handler, 0, false, |_| {})
     }
 
     fn enable_msi_inner(
@@ -366,6 +584,7 @@ mod kernel {
         handler: vectors::Handler,
         cpu_index: usize,
         allow_remap: bool,
+        before_program: impl FnOnce(u8),
     ) -> Result<Msi, MsiError> {
         let offset = device
             .has_capability(CAPABILITY_MSI)
@@ -375,6 +594,7 @@ mod kernel {
         let capability = MsiCapability::read(&CONFIG, device.address, offset);
         let vector = vectors::allocate(owner, handler).ok_or(MsiError::NoFreeVector)?;
         vectors::set_target_cpu(vector, cpu_index);
+        before_program(vector);
 
         #[cfg(feature = "iommu")]
         let ir_handle = if allow_remap {

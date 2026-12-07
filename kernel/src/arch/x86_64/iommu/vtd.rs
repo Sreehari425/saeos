@@ -136,6 +136,26 @@ impl Slpt {
         self.mapped_1g_pages
     }
 
+    /// Recursively collect every page-table frame owned by this SLPT (including
+    /// its root) for release outside all IOMMU locks.
+    pub fn destroy(self) -> Vec<PhysFrame> {
+        fn walk(table_phys: u64, level: usize, out: &mut Vec<PhysFrame>) {
+            if level > 0 {
+                let entries = Slpt::table_ptr(table_phys);
+                for idx in 0..512 {
+                    let entry = unsafe { read_volatile(entries.add(idx)) };
+                    if entry.is_present() && !entry.is_superpage() {
+                        walk(entry.phys(), level - 1, out);
+                    }
+                }
+            }
+            out.push(PhysFrame(table_phys));
+        }
+        let mut freed = Vec::new();
+        walk(self.root.0, self.aw.levels() - 1, &mut freed);
+        freed
+    }
+
     fn table_ptr(frame_phys: u64) -> *mut SlptEntry {
         phys_to_virt(PhysAddr(frame_phys)).0 as *mut SlptEntry
     }
@@ -194,10 +214,10 @@ impl Slpt {
                         Ok(next) => next,
                         Err(err) => {
                             if done > 0 {
-                                let freed = self.unmap_pages(iova, done);
-                                for frame in freed {
-                                    frame::release_contiguous(frame, AllocationOrder::ZERO);
-                                }
+                                // Clear partial leaf PTEs without freeing intermediate
+                                // directory frames (avoids paging-structure cache UAF
+                                // before an IOTLB flush).
+                                let _ = self.unmap_pages_inner(iova, done, false);
                             }
                             return Err(err);
                         }
@@ -229,10 +249,10 @@ impl Slpt {
                         Ok(next) => next,
                         Err(err) => {
                             if done > 0 {
-                                let freed = self.unmap_pages(iova, done);
-                                for frame in freed {
-                                    frame::release_contiguous(frame, AllocationOrder::ZERO);
-                                }
+                                // Clear partial leaf PTEs without freeing intermediate
+                                // directory frames (avoids paging-structure cache UAF
+                                // before an IOTLB flush).
+                                let _ = self.unmap_pages_inner(iova, done, false);
                             }
                             return Err(err);
                         }
@@ -259,10 +279,7 @@ impl Slpt {
                     Ok(next) => next,
                     Err(err) => {
                         if done > 0 {
-                            let freed = self.unmap_pages(iova, done);
-                            for frame in freed {
-                                frame::release_contiguous(frame, AllocationOrder::ZERO);
-                            }
+                            let _ = self.unmap_pages_inner(iova, done, false);
                         }
                         return Err(err);
                     }
@@ -302,10 +319,7 @@ impl Slpt {
                     Ok(next) => next,
                     Err(err) => {
                         if index > 0 {
-                            let freed = self.unmap_pages(iova, index);
-                            for pt in freed {
-                                frame::release_contiguous(pt, AllocationOrder::ZERO);
-                            }
+                            let _ = self.unmap_pages_inner(iova, index, false);
                         }
                         return Err(err);
                     }
@@ -330,6 +344,10 @@ impl Slpt {
     /// 4 KiB leaves), pruning any now-empty intermediate page tables. Returns
     /// freed page-table frames to release **after** IOTLB invalidation completes.
     pub fn unmap_pages(&mut self, iova: u64, pages: usize) -> Vec<PhysFrame> {
+        self.unmap_pages_inner(iova, pages, true)
+    }
+
+    fn unmap_pages_inner(&mut self, iova: u64, pages: usize, prune: bool) -> Vec<PhysFrame> {
         let top_level = self.aw.levels() - 1;
         let mut freed_tables = Vec::new();
         let mut done = 0usize;
@@ -396,17 +414,20 @@ impl Slpt {
                 }
             };
 
-            // Prune empty non-root page tables upward.
-            for level in prune_start..top_level {
-                let child_phys = path[level].0;
-                if !Self::table_is_empty(child_phys) {
-                    break;
+            // Prune empty non-root page tables upward (skipped on OOM rollback
+            // so intermediate frames are never freed before an IOTLB flush).
+            if prune {
+                for level in prune_start..top_level {
+                    let child_phys = path[level].0;
+                    if !Self::table_is_empty(child_phys) {
+                        break;
+                    }
+                    let (parent_phys, parent_idx) = path[level + 1];
+                    let parent_slot = unsafe { Self::table_ptr(parent_phys).add(parent_idx) };
+                    unsafe { write_volatile(parent_slot, SlptEntry::EMPTY) };
+                    flush_if_needed(self.coherent, parent_slot as usize, 8);
+                    freed_tables.push(PhysFrame(child_phys));
                 }
-                let (parent_phys, parent_idx) = path[level + 1];
-                let parent_slot = unsafe { Self::table_ptr(parent_phys).add(parent_idx) };
-                unsafe { write_volatile(parent_slot, SlptEntry::EMPTY) };
-                flush_if_needed(self.coherent, parent_slot as usize, 8);
-                freed_tables.push(PhysFrame(child_phys));
             }
         }
 
@@ -619,6 +640,25 @@ impl VtdUnit {
 
     pub fn irte_count(&self) -> usize {
         self.ir.as_ref().map_or(0, |ir| ir.allocated)
+    }
+
+    pub fn aw(&self) -> AddressWidth {
+        self.aw
+    }
+
+    pub fn coherent(&self) -> bool {
+        self.caps.coherent()
+    }
+
+    pub fn snoop(&self) -> bool {
+        self.caps.snoop_control()
+    }
+
+    pub fn max_domain_id(&self) -> u16 {
+        self.caps
+            .max_domains()
+            .saturating_sub(1)
+            .min(u32::from(u16::MAX)) as u16
     }
 
     fn flush_write_buffers(&self) {
@@ -992,7 +1032,12 @@ impl VtdUnit {
             segment: self.segment,
         };
         // Drain/clear any pre-existing fault records and overflow status.
-        drain_unit_faults(info);
+        let mut init_batch = [None; FAULT_DRAIN_BATCH];
+        let mut init_len = 0usize;
+        drain_unit_faults(info, &mut init_batch, &mut init_len);
+        for event in init_batch[..init_len].iter().flatten() {
+            let _ = record_fault(*event);
+        }
         {
             let mut table = FAULT_UNITS.lock();
             if table.count < MAX_FAULT_UNITS {
@@ -1023,10 +1068,10 @@ impl VtdUnit {
     }
 
     pub fn invalidate_context_global(&mut self) -> Result<(), &'static str> {
+        self.flush_write_buffers();
         if self.qi.is_some() {
             return self.submit_qi(&[QiDescriptor::context_global()]);
         }
-        self.flush_write_buffers();
         write64(self.mmio_base, reg::CCMD, ccmd::global_invalidate());
         for _ in 0..MAX_WAIT_ITERS {
             if read64(self.mmio_base, reg::CCMD) & ccmd::ICC == 0 {
@@ -1038,10 +1083,10 @@ impl VtdUnit {
     }
 
     pub fn invalidate_iotlb_global(&mut self) -> Result<(), &'static str> {
+        self.flush_write_buffers();
         if self.qi.is_some() {
             return self.submit_qi(&[QiDescriptor::iotlb_global()]);
         }
-        self.flush_write_buffers();
         let iotlb_reg = self.caps.iotlb_reg_offset() + 0x08;
         write64(self.mmio_base, iotlb_reg, iotlb::global_invalidate());
         for _ in 0..MAX_WAIT_ITERS {
@@ -1054,10 +1099,10 @@ impl VtdUnit {
     }
 
     pub fn invalidate_iotlb_domain(&mut self, domain_id: u16) -> Result<(), &'static str> {
+        self.flush_write_buffers();
         if self.qi.is_some() {
             return self.submit_qi(&[QiDescriptor::iotlb_domain(domain_id)]);
         }
-        self.flush_write_buffers();
         let iotlb_reg = self.caps.iotlb_reg_offset() + 0x08;
         write64(
             self.mmio_base,
@@ -1219,13 +1264,58 @@ impl VtdUnit {
         let ctx_slot =
             unsafe { (phys_to_virt(PhysAddr(ctx_frame.0)).0 as *mut ContextEntry).add(devfn) };
         unsafe {
-            // Write high (AW, DID) before low (Present bit).
-            write_volatile(&raw mut (*ctx_slot).high, entry.high);
-            fence(Ordering::SeqCst);
-            write_volatile(&raw mut (*ctx_slot).low, entry.low);
+            if entry.is_present() {
+                // Present install: write high (AW, DID) before low (Present bit).
+                write_volatile(&raw mut (*ctx_slot).high, entry.high);
+                fence(Ordering::SeqCst);
+                write_volatile(&raw mut (*ctx_slot).low, entry.low);
+            } else {
+                // Present -> Not-Present clear (VT-d §6.5.3.1): clear low (P=0)
+                // before zeroing high so hardware never sees P=1 with DID=0.
+                write_volatile(&raw mut (*ctx_slot).low, entry.low);
+                fence(Ordering::SeqCst);
+                write_volatile(&raw mut (*ctx_slot).high, entry.high);
+            }
         }
         flush_if_needed(self.caps.coherent(), ctx_slot as usize, 16);
         Ok(())
+    }
+
+    /// Atomically rebind every Requester ID in `rids` from `old_domain_id` to
+    /// `(new_domain_id, new_slpt_phys)` per Intel VT-d §6.5.3.1 (clear ->
+    /// flush context/IOTLB/dev-TLB -> install new context -> Caching-Mode flush).
+    /// Returns the number of ATS Device-TLB invalidations issued.
+    pub fn rebind_context_entries(
+        &mut self,
+        rids: &[u16],
+        ats_rids: &[(u16, u8)],
+        old_domain_id: u16,
+        new_domain_id: u16,
+        new_slpt_phys: u64,
+    ) -> Result<u64, &'static str> {
+        for &rid in rids {
+            self.set_context_entry(rid, ContextEntry::default())?;
+        }
+        self.invalidate_context_global()?;
+        self.invalidate_iotlb_domain(old_domain_id)?;
+        let ats_flushed = if !ats_rids.is_empty() {
+            self.invalidate_dev_tlb(ats_rids, 0, usize::MAX)?
+        } else {
+            0
+        };
+        for &rid in rids {
+            let entry = if ats_rids.iter().any(|&(r, _)| r == rid) {
+                ContextEntry::translated_ats(new_slpt_phys, new_domain_id, self.aw)
+            } else {
+                ContextEntry::translated(new_slpt_phys, new_domain_id, self.aw)
+            };
+            self.set_context_entry(rid, entry)?;
+        }
+        if self.caps.caching_mode() {
+            self.invalidate_context_global()?;
+            self.invalidate_iotlb_domain(new_domain_id)?;
+        }
+        Ok(ats_flushed)
     }
 }
 
@@ -1309,9 +1399,18 @@ fn resolve_special_scopes(
     out
 }
 
-fn drain_unit_faults(unit: FaultUnitInfo) {
+const FAULT_DRAIN_BATCH: usize = 32;
+
+fn drain_unit_faults(
+    unit: FaultUnitInfo,
+    out: &mut [Option<FaultEvent>; FAULT_DRAIN_BATCH],
+    len: &mut usize,
+) {
     let fsts = read32(unit.mmio_base, reg::FSTS);
     for slot in 0..unit.nfr {
+        if *len >= FAULT_DRAIN_BATCH {
+            break;
+        }
         let offset = unit.fro + (slot as u64) * 16;
         let high = read64(unit.mmio_base, offset + 8);
         if high & (1 << 63) == 0 {
@@ -1321,16 +1420,17 @@ fn drain_unit_faults(unit: FaultUnitInfo) {
         // Write 1 to bit 63 of high word to clear the Fault bit (`F`).
         write64(unit.mmio_base, offset + 8, 1 << 63);
         if let Some(record) = VtdFaultRecord::decode(low, high) {
-            let event = FaultEvent {
+            out[*len] = Some(FaultEvent {
                 unit: unit.unit_index,
                 segment: unit.segment,
                 source_id: record.source_id,
                 address: record.fault_info,
                 is_write: record.is_write,
+                device_scoped: true,
                 reason: record.reason,
                 reason_str: VtdFaultRecord::reason_str(record.reason),
-            };
-            record_fault(event);
+            });
+            *len += 1;
         }
     }
     if fsts & fault::FSTS_PFO != 0 {
@@ -1342,13 +1442,27 @@ fn vtd_fault_irq(_vector: u8) {
     poll_faults();
 }
 
-/// Drain pending faults across all registered VT-d units.
+/// Drain pending faults across all registered VT-d units, releasing
+/// `FAULT_UNITS` before recording events or waking `IO_WAIT`.
 pub fn poll_faults() {
-    let units = FAULT_UNITS.lock();
-    for slot in 0..units.count {
-        if let Some(info) = units.units[slot] {
-            drain_unit_faults(info);
+    let mut batch = [None; FAULT_DRAIN_BATCH];
+    let mut len = 0usize;
+    {
+        let units = FAULT_UNITS.lock();
+        for slot in 0..units.count {
+            if let Some(info) = units.units[slot] {
+                drain_unit_faults(info, &mut batch, &mut len);
+            }
         }
+    }
+    let mut wake_vfio = false;
+    for event in batch[..len].iter().flatten() {
+        if record_fault(*event) {
+            wake_vfio = true;
+        }
+    }
+    if wake_vfio {
+        crate::scheduler::wake_io();
     }
 }
 

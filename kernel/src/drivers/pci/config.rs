@@ -163,6 +163,14 @@ pub const CAPABILITY_MSI: u8 = 0x05;
 pub const CAPABILITY_PCIE: u8 = 0x10;
 pub const CAPABILITY_MSIX: u8 = 0x11;
 
+/// PCIe Capability (`CAPABILITY_PCIE`) offsets and Function Level Reset bits.
+pub const PCIE_DEV_CAP: u8 = 0x04;
+pub const PCIE_DEV_CTL: u8 = 0x08;
+pub const PCIE_DEV_STS: u8 = 0x0a;
+pub const PCIE_DEV_CAP_FLR: u32 = 1 << 28;
+pub const PCIE_DEV_CTL_INITIATE_FLR: u16 = 1 << 15;
+pub const PCIE_DEV_STS_TRANS_PENDING: u16 = 1 << 5;
+
 /// A vendor ID read from an empty slot.
 pub const NO_DEVICE: u16 = 0xffff;
 
@@ -316,6 +324,28 @@ mod port {
                 return;
             }
             self.port.write32(address, offset, value);
+        }
+
+        fn write16(&self, address: Address, offset: u8, value: u16) {
+            if (offset & 1) == 0
+                && let Some(bus_virt) = self.bus_virt_base(address.segment, address.bus)
+            {
+                // Native 16-bit MMIO write avoids clearing adjacent RW1C status
+                // bits (e.g. STATUS at 0x06 or PCIE_DEV_STS at cap+0x0a).
+                // `in_bus_offset` aligns down to 4 bytes, so add `offset & 2`.
+                let off = super::super::mcfg::McfgSegment::in_bus_offset(
+                    address.device,
+                    address.function,
+                    u16::from(offset),
+                ) + u64::from(offset & 2);
+                unsafe { core::ptr::write_volatile((bus_virt + off) as *mut u16, value) };
+                return;
+            }
+            let aligned = offset & !3;
+            let shift = (offset & 2) * 8;
+            let old = self.read32(address, aligned);
+            let new = (old & !(0xffff << shift)) | (u32::from(value) << shift);
+            self.write32(address, aligned, new);
         }
 
         fn read32_ext(&self, address: Address, offset: u16) -> Option<u32> {

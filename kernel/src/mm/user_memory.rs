@@ -14,9 +14,15 @@
 use crate::fs::{Errno, inode::DeviceMapping};
 use crate::mm::address_space::{self, OwnedSpace};
 use crate::mm::paging::{AddressSpace, MappingOwnership, PageFlags};
-use crate::mm::vma::{BrkChange, PAGE_SIZE, Protection, Span};
-use crate::mm::{VirtAddr, frame};
+use crate::mm::uaccess::check_range;
+use crate::mm::vma::{BrkChange, PAGE_SIZE, Protection, RegionKind, Span};
+use crate::mm::{PhysFrame, VirtAddr, frame};
 use crate::task::AddressSpaceId;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+
+/// Maximum pages pinned by a single `pin_user_pages` call (256 MiB).
+pub const MAX_PIN_PAGES: usize = 65_536;
 
 fn page_flags(protection: Protection) -> PageFlags {
     if protection.execute {
@@ -32,20 +38,29 @@ fn pages(span: &Span) -> impl Iterator<Item = u64> + Clone {
     (span.start..span.end).step_by(PAGE_SIZE as usize)
 }
 
-/// Unmap every mapped page of `span` and drop the frames it owned.
-fn unmap_span(space: &AddressSpace, span: &Span) {
+/// Unmap every mapped page of `span`, release owned RAM frames, and collect any
+/// removed device-mapping owners so callers can drop them AFTER releasing the
+/// `OWNED` and `AddressSpace.state` `IrqSpinMutex`es.
+fn unmap_span(space: &AddressSpace, span: &Span, dropped: &mut Vec<Arc<dyn Send + Sync>>) {
     for page in pages(span) {
-        if let Ok(mapping) = space.unmap_mapping(VirtAddr(page))
-            && mapping.ownership == MappingOwnership::Owned
-        {
-            frame::free_frame(mapping.frame);
+        if let Ok((mapping, owner)) = space.unmap_mapping_deferred(VirtAddr(page)) {
+            if mapping.ownership == MappingOwnership::Owned {
+                frame::free_frame(mapping.frame);
+            }
+            if let Some(owner) = owner {
+                dropped.push(owner);
+            }
         }
     }
 }
 
 /// Back `span` with zeroed frames. On failure, the pages it did map are
 /// unmapped again.
-fn map_span(space: &mut AddressSpace, span: &Span) -> Result<(), Errno> {
+fn map_span(
+    space: &mut AddressSpace,
+    span: &Span,
+    dropped: &mut Vec<Arc<dyn Send + Sync>>,
+) -> Result<(), Errno> {
     for page in pages(span) {
         let mapped = frame::alloc_frame_zeroed()
             .ok_or(Errno::ENOMEM)
@@ -74,6 +89,7 @@ fn map_span(space: &mut AddressSpace, span: &Span) -> Result<(), Errno> {
                     end: page + PAGE_SIZE,
                     protection: span.protection,
                 },
+                dropped,
             );
             return Err(error);
         }
@@ -90,7 +106,8 @@ fn with_space<R>(
 
 /// `brk`: returns the new break, or the unchanged one if it cannot move.
 pub fn brk(id: AddressSpaceId, address: u64) -> u64 {
-    with_space(id, |owned| {
+    let mut dropped = Vec::new();
+    let result = with_space(id, |owned| {
         let current = owned.map.brk();
         if address == 0 {
             return Ok(current);
@@ -101,9 +118,9 @@ pub fn brk(id: AddressSpaceId, address: u64) -> u64 {
         };
         match change {
             BrkChange::Unchanged => {}
-            BrkChange::Unmap(span) => unmap_span(&owned.space, &span),
+            BrkChange::Unmap(span) => unmap_span(&owned.space, &span, &mut dropped),
             BrkChange::Map(span) => {
-                if map_span(&mut owned.space, &span).is_err() {
+                if map_span(&mut owned.space, &span, &mut dropped).is_err() {
                     owned.map = saved;
                     return Ok(current);
                 }
@@ -111,7 +128,9 @@ pub fn brk(id: AddressSpaceId, address: u64) -> u64 {
         }
         Ok(owned.map.brk())
     })
-    .unwrap_or(0)
+    .unwrap_or(0);
+    drop(dropped);
+    result
 }
 
 pub fn mmap(
@@ -121,13 +140,14 @@ pub fn mmap(
     protection: Protection,
     fixed: bool,
 ) -> Result<u64, Errno> {
-    with_space(id, |owned| {
+    let mut dropped = Vec::new();
+    let result = with_space(id, |owned| {
         let saved = owned.map.clone();
         let change = owned.map.mmap(hint, length, protection, fixed)?;
         for span in &change.replaced {
-            unmap_span(&owned.space, span);
+            unmap_span(&owned.space, span, &mut dropped);
         }
-        if let Err(error) = map_span(&mut owned.space, &change.new) {
+        if let Err(error) = map_span(&mut owned.space, &change.new, &mut dropped) {
             // The replaced pages are gone either way (as on Linux, a failed
             // MAP_FIXED leaves a hole); the map must say so.
             owned.map = saved;
@@ -135,7 +155,9 @@ pub fn mmap(
             return Err(error);
         }
         Ok(change.address)
-    })
+    });
+    drop(dropped);
+    result
 }
 
 /// Device memory at `physical` (page-aligned) into the process.
@@ -148,17 +170,25 @@ pub fn mmap_device(
     fixed: bool,
 ) -> Result<u64, Errno> {
     let physical = mapping.physical;
-    with_space(id, |owned| {
+    let mut dropped = Vec::new();
+    let result = with_space(id, |owned| {
         let saved = owned.map.clone();
         let change = owned
             .map
             .mmap_device(hint, length, protection, physical, fixed)?;
         for span in &change.replaced {
-            unmap_span(&owned.space, span);
+            unmap_span(&owned.space, span, &mut dropped);
         }
-        // PWT selects write-combining through PAT_LAYOUT (as
-        // PageFlags::FRAMEBUFFER does for the kernel).
-        let flags = page_flags(protection).with_cache(mapping.write_combining, false);
+        // Under `PAT_LAYOUT`:
+        // - `(PWT=1, PCD=1)` = PAT index 3 = Strong Uncacheable (`UC`, matches `PageFlags::MMIO`)
+        // - `(PWT=1, PCD=0)` = PAT index 1 = Write-Combining (`WC`)
+        // - `(PWT=0, PCD=0)` = PAT index 0 = Write-Back (`WB`)
+        let (pwt, pcd) = if mapping.uncacheable {
+            (true, true)
+        } else {
+            (mapping.write_combining, false)
+        };
+        let flags = page_flags(protection).with_cache(pwt, pcd);
         let mut mapped = change.new.start;
         let mut result = Ok(());
         for (page_idx, page) in pages(&change.new).enumerate() {
@@ -175,7 +205,13 @@ pub fn mmap_device(
             let frame = crate::mm::PhysFrame(frame_addr);
             if owned
                 .space
-                .map_device(VirtAddr(page), frame, flags, mapping.owner.clone())
+                .map_device(
+                    VirtAddr(page),
+                    frame,
+                    flags,
+                    mapping.dontfork,
+                    mapping.owner.clone(),
+                )
                 .is_err()
             {
                 result = Err(Errno::ENOMEM);
@@ -197,22 +233,28 @@ pub fn mmap_device(
                     end: mapped,
                     protection,
                 },
+                &mut dropped,
             );
             owned.map = saved;
             owned.map.remove(change.new.start, change.new.end);
             return Err(error);
         }
         Ok(change.address)
-    })
+    });
+    drop(dropped);
+    result
 }
 
 pub fn munmap(id: AddressSpaceId, start: u64, length: u64) -> Result<(), Errno> {
-    with_space(id, |owned| {
+    let mut dropped = Vec::new();
+    let result = with_space(id, |owned| {
         for span in owned.map.munmap(start, length)? {
-            unmap_span(&owned.space, &span);
+            unmap_span(&owned.space, &span, &mut dropped);
         }
         Ok(())
-    })
+    });
+    drop(dropped);
+    result
 }
 
 pub fn mprotect(
@@ -233,5 +275,80 @@ pub fn mprotect(
             return Err(Errno::ENOMEM);
         }
         Ok(())
+    })
+}
+
+/// Physical RAM frames pinned via [`pin_user_pages`]. Each frame holds an
+/// independent reference count (`frame::frame_get`), released on drop.
+pub struct PinnedPages {
+    frames: Vec<PhysFrame>,
+}
+
+impl PinnedPages {
+    pub fn frames(&self) -> &[PhysFrame] {
+        &self.frames
+    }
+
+    pub fn len(&self) -> usize {
+        self.frames.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.frames.is_empty()
+    }
+}
+
+impl Drop for PinnedPages {
+    fn drop(&mut self) {
+        for frame in self.frames.drain(..) {
+            frame::frame_unpin(frame);
+        }
+    }
+}
+
+/// Pin `pages` contiguous user virtual pages starting at page-aligned
+/// `user_vaddr` in `id`, resolving copy-on-write if `writable` is true.
+///
+/// Rejects unmapped pages, `PROT_NONE`, non-writable regions (when `writable`
+/// is true), borrowed device MMIO regions, and requests above `MAX_PIN_PAGES`.
+/// On error mid-way, any frames already pinned are unpinned cleanly.
+pub fn pin_user_pages(
+    id: AddressSpaceId,
+    user_vaddr: u64,
+    pages: usize,
+    writable: bool,
+) -> Result<PinnedPages, Errno> {
+    if pages == 0 || pages > MAX_PIN_PAGES || (user_vaddr & (PAGE_SIZE - 1)) != 0 {
+        return Err(Errno::EINVAL);
+    }
+    let length = (pages as u64).checked_mul(PAGE_SIZE).ok_or(Errno::EINVAL)?;
+    let length_usize = usize::try_from(length).map_err(|_| Errno::EINVAL)?;
+    check_range(user_vaddr, length_usize)?;
+
+    let mut frames = Vec::new();
+    frames.try_reserve_exact(pages).map_err(|_| Errno::ENOMEM)?;
+
+    with_space(id, |owned| {
+        for idx in 0..pages {
+            let page = user_vaddr + (idx as u64) * PAGE_SIZE;
+            let region = owned.map.region_at(page).ok_or(Errno::EFAULT)?;
+            if matches!(region.kind, RegionKind::Device { .. }) {
+                return Err(Errno::EINVAL);
+            }
+            if !region.protection.read {
+                return Err(Errno::EACCES);
+            }
+            if writable && !region.protection.write {
+                return Err(Errno::EACCES);
+            }
+        }
+
+        let mut pinned = PinnedPages { frames };
+        for idx in 0..pages {
+            let page = user_vaddr + (idx as u64) * PAGE_SIZE;
+            let frame = owned.space.pin_owned_page(VirtAddr(page), writable)?;
+            pinned.frames.push(frame);
+        }
+        Ok(pinned)
     })
 }

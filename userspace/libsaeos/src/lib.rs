@@ -46,6 +46,7 @@ pub mod time;
 mod tls;
 pub mod tls_layout;
 pub mod tty;
+pub mod vfio;
 
 // The raw layer stays at the root for programs written against it.
 pub use raw::*;

@@ -39,7 +39,10 @@ run inside QEMU. The current codebase includes:
   PCI MSI/MSI-X, IOAPIC, and MSI-capable HPETs with source-ID validation and
   live SMP IRQ affinity retargeting), PCIe ATS (Device-TLB) support &
   invalidation, 2 MiB and 1 GiB huge I/O pages, scatter-gather DMA & framebuffer
-  `mmap`, fault reporting, `saeos.iommu=` / `saeos.iommu.intremap=` /
+  `mmap`, fault reporting, VFIO-lite userspace PCI passthrough (`/dev/vfio`,
+  explicit-IOVA `GPA -> HPA` domains, whole-group dynamic rebinding, PCIe FLR,
+  CoW-safe `pin_user_pages`, uncacheable BAR `mmap`, remapped MSI delivery, and
+  DMA fault quarantine), `saeos.iommu=` / `saeos.iommu.intremap=` /
   `saeos.iommu.ats=` / `saeos.x2apic=` policy control, `/proc/iommu`, and
   per-CPU `/proc/interrupts`
 - QEMU E1000 Ethernet, DHCPv4, UDP sockets, DNS lookup, and userspace `ping`

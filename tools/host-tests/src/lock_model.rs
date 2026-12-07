@@ -9,27 +9,35 @@ use std::thread;
 /// `kernel/src/mm/mod.rs`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Rank {
+    /// `/dev/vfio` container state lock (never held across `sleep_ms` / FLR,
+    /// and never entered while holding `AddressSpace` or `OWNED`).
+    VfioState = 0,
     /// `WaitQueue` mutex: taken before `SCHEDULER` in `wait_event`/`wake_*`.
-    WaitQueue = 0,
+    WaitQueue = 1,
     /// `SCHEDULER` / `PROCESSES`: may be held across heap growth, so memory
     /// management must never take them.
-    Scheduler = 1,
-    /// `AddressSpace.state`.
-    AddressSpace = 2,
+    Scheduler = 2,
+    /// `AddressSpace.state` / `OWNED`.
+    AddressSpace = 3,
+    /// `VFIO_DOMAINS` registry lock (outer to per-domain `VfioDomain.inner`).
+    VfioDomains = 4,
     /// Per-domain IOMMU lock (`IovaAllocator` + `SLPT`/`AmdPageTable`): may
     /// allocate page-table frames and grow `IovaAllocator` `Vec`s, and takes
     /// `IommuUnit` for IOTLB / Device-TLB flushes.
-    IommuDomain = 3,
+    IommuDomain = 5,
     /// The small-object heap.
-    Heap = 4,
+    Heap = 6,
     /// `KERNEL_MAP_LOCK`, serializing the shared kernel page tables.
-    KernelMap = 5,
-    PhysicalAllocator = 6,
+    KernelMap = 7,
+    PhysicalAllocator = 8,
     /// Page-heap and stack-arena bitmaps: leaves, released before mapping.
-    Arena = 7,
+    Arena = 9,
     /// Per-unit IOMMU hardware lock (QI / Command Ring, IRT, MMIO): strict
     /// allocation-free leaf lock.
-    IommuUnit = 8,
+    IommuUnit = 10,
+    /// `FAULT_UNITS` / `EVENT_UNITS`: strict leaf lock released before
+    /// `record_fault` / `VFIO_DOMAINS` / `WaitQueue`.
+    FaultUnits = 11,
 }
 
 #[derive(Default)]
@@ -89,6 +97,11 @@ fn kernel_lock_paths_follow_the_documented_order() {
         &[IommuDomain, Heap],
         &[IommuDomain, PhysicalAllocator],
         &[IommuDomain, IommuUnit],
+        // VFIO dma_map: VfioState -> AddressSpace (pin_user_pages) / VfioState -> IommuDomain -> IommuUnit.
+        &[VfioState, AddressSpace, PhysicalAllocator],
+        &[VfioState, IommuDomain, IommuUnit],
+        // IOMMU fault recording (after releasing FaultUnits): VfioDomains -> IommuDomain.
+        &[VfioDomains, IommuDomain],
     ] {
         assert!(path_allowed(&model, path), "{path:?} must be allowed");
     }
@@ -106,6 +119,11 @@ fn kernel_lock_paths_follow_the_documented_order() {
         &[IommuUnit, Heap],
         &[IommuUnit, PhysicalAllocator],
         &[PhysicalAllocator, IommuDomain],
+        // VFIO munmap deferred-drop invariant: AddressSpace must never enter VfioState.
+        &[AddressSpace, VfioState],
+        // Fault unit list is a strict leaf: must never enter WaitQueue or VfioDomains while held.
+        &[FaultUnits, WaitQueue],
+        &[FaultUnits, VfioDomains],
     ] {
         assert!(!path_allowed(&model, path), "{path:?} must be rejected");
     }

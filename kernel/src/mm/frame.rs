@@ -12,7 +12,7 @@ use crate::boot::boot_info::{PhysicalMemoryKind, PhysicalMemoryMap};
 use crate::mm::buddy::{self, BuddyLists, FrameStore, FreeNode, ReleaseError, State, Zone};
 use crate::mm::holds::{HoldId, HoldTable};
 use crate::sync::IrqSpinMutex;
-use core::sync::atomic::{AtomicPtr, AtomicU16, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 
 pub use crate::mm::buddy::MAX_ORDER;
 
@@ -566,18 +566,30 @@ pub(crate) fn alloc_frame_below(maximum: PhysAddr) -> Option<PhysFrame> {
         .ok()
 }
 
-/// Drop one reference to `frame`; the last reference returns it to the
+pub use crate::mm::refcount::PackedFrameCount;
+
+/// Drop one non-pin reference to `frame`; the last reference returns it to the
 /// allocator. A rejected release means another owner still believes it holds
 /// this frame, so continuing would corrupt memory far from the cause.
 pub fn free_frame(frame: PhysFrame) {
     if let Some(count) = refcount_slot(frame) {
-        match count.fetch_sub(1, Ordering::AcqRel) {
-            0 => panic!(
-                "free_frame({:#x}): frame holds no reference (double free or never allocated)",
-                frame.0
-            ),
-            1 => {}
-            _ => return,
+        let mut release = false;
+        let updated = count.try_update(Ordering::AcqRel, Ordering::Acquire, |raw| {
+            let (next, is_last) = PackedFrameCount::try_put(raw)?;
+            release = is_last;
+            Some(next)
+        });
+        if updated.is_err() {
+            let raw = count.load(Ordering::Acquire);
+            panic!(
+                "free_frame({:#x}): invalid release (refcount={}, pin_count={})",
+                frame.0,
+                PackedFrameCount::refcount(raw),
+                PackedFrameCount::pin_count(raw),
+            );
+        }
+        if !release {
+            return;
         }
     }
     poison(frame, 1);
@@ -586,21 +598,77 @@ pub fn free_frame(frame: PhysFrame) {
     }
 }
 
-/// Take an additional reference to an allocated frame (for shared or
-/// copy-on-write mappings). The caller must already hold a reference.
+/// Take an additional page-table/kernel reference to an allocated frame (for
+/// shared or copy-on-write mappings). The caller must already hold a reference.
 pub fn frame_get(frame: PhysFrame) -> Result<(), FrameError> {
     let count = refcount_slot(frame).ok_or(FrameError::NotShareable)?;
     count
-        .try_update(Ordering::AcqRel, Ordering::Acquire, |value| {
-            (value != 0 && value != u16::MAX).then(|| value + 1)
-        })
+        .try_update(
+            Ordering::AcqRel,
+            Ordering::Acquire,
+            PackedFrameCount::try_get,
+        )
         .map(|_| ())
         .map_err(|_| FrameError::NotShareable)
 }
 
-/// Current reference count of `frame`, once reference counting is active.
+/// Pin an allocated frame for hardware DMA (`refcount += 1`, `pin_count += 1`).
+pub fn frame_pin(frame: PhysFrame) -> Result<(), FrameError> {
+    let count = refcount_slot(frame).ok_or(FrameError::NotShareable)?;
+    count
+        .try_update(
+            Ordering::AcqRel,
+            Ordering::Acquire,
+            PackedFrameCount::try_pin,
+        )
+        .map(|_| ())
+        .map_err(|_| FrameError::NotShareable)
+}
+
+/// Release one DMA pin on `frame` (`refcount -= 1`, `pin_count -= 1`), freeing
+/// the frame if that was the final reference.
+pub fn frame_unpin(frame: PhysFrame) {
+    if let Some(count) = refcount_slot(frame) {
+        let mut release = false;
+        let updated = count.try_update(Ordering::AcqRel, Ordering::Acquire, |raw| {
+            let (next, is_last) = PackedFrameCount::try_unpin(raw)?;
+            release = is_last;
+            Some(next)
+        });
+        if updated.is_err() {
+            let raw = count.load(Ordering::Acquire);
+            panic!(
+                "frame_unpin({:#x}): invalid unpin (refcount={}, pin_count={})",
+                frame.0,
+                PackedFrameCount::refcount(raw),
+                PackedFrameCount::pin_count(raw),
+            );
+        }
+        if !release {
+            return;
+        }
+    }
+    poison(frame, 1);
+    if let Err(error) = ALLOCATOR.lock().release(frame, AllocationOrder::ZERO) {
+        panic!("frame_unpin({:#x}): {:?}", frame.0, error);
+    }
+}
+
+/// Current total reference count of `frame` (mappings + DMA pins).
 pub fn frame_refcount(frame: PhysFrame) -> Option<u16> {
-    refcount_slot(frame).map(|count| count.load(Ordering::Acquire))
+    refcount_slot(frame).map(|count| PackedFrameCount::refcount(count.load(Ordering::Acquire)))
+}
+
+/// Current non-pin mapping reference count (`refcount - pin_count`) used by
+/// copy-on-write and `mprotect` sharing checks.
+pub fn frame_mapcount(frame: PhysFrame) -> Option<u16> {
+    refcount_slot(frame).map(|count| PackedFrameCount::mapcount(count.load(Ordering::Acquire)))
+}
+
+/// True if `frame` currently has one or more active DMA pins.
+pub fn frame_is_pinned(frame: PhysFrame) -> bool {
+    refcount_slot(frame)
+        .is_some_and(|count| PackedFrameCount::pin_count(count.load(Ordering::Acquire)) > 0)
 }
 
 pub fn alloc_contiguous(
@@ -715,12 +783,12 @@ pub fn stats() -> AllocatorStats {
     result
 }
 
-/// Dense per-frame reference counts, reached through the direct map. Null
-/// until `activate_metadata` allocates them.
-static REFCOUNTS: AtomicPtr<AtomicU16> = AtomicPtr::new(core::ptr::null_mut());
+/// Dense per-frame packed `(refcount, pin_count)` table, reached through the
+/// direct map. Null until `activate_metadata` allocates it.
+static REFCOUNTS: AtomicPtr<AtomicU32> = AtomicPtr::new(core::ptr::null_mut());
 static REFCOUNT_FRAMES: AtomicUsize = AtomicUsize::new(0);
 
-fn refcount_slot(frame: PhysFrame) -> Option<&'static AtomicU16> {
+fn refcount_slot(frame: PhysFrame) -> Option<&'static AtomicU32> {
     let base = REFCOUNTS.load(Ordering::Acquire);
     let index = usize::try_from(frame.0 / PAGE_SIZE).ok()?;
     if base.is_null() || index >= REFCOUNT_FRAMES.load(Ordering::Acquire) {
@@ -730,9 +798,10 @@ fn refcount_slot(frame: PhysFrame) -> Option<&'static AtomicU16> {
 }
 
 fn set_refcounts(first: usize, count: usize, value: u16) {
+    let packed = PackedFrameCount::pack(value, 0);
     for index in first..first + count {
         if let Some(slot) = refcount_slot(PhysFrame(index as u64 * PAGE_SIZE)) {
-            slot.store(value, Ordering::Release);
+            slot.store(packed, Ordering::Release);
         }
     }
 }
@@ -741,7 +810,7 @@ fn set_refcounts(first: usize, count: usize, value: u16) {
 /// frame allocated so far one reference.
 fn init_refcounts(allocator: &mut Allocator) {
     let frames = allocator.metadata.frame_count;
-    let bytes = (frames * core::mem::size_of::<AtomicU16>()) as u64;
+    let bytes = (frames * core::mem::size_of::<AtomicU32>()) as u64;
     let pages = bytes.div_ceil(PAGE_SIZE);
     let order = pages.next_power_of_two().trailing_zeros() as usize;
     let Ok(block) = allocator.allocate(AllocationOrder(order), 0, u64::MAX) else {
@@ -758,10 +827,13 @@ fn init_refcounts(allocator: &mut Allocator) {
             .release(PhysFrame(block.0 + page * PAGE_SIZE), AllocationOrder::ZERO)
             .expect("returning unused reference-count pages");
     }
-    let base = crate::mm::paging::phys_to_virt(PhysAddr(block.0)).0 as *mut AtomicU16;
+    let base = crate::mm::paging::phys_to_virt(PhysAddr(block.0)).0 as *mut AtomicU32;
     for index in 0..frames {
         let value = u16::from(allocator.state(index) == State::Allocated);
-        unsafe { base.add(index).write(AtomicU16::new(value)) };
+        unsafe {
+            base.add(index)
+                .write(AtomicU32::new(PackedFrameCount::pack(value, 0)))
+        };
     }
     REFCOUNT_FRAMES.store(frames, Ordering::Release);
     REFCOUNTS.store(base, Ordering::Release);

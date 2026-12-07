@@ -114,6 +114,26 @@ impl AmdPageTable {
         self.mapped_1g_pages
     }
 
+    /// Recursively collect every page-table frame owned by this AMD-Vi page
+    /// table (including its root) for release outside all IOMMU locks.
+    pub fn destroy(self) -> Vec<PhysFrame> {
+        fn walk(table_phys: u64, level: usize, out: &mut Vec<PhysFrame>) {
+            if level > 0 {
+                let entries = AmdPageTable::table_ptr(table_phys);
+                for idx in 0..512 {
+                    let entry = unsafe { read_volatile(entries.add(idx)) };
+                    if entry.is_present() && entry.next_level() != 0 {
+                        walk(entry.phys(), level - 1, out);
+                    }
+                }
+            }
+            out.push(PhysFrame(table_phys));
+        }
+        let mut freed = Vec::new();
+        walk(self.root.0, (Self::LEVELS as usize) - 1, &mut freed);
+        freed
+    }
+
     fn table_ptr(frame_phys: u64) -> *mut AmdPte {
         phys_to_virt(PhysAddr(frame_phys)).0 as *mut AmdPte
     }
@@ -170,10 +190,7 @@ impl AmdPageTable {
                         Ok(next) => next,
                         Err(err) => {
                             if done > 0 {
-                                let freed = self.unmap_pages(iova, done);
-                                for frame in freed {
-                                    frame::release_contiguous(frame, AllocationOrder::ZERO);
-                                }
+                                let _ = self.unmap_pages_inner(iova, done, false);
                             }
                             return Err(err);
                         }
@@ -204,10 +221,7 @@ impl AmdPageTable {
                         Ok(next) => next,
                         Err(err) => {
                             if done > 0 {
-                                let freed = self.unmap_pages(iova, done);
-                                for frame in freed {
-                                    frame::release_contiguous(frame, AllocationOrder::ZERO);
-                                }
+                                let _ = self.unmap_pages_inner(iova, done, false);
                             }
                             return Err(err);
                         }
@@ -233,10 +247,7 @@ impl AmdPageTable {
                     Ok(next) => next,
                     Err(err) => {
                         if done > 0 {
-                            let freed = self.unmap_pages(iova, done);
-                            for frame in freed {
-                                frame::release_contiguous(frame, AllocationOrder::ZERO);
-                            }
+                            let _ = self.unmap_pages_inner(iova, done, false);
                         }
                         return Err(err);
                     }
@@ -275,10 +286,7 @@ impl AmdPageTable {
                     Ok(next) => next,
                     Err(err) => {
                         if index > 0 {
-                            let freed = self.unmap_pages(iova, index);
-                            for pt in freed {
-                                frame::release_contiguous(pt, AllocationOrder::ZERO);
-                            }
+                            let _ = self.unmap_pages_inner(iova, index, false);
                         }
                         return Err(err);
                     }
@@ -302,6 +310,10 @@ impl AmdPageTable {
     /// 4 KiB leaves), pruning empty intermediate tables. Returns freed
     /// page-table frames to release after IOTLB flush.
     pub fn unmap_pages(&mut self, iova: u64, pages: usize) -> Vec<PhysFrame> {
+        self.unmap_pages_inner(iova, pages, true)
+    }
+
+    fn unmap_pages_inner(&mut self, iova: u64, pages: usize, prune: bool) -> Vec<PhysFrame> {
         let top_level = (Self::LEVELS as usize) - 1;
         let mut freed_tables = Vec::new();
         let mut done = 0usize;
@@ -365,15 +377,17 @@ impl AmdPageTable {
                 }
             };
 
-            for level in prune_start..top_level {
-                let child_phys = path[level].0;
-                if !Self::table_is_empty(child_phys) {
-                    break;
+            if prune {
+                for level in prune_start..top_level {
+                    let child_phys = path[level].0;
+                    if !Self::table_is_empty(child_phys) {
+                        break;
+                    }
+                    let (parent_phys, parent_idx) = path[level + 1];
+                    let parent_slot = unsafe { Self::table_ptr(parent_phys).add(parent_idx) };
+                    unsafe { write_volatile(parent_slot, AmdPte::EMPTY) };
+                    freed_tables.push(PhysFrame(child_phys));
                 }
-                let (parent_phys, parent_idx) = path[level + 1];
-                let parent_slot = unsafe { Self::table_ptr(parent_phys).add(parent_idx) };
-                unsafe { write_volatile(parent_slot, AmdPte::EMPTY) };
-                freed_tables.push(PhysFrame(child_phys));
             }
         }
 
@@ -1118,6 +1132,86 @@ impl AmdViUnit {
         self.submit_and_wait(&cmds[..pages])
     }
 
+    /// Clear DMA translation bits (`TV | IR | IW`) on `dev_id`'s DTE while
+    /// keeping `V = 1` and `words[2]` (Interrupt Remapping Table) intact so
+    /// live hardware never observes a torn DTE pairing `new_domain_id` with
+    /// `old_root_phys`.
+    fn clear_dte_translation(&mut self, dev_id: u16) -> Result<(), &'static str> {
+        let idx = dev_id as usize;
+        if idx >= self.dev_table_entries {
+            return Err("amdvi: DeviceID exceeds allocated device table");
+        }
+        let slot = unsafe {
+            (phys_to_virt(PhysAddr(self.dev_table.0)).0 as *mut DeviceTableEntry).add(idx)
+        };
+        unsafe {
+            let cur_w0 = read_volatile(&raw const (*slot).words[0]);
+            let cleared =
+                cur_w0 & !(DeviceTableEntry::TV | DeviceTableEntry::IR | DeviceTableEntry::IW);
+            write_volatile(&raw mut (*slot).words[0], cleared);
+        }
+        fence(Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn invalidate_devtab_entries_chunked(&mut self, rids: &[u16]) -> Result<(), &'static str> {
+        let mut cmds = [AmdCommand::default(); 16];
+        for chunk in rids.chunks(cmds.len()) {
+            for (slot, &rid) in cmds[..chunk.len()].iter_mut().zip(chunk.iter()) {
+                *slot = AmdCommand::invalidate_devtab_entry(rid);
+            }
+            self.submit_and_wait(&cmds[..chunk.len()])?;
+        }
+        Ok(())
+    }
+
+    /// Rebind every Device ID in `rids` from `old_domain_id` to
+    /// `(new_domain_id, new_root_phys)`, preserving any existing Interrupt
+    /// Remapping Table configuration on each DTE, with zero heap allocations
+    /// under the leaf `UnitLock`. Returns the number of ATS Device-TLB
+    /// invalidations issued.
+    pub fn rebind_device_domain(
+        &mut self,
+        rids: &[u16],
+        ats_rids: &[(u16, u8)],
+        old_domain_id: u16,
+        new_domain_id: u16,
+        new_root_phys: u64,
+    ) -> Result<u64, &'static str> {
+        // 1. Disable DMA translation on all group RIDs (keeping V=1 and IRT)
+        //    and wait for DTE cache invalidation before flushing old domain.
+        for &rid in rids {
+            self.clear_dte_translation(rid)?;
+        }
+        self.invalidate_devtab_entries_chunked(rids)?;
+        self.submit_and_wait(&[AmdCommand::invalidate_domain_pages(old_domain_id)])?;
+        let ats_flushed = if !ats_rids.is_empty() {
+            self.invalidate_dev_tlb(ats_rids, 0, usize::MAX)?
+        } else {
+            0
+        };
+
+        // 2. Install new DTEs (preserving per-group IRT) and flush DTE + new domain.
+        for &rid in rids {
+            let mut dte =
+                DeviceTableEntry::translated(new_root_phys, new_domain_id, AmdPageTable::LEVELS);
+            if ats_rids.iter().any(|&(r, _)| r == rid) {
+                dte = dte.with_iotlb();
+            }
+            if let Some((_, irt)) = self
+                .group_irts
+                .iter()
+                .find(|(group_rids, _)| group_rids.contains(&rid))
+            {
+                dte = dte.with_interrupt_table(irt.phys(), irt.len_power());
+            }
+            self.set_dte(rid, dte)?;
+        }
+        self.invalidate_devtab_entries_chunked(rids)?;
+        self.submit_and_wait(&[AmdCommand::invalidate_domain_pages(new_domain_id)])?;
+        Ok(ats_flushed)
+    }
+
     /// Issue `INVALIDATE_IOTLB_PAGES` (Device-TLB / PCIe ATS) commands for every
     /// `(device_id, max_pend)` endpoint in `ats_rids`. Stack-allocated (zero heap).
     pub fn invalidate_dev_tlb(
@@ -1161,12 +1255,18 @@ impl AmdViUnit {
     }
 }
 
-fn drain_unit_events(unit: EventUnitInfo) {
+const EVENT_DRAIN_BATCH: usize = 32;
+
+fn drain_unit_events(
+    unit: EventUnitInfo,
+    out: &mut [Option<FaultEvent>; EVENT_DRAIN_BATCH],
+    len: &mut usize,
+) {
     let mut head = read64(unit.mmio_base, reg::EVT_LOG_HEAD) & (RING_BYTES - 1);
     let tail = read64(unit.mmio_base, reg::EVT_LOG_TAIL) & (RING_BYTES - 1);
 
     let mut processed = 0;
-    while head != tail && processed < RING_ENTRIES {
+    while head != tail && processed < RING_ENTRIES && *len < EVENT_DRAIN_BATCH {
         let entry_ptr = (unit.event_log_virt + head) as *const u32;
         let words = unsafe {
             [
@@ -1176,48 +1276,48 @@ fn drain_unit_events(unit: EventUnitInfo) {
                 read_volatile(entry_ptr.add(3)),
             ]
         };
-        match AmdEvent::decode(words) {
+        let event = match AmdEvent::decode(words) {
             AmdEvent::IoPageFault {
                 device_id,
                 address,
                 is_write,
                 present,
                 ..
-            } => {
-                record_fault(FaultEvent {
-                    unit: unit.unit_index,
-                    segment: unit.segment,
-                    source_id: device_id,
-                    address,
-                    is_write,
-                    reason: AmdEvent::CODE_IO_PAGE_FAULT,
-                    reason_str: if present {
-                        if is_write {
-                            "I/O page write permission fault"
-                        } else {
-                            "I/O page read permission fault"
-                        }
+            } => FaultEvent {
+                unit: unit.unit_index,
+                segment: unit.segment,
+                source_id: device_id,
+                address,
+                is_write,
+                device_scoped: true,
+                reason: AmdEvent::CODE_IO_PAGE_FAULT,
+                reason_str: if present {
+                    if is_write {
+                        "I/O page write permission fault"
                     } else {
-                        "I/O page not present"
-                    },
-                });
-            }
+                        "I/O page read permission fault"
+                    }
+                } else {
+                    "I/O page not present"
+                },
+            },
             AmdEvent::Other {
                 code,
                 device_id,
                 address,
-            } => {
-                record_fault(FaultEvent {
-                    unit: unit.unit_index,
-                    segment: unit.segment,
-                    source_id: device_id,
-                    address,
-                    is_write: false,
-                    reason: code,
-                    reason_str: AmdEvent::code_str(code),
-                });
-            }
-        }
+            } => FaultEvent {
+                unit: unit.unit_index,
+                segment: unit.segment,
+                source_id: device_id,
+                address,
+                is_write: false,
+                device_scoped: AmdEvent::is_device_scoped(code),
+                reason: code,
+                reason_str: AmdEvent::code_str(code),
+            },
+        };
+        out[*len] = Some(event);
+        *len += 1;
         head = (head + 16) % RING_BYTES;
         processed += 1;
     }
@@ -1236,13 +1336,27 @@ fn amdvi_event_irq(_vector: u8) {
     poll_faults();
 }
 
-/// Drain pending events across all registered AMD-Vi units.
+/// Drain pending events across all registered AMD-Vi units, releasing
+/// `EVENT_UNITS` before recording faults or waking `IO_WAIT`.
 pub fn poll_faults() {
-    let units = EVENT_UNITS.lock();
-    for slot in 0..units.count {
-        if let Some(info) = units.units[slot] {
-            drain_unit_events(info);
+    let mut batch = [None; EVENT_DRAIN_BATCH];
+    let mut len = 0usize;
+    {
+        let units = EVENT_UNITS.lock();
+        for slot in 0..units.count {
+            if let Some(info) = units.units[slot] {
+                drain_unit_events(info, &mut batch, &mut len);
+            }
         }
+    }
+    let mut wake_vfio = false;
+    for event in batch[..len].iter().flatten() {
+        if record_fault(*event) {
+            wake_vfio = true;
+        }
+    }
+    if wake_vfio {
+        crate::scheduler::wake_io();
     }
 }
 
@@ -1342,6 +1456,11 @@ impl AmdViBackend {
                 }
             };
 
+            if is_iommu_dev {
+                for &member in &group.members {
+                    pci::claim_kernel_device(member, "amd-vi");
+                }
+            }
             if is_iommu_dev || mode == IommuMode::Passthrough {
                 let dte = attach_irt(
                     &mut units[unit_idx],

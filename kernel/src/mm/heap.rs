@@ -25,7 +25,12 @@ static HEAP_INITIALIZED: AtomicBool = AtomicBool::new(false);
 const PAGE_HEAP_BASE: usize = crate::mm::layout::PAGE_HEAP_BASE as usize;
 const PAGE_HEAP_PAGES: usize = (crate::mm::layout::PAGE_HEAP_SIZE / 4096) as usize;
 static PAGE_HEAP_READY: AtomicBool = AtomicBool::new(false);
-/// Next-fit hint: page index where the next search starts.
+/// Lower bound on the first free page index in `PAGE_HEAP_BITMAP`.
+///
+/// Invariant (under `PAGE_HEAP_LOCK`): every page `< PAGE_HEAP_CURSOR` is
+/// currently allocated. Reclaiming freed low slots on `page_dealloc` keeps
+/// repeated large allocations inside already-populated kernel page tables
+/// instead of marching forward through the 1 GiB page-heap VA window.
 static PAGE_HEAP_CURSOR: AtomicUsize = AtomicUsize::new(0);
 static PAGE_HEAP_LOCK: IrqSpinMutex<()> = IrqSpinMutex::new(());
 static mut PAGE_HEAP_BITMAP: [u64; PAGE_HEAP_PAGES / 64] = [0; PAGE_HEAP_PAGES / 64];
@@ -457,18 +462,33 @@ fn page_alloc(layout: Layout) -> Option<usize> {
                 .all(|page| unsafe { PAGE_HEAP_BITMAP[page / 64] & (1u64 << (page % 64)) == 0 })
         };
         let last = PAGE_HEAP_PAGES.checked_sub(pages)?;
-        let hint = PAGE_HEAP_CURSOR.load(Ordering::Relaxed).min(last);
-        let first = hint.next_multiple_of(align_pages);
+        let mut hint = PAGE_HEAP_CURSOR.load(Ordering::Relaxed);
+        while hint < PAGE_HEAP_PAGES {
+            if hint.is_multiple_of(64)
+                && hint + 64 <= PAGE_HEAP_PAGES
+                && unsafe { PAGE_HEAP_BITMAP[hint / 64] == u64::MAX }
+            {
+                hint += 64;
+                continue;
+            }
+            if unsafe { PAGE_HEAP_BITMAP[hint / 64] & (1u64 << (hint % 64)) == 0 } {
+                break;
+            }
+            hint += 1;
+        }
+        let first = hint.checked_next_multiple_of(align_pages)?;
         let found = (first..=last)
             .step_by(align_pages)
-            .chain((0..first.min(last + 1)).step_by(align_pages))
             .find(|&candidate| is_free(candidate))?;
         for page in found..found + pages {
             unsafe {
                 PAGE_HEAP_BITMAP[page / 64] |= 1u64 << (page % 64);
             }
         }
-        PAGE_HEAP_CURSOR.store(found + pages, Ordering::Relaxed);
+        if found == hint {
+            hint = found + pages;
+        }
+        PAGE_HEAP_CURSOR.store(hint, Ordering::Relaxed);
         found
     };
     let mut mapped = 0usize;
@@ -502,6 +522,7 @@ fn page_alloc(layout: Layout) -> Option<usize> {
                 PAGE_HEAP_BITMAP[page / 64] &= !(1u64 << (page % 64));
             }
         }
+        PAGE_HEAP_CURSOR.fetch_min(start, Ordering::Relaxed);
         return None;
     }
     LARGE_ALLOCS.fetch_add(1, Ordering::Relaxed);
@@ -546,6 +567,7 @@ fn page_dealloc(pointer: usize, layout: Layout) {
                 PAGE_HEAP_BITMAP[page / 64] &= !(1u64 << (page % 64));
             }
         }
+        PAGE_HEAP_CURSOR.fetch_min(start, Ordering::Relaxed);
     }
     LARGE_ALLOCS.fetch_sub(1, Ordering::Relaxed);
     PAGE_COUNT.fetch_sub(pages, Ordering::Relaxed);

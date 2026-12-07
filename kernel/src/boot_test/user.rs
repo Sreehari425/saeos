@@ -575,6 +575,7 @@ fn exec_child() -> ! {
             && headers[..] == expected.file[phoff..phoff + 56],
     );
     let failures = UACCESS_FAILURES.load(Ordering::Acquire);
+    drop(expected);
     scheduler::exit(ExitStatus(failures as i32))
 }
 
@@ -621,8 +622,6 @@ fn check_mappings(image: &exec::PreparedImage, plan: &elf::LoadPlan) -> bool {
 pub fn exec_test() -> bool {
     use crate::fs::Errno;
     let prepare = || exec::prepare("/bin/hello", &["hello", "x"], &["A=B"]);
-    // Warm up allocator caches, then measure a full prepare/run/reap cycle.
-    drop(prepare());
     let file = {
         let inode = crate::fs::VFS.lookup("/bin/hello").ok();
         let mut file =
@@ -636,25 +635,38 @@ pub fn exec_test() -> bool {
         serial_println!("boot-test: exec: /bin/hello does not plan");
         return false;
     };
-    let before = settled_free_frames();
-    let image = match prepare() {
-        Ok(image) => image,
-        Err(error) => {
-            serial_println!("boot-test: exec: prepare /bin/hello: {}", error);
-            return false;
-        }
+    // Warm up allocator, kernel stack PT, and page-heap PT caches with a full
+    // prepare/run/reap cycle (matching `process_space_test` and `user_memory_test`),
+    // then measure a clean second cycle for exact 0-frame leak checking.
+    let run_cycle = || -> Option<(bool, i64)> {
+        let image = match prepare() {
+            Ok(image) => image,
+            Err(error) => {
+                serial_println!("boot-test: exec: prepare /bin/hello: {}", error);
+                return None;
+            }
+        };
+        let mappings_ok = check_mappings(&image, &plan) && image.entry == plan.entry;
+        *EXEC_EXPECT.lock() = Some(ExecExpectations {
+            file: file.clone(),
+            plan: plan.clone(),
+            stack_pointer: image.stack_pointer,
+        });
+        let status = run_in_space_with_map(exec_child, "exec-child", image.space, image.map);
+        Some((mappings_ok, status))
     };
-    let mappings_ok = check_mappings(&image, &plan) && image.entry == plan.entry;
-    *EXEC_EXPECT.lock() = Some(ExecExpectations {
-        file,
-        plan,
-        stack_pointer: image.stack_pointer,
-    });
-    let status = run_in_space_with_map(exec_child, "exec-child", image.space, image.map);
+    let Some((warm_ok, warm_status)) = run_cycle() else {
+        return false;
+    };
+    let before = settled_free_frames();
+    let Some((mappings_ok, status)) = run_cycle() else {
+        return false;
+    };
     let after = settled_free_frames();
-    if status != 0 || before != after {
+    if !warm_ok || warm_status != 0 || status != 0 || before != after {
         serial_println!(
-            "boot-test: exec child failures {:#b}, free frames {} -> {}",
+            "boot-test: exec child failures {:#b}/{:#b}, free frames {} -> {}",
+            warm_status,
             status,
             before,
             after
@@ -666,7 +678,7 @@ pub fn exec_test() -> bool {
     if !errors_ok {
         serial_println!("boot-test: exec error cases wrong");
     }
-    mappings_ok && status == 0 && before == after && errors_ok
+    warm_ok && warm_status == 0 && mappings_ok && status == 0 && before == after && errors_ok
 }
 
 // ---------------------------------------------------------------------------

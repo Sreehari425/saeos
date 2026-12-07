@@ -18,6 +18,7 @@ mod ssh;
 mod tcp_pty;
 mod terminal_io;
 mod threads;
+mod vfio;
 
 use libsaeos::{
     ARCH_GET_FS, ARCH_SET_FS, Args, MAP_FIXED, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, PROT_EXEC,
@@ -66,6 +67,7 @@ fn main(args: Args) -> i32 {
             threads::run();
             return 0;
         }
+        Some(b"vfio") => return vfio::run(args.get(2)),
         Some(b"ssh-window") => return ssh::run(true),
         Some(b"ssh-relay") => return ssh::run(false),
         Some(b"terminal-io") => return terminal_io::run(),

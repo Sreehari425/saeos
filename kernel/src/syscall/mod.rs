@@ -504,6 +504,22 @@ fn ioctl<M: UserMemory>(
         display::GPU_ALLOCATE => (8, 0, true),
         display::GPU_BUFFER => (4, display::GPU_BUFFER_SIZE, false),
         display::GPU_COMMIT => (display::GPU_COMMIT_SIZE, 0, true),
+        abi::vfio::GET_INFO => (0, abi::vfio::GET_INFO_OUT_SIZE, false),
+        abi::vfio::BIND_DEVICE => (
+            abi::vfio::BIND_DEVICE_IN_SIZE,
+            abi::vfio::BIND_DEVICE_OUT_SIZE,
+            true,
+        ),
+        abi::vfio::DMA_MAP => (abi::vfio::DMA_MAP_IN_SIZE, 0, true),
+        abi::vfio::DMA_UNMAP => (abi::vfio::DMA_UNMAP_IN_SIZE, 0, true),
+        abi::vfio::ENABLE_IRQ => (
+            abi::vfio::ENABLE_IRQ_IN_SIZE,
+            abi::vfio::ENABLE_IRQ_OUT_SIZE,
+            true,
+        ),
+        abi::vfio::DISABLE_IRQ => (0, 0, true),
+        abi::vfio::GET_FAULTS => (0, abi::vfio::GET_FAULTS_OUT_SIZE, false),
+        abi::vfio::RESET_DEVICE => (abi::vfio::RESET_DEVICE_IN_SIZE, 0, true),
         _ => (0, 0, false),
     };
     if input != 0 || output != 0 || writable {
@@ -513,9 +529,22 @@ fn ioctl<M: UserMemory>(
         if !writable && !file.flags.contains(crate::fs::OpenFlags::READ) {
             return Err(Errno::EBADF);
         }
-        let mut record = [0; display::GPU_COMMIT_SIZE];
+        const MAX_RECORD: usize = if display::GPU_COMMIT_SIZE > abi::vfio::MAX_RECORD_SIZE {
+            display::GPU_COMMIT_SIZE
+        } else {
+            abi::vfio::MAX_RECORD_SIZE
+        };
+        let mut record = [0; MAX_RECORD];
         if input != 0 {
             context.memory.read(argument, &mut record[..input])?;
+        }
+        if output != 0 {
+            // Verify the full output buffer is mapped and writable BEFORE
+            // calling a potentially mutating `ioctl_record` (e.g. BIND_DEVICE,
+            // ENABLE_IRQ) so a bad output pointer never leaves partial state.
+            let mut probe = [0u8; MAX_RECORD];
+            context.memory.read(argument, &mut probe[..output])?;
+            context.memory.write(argument, &probe[..output])?;
         }
         let result = file
             .inode
@@ -974,10 +1003,13 @@ mod kernel {
             .ok_or(Errno::ENOSYS)?;
             let space = space.ok_or(Errno::ENOSYS)?;
             let (child_space, map) = crate::mm::address_space::with_owned_mut(space, |owned| {
-                owned
-                    .space
-                    .fork_cow()
-                    .map(|child| (child, owned.map.clone()))
+                owned.space.fork_cow().map(|(child, skipped_dontfork)| {
+                    let mut child_map = owned.map.clone();
+                    for page in skipped_dontfork {
+                        child_map.remove(page, page + crate::mm::vma::PAGE_SIZE);
+                    }
+                    (child, child_map)
+                })
             })
             .map_err(|_| Errno::ENOMEM)?
             .map_err(|_| Errno::ENOMEM)?;
