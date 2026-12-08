@@ -30,6 +30,7 @@ impl Errno {
     pub const ENAMETOOLONG: Self = Self(36);
     pub const ENOSYS: Self = Self(38);
     pub const ENOTEMPTY: Self = Self(39);
+    pub const EOVERFLOW: Self = Self(75);
     pub const EAGAIN: Self = Self(11);
     pub const ENOTSOCK: Self = Self(88);
     pub const EMSGSIZE: Self = Self(90);

@@ -767,11 +767,89 @@ olddefconfig:
 savedefconfig:
 	$(RATCONF) savedefconfig
 
-headers_check:
-	@echo "headers_check: no exported userspace headers exist yet"
+C_SDK := target/saeos-sdk
+C_SDK_SRC := userspace/c-sdk
+C_SDK_GUEST := $(C_SDK_SRC)/guest-sdk.toml
+DEV_INITRAMFS_IMAGE := target/initramfs-dev.cpio
+C_PORTS := target/saeos-ports
+SAEOS_CLANG ?= clang
+SAEOS_AR ?= llvm-ar
+CBINDGEN ?= cbindgen
+CBINDGEN_VERSION := 0.29.4
 
+.PHONY: c-sdk c-sdk-test headers_generate nasm-port make-port nasm-port-test make-port-test c-port-fixture
+.PHONY: initramfs-dev run-dev
 headers_install:
-	@echo "headers_install: no exported userspace headers exist yet"
+	mkdir -p $(C_SDK)/include
+	cp -R $(C_SDK_SRC)/include/. $(C_SDK)/include/
+
+headers_generate:
+	@test "$$($(CBINDGEN) --version)" = 'cbindgen $(CBINDGEN_VERSION)' || { echo 'Install cbindgen $(CBINDGEN_VERSION) or set CBINDGEN'; exit 1; }
+	$(CBINDGEN) --config $(C_SDK_SRC)/cbindgen.toml --output $(C_SDK_SRC)/include/saeos/abi.h shared/graphics/display_public.rs
+
+headers_check: headers_install
+	$(SAEOS_CLANG) -std=c11 -Wall -Wextra -Werror -nostdinc -isystem $(C_SDK)/include \
+		-isystem "$$($(SAEOS_CLANG) -print-resource-dir)/include" -fsyntax-only $(C_SDK_SRC)/headers-check.c
+	@if command -v $(CBINDGEN) >/dev/null && test "$$($(CBINDGEN) --version)" = 'cbindgen $(CBINDGEN_VERSION)'; then \
+		$(CBINDGEN) --verify --config $(C_SDK_SRC)/cbindgen.toml --output $(C_SDK_SRC)/include/saeos/abi.h shared/graphics/display_public.rs; fi
+
+c-sdk: headers_install
+	cargo rustc --release -Zjson-target-spec -Zbuild-std=core,alloc -Zbuild-std-features=compiler-builtins-mem \
+		--target $(USER_TARGET) --target-dir target/c-sdk-rust -p libsaeos --features c-sdk --lib --crate-type staticlib
+	mkdir -p $(C_SDK)/lib
+	install -m 755 $(C_SDK_SRC)/saeos-cc $(C_SDK)/saeos-cc
+	cp userspace/user.ld $(C_SDK)/lib/user.ld
+	SAEOS_CLANG=$(SAEOS_CLANG) $(C_SDK)/saeos-cc -c $(C_SDK_SRC)/crt1.S -o $(C_SDK)/lib/crt1.o
+	SAEOS_CLANG=$(SAEOS_CLANG) $(C_SDK)/saeos-cc -std=c11 -O2 -c $(C_SDK_SRC)/variadic.c -o $(C_SDK)/lib/variadic.o
+	cp target/c-sdk-rust/x86_64-saeos/release/liblibsaeos.a $(C_SDK)/lib/libc.a
+	$(SAEOS_AR) rcs $(C_SDK)/lib/libc.a $(C_SDK)/lib/variadic.o
+
+initramfs-dev: userspace c-sdk
+	$(MKINITRAMFS) build initramfs.toml --add-manifest $(C_SDK_GUEST) -o $(DEV_INITRAMFS_IMAGE)
+
+run-dev: olddefconfig initramfs-dev
+	cargo build -p $(KERNEL) --target $(BIOS_TARGET) $(FEATURE_ARGS)
+	INITRAMFS=$(DEV_INITRAMFS_IMAGE) CMDLINE='$(CMDLINE)' ./scripts/runner-bios-x86_64.sh \
+		target/$(BIOS_TARGET)/debug/$(KERNEL) -m $(RUN_MEM) $(ACCEL_ARGS) $(QEMU_ARGS)
+
+c-sdk-test: c-sdk headers_check
+	mkdir -p $(C_SDK)/tests
+	SAEOS_CLANG=$(SAEOS_CLANG) $(C_SDK)/saeos-cc -std=c11 -O2 -Wall -Wextra -Werror $(C_SDK_SRC)/smoke.c -o $(C_SDK)/tests/smoke
+	SAEOS_CLANG=$(SAEOS_CLANG) $(C_SDK)/saeos-cc -std=c11 -O2 -Wall -Wextra -Werror $(C_SDK_SRC)/file-test.c -o $(C_SDK)/tests/file-test
+	SAEOS_CLANG=$(SAEOS_CLANG) $(C_SDK)/saeos-cc -std=c11 -O2 -Wall -Wextra -Werror $(C_SDK_SRC)/process-test.c -o $(C_SDK)/tests/process-test
+	./scripts/check-user-elf.sh $(C_SDK)/tests/smoke
+	./scripts/check-user-elf.sh $(C_SDK)/tests/file-test
+	./scripts/check-user-elf.sh $(C_SDK)/tests/process-test
+	$(MKINITRAMFS) build $(C_SDK_SRC)/test-initramfs.toml --add-manifest $(C_SDK_GUEST) -o $(C_SDK)/tests/initramfs.cpio
+	cargo build -p $(KERNEL) --target $(BIOS_TARGET) --features $(BIOS_TEST_FEATURES),rtc,user-test
+	INITRAMFS=$(C_SDK)/tests/initramfs.cpio CMDLINE='init=/test/smoke -- sdk' QEMU_TEST_EXPECT='saeos C SDK: PASS' \
+		./scripts/run-qemu-test.sh $(BIOS_TEST_IMAGE) -m 1G
+	INITRAMFS=$(C_SDK)/tests/initramfs.cpio CMDLINE='init=/test/files' QEMU_TEST_EXPECT='saeos C files: PASS' \
+		./scripts/run-qemu-test.sh $(BIOS_TEST_IMAGE) -m 1G
+	INITRAMFS=$(C_SDK)/tests/initramfs.cpio CMDLINE='init=/test/process' QEMU_TEST_EXPECT='saeos C process: PASS' \
+		./scripts/run-qemu-test.sh $(BIOS_TEST_IMAGE) -m 1G -smp 2
+
+nasm-port make-port: %-port: c-sdk
+	SAEOS_CLANG=$(SAEOS_CLANG) SAEOS_AR=$(SAEOS_AR) bash $(C_SDK_SRC)/build-port.sh $* $(C_SDK) $(C_PORTS)
+	./scripts/check-user-elf.sh $(C_PORTS)/bin/$*
+
+c-port-fixture: c-sdk
+	mkdir -p $(C_SDK)/tests
+	SAEOS_CLANG=$(SAEOS_CLANG) $(C_SDK)/saeos-cc -std=c11 -O2 -Wall -Wextra -Werror $(C_SDK_SRC)/port-test.c -o $(C_SDK)/tests/port-test
+	./scripts/check-user-elf.sh $(C_SDK)/tests/port-test
+	bash $(C_SDK_SRC)/prepare-port-test.sh $(C_PORTS)/fixture
+	cargo build -p $(KERNEL) --target $(BIOS_TARGET) --features $(BIOS_TEST_FEATURES),rtc,user-test
+
+nasm-port-test: nasm-port c-port-fixture
+	$(MKINITRAMFS) build $(C_SDK_SRC)/port-initramfs.toml -o $(C_PORTS)/nasm-test.cpio
+	INITRAMFS=$(C_PORTS)/nasm-test.cpio CMDLINE='init=/test/port-test -- nasm' QEMU_TEST_EXPECT='saeos NASM: PASS' \
+		./scripts/run-qemu-test.sh $(BIOS_TEST_IMAGE) -m 1G -smp 2
+
+make-port-test: nasm-port make-port c-port-fixture
+	$(USER_BUILD) -p sh
+	$(MKINITRAMFS) build $(C_SDK_SRC)/port-initramfs.toml -o $(C_PORTS)/make-test.cpio --test-fixtures
+	INITRAMFS=$(C_PORTS)/make-test.cpio CMDLINE='init=/test/port-test -- make' QEMU_TEST_EXPECT='saeos parallel Make: PASS' \
+		./scripts/run-qemu-test.sh $(BIOS_TEST_IMAGE) -m 1G -smp 2
 
 clean:
 	cargo clean
@@ -808,6 +886,8 @@ help:
 	@printf '%s\n' '  IOMMU + SMP example (Intel VT-d with x2APIC Interrupt Remapping on Q35)' \
 	    '    make run-debug RUN_MEM=2G QEMU_ARGS="-smp 4 -cpu max -machine q35,kernel-irqchip=split -device intel-iommu,intremap=on,eim=on"'
 	@echo "  userspace initramfs initramfs-test (from initramfs.toml)"
+	@echo "  c-sdk c-sdk-test headers_check nasm-port-test make-port-test"
+	@echo "  initramfs-dev run-dev (developer image with the C SDK installed in /usr)"
 	@echo "  badapple-data (convert Bad Apple video into initramfs/badapple/ for /bin/badapple)"
 	@echo "  prep-sshd sets the SaeOS development password; run-sshd starts QEMU with host SSH"
 	@echo "  iso: target/saeos.iso for BIOS and UEFI, CD or USB stick (CMDLINE built in)"

@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Use Clang's compiler headers and the SDK's C headers. Link with the guest
+# startup and archive explicitly so host startup objects never enter the ELF.
+set -euo pipefail
+sdk="$(cd -- "$(dirname -- "$0")" && pwd)"
+clang="${SAEOS_CLANG:-clang}"
+flags=(--target=x86_64-unknown-linux-gnu -nostdinc
+    -isystem "$sdk/include" -isystem "$("$clang" -print-resource-dir)/include"
+    -U__linux__ -U__linux -Ulinux -D__saeos__
+    -fno-pie -fno-stack-protector -ftls-model=local-exec)
+
+for arg in "$@"; do
+    case "$arg" in
+        -c|-S|-E|-M|-MM|-fsyntax-only|--version|-dump*|-print-*)
+            exec "$clang" "${flags[@]}" "$@"
+            ;;
+    esac
+done
+exec "$clang" "${flags[@]}" -nostdlib -static -fuse-ld=lld \
+    -Wl,-T,"$sdk/lib/user.ld",--no-pie,--gc-sections "$sdk/lib/crt1.o" "$@" "$sdk/lib/libc.a"

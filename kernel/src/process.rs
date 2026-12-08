@@ -75,6 +75,7 @@ pub struct ProcessControlBlock {
     /// Current directory, an absolute path normalized by the VFS.
     pub cwd: String,
     pub credentials: crate::fs::credentials::Credentials,
+    pub file_creation_mask: u16,
     pub job: Job,
     pub has_execed: bool,
     pub signals: Signals,
@@ -113,6 +114,7 @@ impl ProcessControlBlock {
             files: Arc::new(FileTable::new()),
             cwd: String::from("/"),
             credentials: crate::fs::credentials::Credentials::ROOT,
+            file_creation_mask: 0,
             job: Job {
                 session: id,
                 group: id,
@@ -470,12 +472,14 @@ impl ProcessTable {
     ) -> Result<ProcessId, ProcessError> {
         let parent_record = self.process(parent).ok_or(ProcessError::UnknownProcess)?;
         let credentials = parent_record.credentials.clone();
+        let file_creation_mask = parent_record.file_creation_mask;
         let job = parent_record.job;
         let signals = parent_record.signals.fork();
         let child = self.create(address_space, thread);
         let record = self.process_mut(child).expect("new process exists");
         record.parent = Some(parent);
         record.credentials = credentials;
+        record.file_creation_mask = file_creation_mask;
         record.job = job;
         record.signals = signals;
         self.process_mut(parent)

@@ -22,6 +22,16 @@ extern crate alloc;
 pub mod accounts;
 mod allocator;
 pub mod c;
+#[cfg(feature = "c-sdk")]
+mod c_fs;
+#[cfg(feature = "c-sdk")]
+mod c_printf;
+#[cfg(feature = "c-sdk")]
+mod c_process;
+#[cfg(feature = "c-sdk")]
+mod c_std;
+#[cfg(feature = "c-sdk")]
+mod c_stdio;
 pub mod descriptor;
 pub mod display;
 pub mod env;

@@ -1,0 +1,25 @@
+[[tree]]
+source = "../../target/saeos-ports/fixture"
+target = "/"
+
+[[file]]
+source = "../../target/saeos-ports/bin/nasm"
+target = "/bin/nasm"
+mode = 0o755
+
+[[file]]
+source = "../../target/saeos-ports/bin/make"
+target = "/bin/make"
+mode = 0o755
+test = true
+
+[[file]]
+source = "../../target/x86_64-saeos/release/sh"
+target = "/bin/sh"
+mode = 0o755
+test = true
+
+[[file]]
+source = "../../target/saeos-sdk/tests/port-test"
+target = "/test/port-test"
+mode = 0o755

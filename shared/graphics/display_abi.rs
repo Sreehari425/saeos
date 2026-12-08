@@ -52,15 +52,15 @@ pub const UPDATE_DISABLE: u32 = 2;
 
 pub const GPU_ABI_VERSION: u32 = 1;
 
-pub const ABI_VERSION: u32 = 1;
+#[path = "display_public.rs"]
+mod display_public;
+pub use display_public::{ABI_VERSION, FORMAT_BGRX8888, FORMAT_RGBX8888};
 pub const CAP_MODESET: u32 = 1;
 pub const CAP_CONSOLE: u32 = 2;
 pub const CAP_VIRGL: u32 = 4;
 pub const CAP_FAILED: u32 = 8;
 pub const CAP_ASYNC: u32 = 16;
 pub const PCI_ABSENT: u32 = u32::MAX;
-pub const FORMAT_BGRX8888: u32 = 1;
-pub const FORMAT_RGBX8888: u32 = 2;
 pub const COMMIT_TEST_ONLY: u32 = 1;
 
 pub fn word(record: &[u8], index: usize) -> u32 {

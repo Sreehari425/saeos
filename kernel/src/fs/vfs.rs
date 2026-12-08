@@ -220,6 +220,19 @@ impl Vfs {
         self.walk(path, credentials).map(|(inode, _)| inode.stat())
     }
 
+    pub fn access(&self, path: &str, mode: u16, credentials: &Credentials) -> FsResult<()> {
+        let (inode, _) = self.walk(path, credentials)?;
+        let permissions = inode.permissions();
+        if credentials.uid == 0
+            && mode & EXECUTE != 0
+            && inode.kind() != InodeKind::Directory
+            && permissions.mode & 0o111 == 0
+        {
+            return Err(Errno::EACCES);
+        }
+        permissions.check(credentials, mode)
+    }
+
     pub fn chdir(&self, path: &str, credentials: &Credentials) -> FsResult<String> {
         let (inode, normalized) = self.walk(path, credentials)?;
         if inode.kind() != InodeKind::Directory {
@@ -365,7 +378,7 @@ impl Vfs {
             return file.inode.write_stream(buf, file.nonblocking());
         }
         let mut offset = file.offset.lock();
-        if file.flags.contains(OpenFlags::APPEND) {
+        if file.status_flags().contains(OpenFlags::APPEND) {
             *offset = file.inode.stat().size;
         }
         let count = file.inode.write_at(*offset, buf)?;

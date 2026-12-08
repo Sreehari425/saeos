@@ -77,6 +77,9 @@ pub struct TaskControlBlock {
     pub clear_child_tid: Option<u64>,
     /// Per-thread blocked signal bitmask (`rt_sigprocmask`).
     pub signal_mask: u64,
+    /// The mask restored when a temporary pselect mask leaves the kernel.
+    #[cfg(not(host_model))]
+    pub(crate) saved_wait_mask: Option<u64>,
     /// Per-thread directed pending signals (`tgkill`).
     pub pending_signals: u64,
     /// Saved signal delivery frames belonging strictly to this thread.
@@ -115,6 +118,8 @@ impl TaskControlBlock {
             fs_base: 0,
             clear_child_tid: None,
             signal_mask: 0,
+            #[cfg(not(host_model))]
+            saved_wait_mask: None,
             pending_signals: 0,
             #[cfg(not(host_model))]
             signal_frames: alloc::vec::Vec::new(),

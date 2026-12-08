@@ -2,10 +2,24 @@
 
 pub const SIGHUP: i32 = 1;
 pub const SIGINT: i32 = 2;
+pub const SIGQUIT: i32 = 3;
 pub const SIGKILL: i32 = 9;
+pub const SIGUSR1: i32 = 10;
+pub const SIGPIPE: i32 = 13;
+pub const SIGTERM: i32 = 15;
+pub const SIGCHLD: i32 = 17;
 pub const SIGWINCH: i32 = 28;
 pub const SA_RESTORER: u64 = 0x0400_0000;
-const SUPPORTED: u64 = bit(SIGHUP) | bit(SIGINT) | bit(SIGWINCH) | bit(SIGKILL);
+pub const SA_RESTART: u64 = 0x1000_0000;
+const CATCHABLE: u64 = bit(SIGHUP)
+    | bit(SIGINT)
+    | bit(SIGQUIT)
+    | bit(SIGUSR1)
+    | bit(SIGPIPE)
+    | bit(SIGTERM)
+    | bit(SIGCHLD)
+    | bit(SIGWINCH);
+const SUPPORTED: u64 = CATCHABLE | bit(SIGKILL);
 
 pub const fn bit(signal: i32) -> u64 {
     1 << (signal - 1)
@@ -18,7 +32,7 @@ pub const fn sanitize_mask(blocked: u64) -> u64 {
 }
 
 pub const fn supported(signal: i32) -> bool {
-    (signal == SIGHUP) || (signal == SIGINT) || (signal == SIGWINCH)
+    (signal >= 1 && signal <= 64) && CATCHABLE & bit(signal) != 0
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -31,25 +45,21 @@ pub struct SignalAction {
 
 impl SignalAction {
     pub fn ignores(self, signal: i32) -> bool {
-        self.handler == 1 || (self.handler == 0 && signal == SIGWINCH)
+        self.handler == 1 || (self.handler == 0 && matches!(signal, SIGCHLD | SIGWINCH))
     }
 }
 
 #[derive(Debug, Default)]
 pub struct Signals {
-    actions: [SignalAction; 3],
+    actions: [SignalAction; CATCHABLE.count_ones() as usize],
     pending: u64,
     blocked: u64,
 }
 
 impl Signals {
     fn index(signal: i32) -> usize {
-        match signal {
-            SIGHUP => 0,
-            SIGINT => 1,
-            SIGWINCH => 2,
-            _ => unreachable!("unsupported signal"),
-        }
+        debug_assert!(supported(signal));
+        (CATCHABLE & (bit(signal) - 1)).count_ones() as usize
     }
 
     pub fn action(&self, signal: i32) -> SignalAction {
@@ -96,7 +106,9 @@ impl Signals {
     /// (`SIG_IGN` or `SIG_DFL` for `SIGWINCH`; never `SIGKILL`).
     pub fn ignored_mask(&self) -> u64 {
         let mut mask = 0u64;
-        for signal in [SIGHUP, SIGINT, SIGWINCH] {
+        for signal in [
+            SIGHUP, SIGINT, SIGQUIT, SIGUSR1, SIGPIPE, SIGTERM, SIGCHLD, SIGWINCH,
+        ] {
             if self.action(signal).ignores(signal) {
                 mask |= bit(signal);
             }
@@ -181,7 +193,9 @@ impl Signals {
     }
 
     pub fn reset_for_exec(&mut self) {
-        for signal in [SIGHUP, SIGINT, SIGWINCH] {
+        for signal in [
+            SIGHUP, SIGINT, SIGQUIT, SIGUSR1, SIGPIPE, SIGTERM, SIGCHLD, SIGWINCH,
+        ] {
             if self.action(signal).handler > 1 {
                 self.set_action(signal, SignalAction::default());
             }

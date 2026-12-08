@@ -9,7 +9,7 @@ use super::lock::Mutex as DescriptorLock;
 use crate::sync::IrqSpinMutex as DescriptorLock;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
 
 /// `open` flags, with Linux's meaning (not its bit values: those are
 /// translated at the syscall boundary).
@@ -62,7 +62,7 @@ pub struct OpenFile {
     pub inode: Arc<dyn Inode>,
     node: Option<Arc<dyn Inode>>,
     pub flags: OpenFlags,
-    nonblocking: AtomicBool,
+    status: AtomicU32,
     /// Held for the whole read or write, so concurrent users of one open
     /// file see whole, sequential transfers.
     pub offset: Mutex<u64>,
@@ -86,22 +86,26 @@ impl OpenFile {
             inode,
             node,
             flags,
-            nonblocking: AtomicBool::new(flags.contains(OpenFlags::NONBLOCK)),
+            status: AtomicU32::new(flags.0 & (OpenFlags::NONBLOCK | OpenFlags::APPEND).0),
             offset: Mutex::new(0),
         })
     }
 
     pub fn nonblocking(&self) -> bool {
-        self.nonblocking.load(Ordering::Relaxed)
+        self.status_flags().contains(OpenFlags::NONBLOCK)
     }
 
-    pub fn set_nonblocking(&self, enabled: bool) -> FsResult<()> {
-        if enabled != self.nonblocking() {
-            if !self.inode.supports_nonblocking() {
-                return Err(Errno::EOPNOTSUPP);
-            }
-            self.nonblocking.store(enabled, Ordering::Relaxed);
+    pub fn status_flags(&self) -> OpenFlags {
+        OpenFlags(self.status.load(Ordering::Relaxed))
+    }
+
+    pub fn set_status_flags(&self, nonblocking: bool, append: bool) -> FsResult<()> {
+        if nonblocking != self.nonblocking() && !self.inode.supports_nonblocking() {
+            return Err(Errno::EOPNOTSUPP);
         }
+        let flags = (u32::from(nonblocking) * OpenFlags::NONBLOCK.0)
+            | (u32::from(append) * OpenFlags::APPEND.0);
+        self.status.store(flags, Ordering::Relaxed);
         Ok(())
     }
 

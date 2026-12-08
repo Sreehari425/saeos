@@ -33,9 +33,10 @@ pub use lifecycle::{
 };
 pub use lifecycle::{
     current_address_space, current_job, current_signal_mask, exit_if_termination_pending,
-    hangup_terminal, interrupt_group, resize_group, return_from_signal, saeos_prepare_user_return,
-    set_clear_child_tid, set_current_signal_mask, set_signal_action, sigint_ignored,
-    signal_pending, terminate_child, tgkill, thread_should_stop,
+    hangup_terminal, interrupt_group, prepare_user_return, resize_group, return_from_signal,
+    saeos_prepare_user_return, set_clear_child_tid, set_current_signal_mask, set_signal_action,
+    set_wait_signal_mask, sigint_ignored, signal_pending, signal_process, terminate_child, tgkill,
+    thread_should_stop,
 };
 #[cfg(feature = "scheduler-selftest")]
 pub use selftest::{selftest_passed, start_selftest};
@@ -355,9 +356,31 @@ pub fn reaper_task() -> ! {
         while let Some(task) = with_scheduler(|scheduler| scheduler.reap_one().ok().flatten()) {
             reaped_any = true;
             if let Some(process) = task.process_id {
-                let mut table = PROCESSES.lock();
-                let _ = table.remove_thread(process, task.task_id);
-                table.reap_if_empty(process);
+                let signaled = {
+                    let mut table = PROCESSES.lock();
+                    let retired = table.remove_thread(process, task.task_id) == Ok(true);
+                    // Wait4 cannot collect the child before its last task is
+                    // retired. Queue SIGCHLD at the same transition.
+                    let parent = table.process(process).and_then(|child| {
+                        (retired && child.exit_status.is_some())
+                            .then_some(child.parent)
+                            .flatten()
+                    });
+                    let signaled = if let Some(parent) =
+                        parent.and_then(|pid| table.process_mut(pid))
+                        && parent.exit_status.is_none()
+                        && parent
+                            .signals
+                            .queue_process(crate::process::signals::SIGCHLD)
+                    {
+                        parent.threads.clone()
+                    } else {
+                        Vec::new()
+                    };
+                    table.reap_if_empty(process);
+                    signaled
+                };
+                lifecycle::wake_signaled(&signaled);
             }
             // Dropping `task` here frees its stack outside every lock.
             drop(task);

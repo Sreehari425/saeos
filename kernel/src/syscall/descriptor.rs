@@ -57,23 +57,21 @@ pub(super) fn fcntl<M: UserMemory>(
             } else {
                 abi::O_RDONLY
             };
-            if file.flags.contains(OpenFlags::APPEND) {
+            let status = file.status_flags();
+            if status.contains(OpenFlags::APPEND) {
                 flags |= abi::O_APPEND;
             }
             if file.flags.contains(OpenFlags::DIRECTORY) {
                 flags |= abi::O_DIRECTORY;
             }
-            if file.nonblocking() {
+            if status.contains(OpenFlags::NONBLOCK) {
                 flags |= abi::O_NONBLOCK;
             }
             Ok(flags)
         }
         4 => {
             let file = ctx.files.get(number)?;
-            if (value & abi::O_APPEND != 0) != file.flags.contains(OpenFlags::APPEND) {
-                return Err(Errno::EOPNOTSUPP);
-            }
-            file.set_nonblocking(value & abi::O_NONBLOCK != 0)?;
+            file.set_status_flags(value & abi::O_NONBLOCK != 0, value & abi::O_APPEND != 0)?;
             Ok(0)
         }
         _ => Err(Errno::EINVAL),
@@ -146,6 +144,102 @@ pub(super) fn poll<M: UserMemory>(
     };
     if !entries.is_empty() {
         ctx.memory.write(pointer, &entries)?;
+    }
+    Ok(ready)
+}
+
+/// x86-64 pselect6: descriptor bitsets plus an optional (mask, length)
+/// argument. The temporary signal mask stays in effect through user-return
+/// signal selection. The original mask is saved in the signal frame.
+#[cfg(not(host_model))]
+pub(super) fn pselect<M: UserMemory>(
+    ctx: &Context<'_, M>,
+    [count, read_fds, write_fds, except_fds, timeout, signal]: [u64; 6],
+) -> FsResult<u64> {
+    use core::ops::ControlFlow;
+
+    const FD_SETSIZE: usize = 1024;
+    const SET_BYTES: usize = FD_SETSIZE / 8;
+    if count > FD_SETSIZE as u64 {
+        return Err(Errno::EINVAL);
+    }
+    let count = count as usize;
+    let bytes = count.div_ceil(64) * 8;
+    let pointers = [read_fds, write_fds, except_fds];
+    let mut interest = [[0u8; SET_BYTES]; 3];
+    for (pointer, set) in pointers.into_iter().zip(&mut interest) {
+        if pointer != 0 && bytes != 0 {
+            ctx.memory.read(pointer, &mut set[..bytes])?;
+        }
+    }
+    let deadline = if timeout == 0 {
+        None
+    } else {
+        let mut timespec = [0; 16];
+        ctx.memory.read(timeout, &mut timespec)?;
+        let seconds = u64::from_le_bytes(timespec[..8].try_into().unwrap());
+        let nanos = u64::from_le_bytes(timespec[8..].try_into().unwrap());
+        if seconds > i64::MAX as u64 || nanos >= 1_000_000_000 {
+            return Err(Errno::EINVAL);
+        }
+        Some(
+            ctx.process
+                .monotonic_ns()
+                .saturating_add(seconds.saturating_mul(1_000_000_000).saturating_add(nanos)),
+        )
+    };
+    if signal != 0 {
+        let mut argument = [0; 16];
+        ctx.memory.read(signal, &mut argument)?;
+        let mask_pointer = u64::from_le_bytes(argument[..8].try_into().unwrap());
+        if mask_pointer != 0 {
+            if u64::from_le_bytes(argument[8..].try_into().unwrap()) != 8 {
+                return Err(Errno::EINVAL);
+            }
+            let mut mask = [0; 8];
+            ctx.memory.read(mask_pointer, &mut mask)?;
+            crate::scheduler::set_wait_signal_mask(u64::from_le_bytes(mask));
+        }
+    }
+    let mut ready_sets = [[0u8; SET_BYTES]; 3];
+    let ready = crate::scheduler::wait_io(|| {
+        let mut ready = 0;
+        ready_sets.fill([0; SET_BYTES]);
+        for descriptor in 0..count {
+            let byte = descriptor / 8;
+            let bit = 1u8 << (descriptor % 8);
+            if interest.iter().all(|set| set[byte] & bit == 0) {
+                continue;
+            }
+            let file = match ctx.files.get(descriptor as u32) {
+                Ok(file) => file,
+                Err(error) => return ControlFlow::Break(Err(error)),
+            };
+            let events = file.inode.poll_events();
+            for (index, mask) in [POLLIN | POLLHUP | POLLERR, POLLOUT | POLLERR, POLLPRI]
+                .into_iter()
+                .enumerate()
+            {
+                if interest[index][byte] & bit != 0 && events & mask != 0 {
+                    ready_sets[index][byte] |= bit;
+                    ready += 1;
+                }
+            }
+        }
+        if ready != 0 {
+            ControlFlow::Break(Ok(ready))
+        } else if crate::scheduler::signal_pending() {
+            ControlFlow::Break(Err(Errno::EINTR))
+        } else if deadline.is_some_and(|end| ctx.process.monotonic_ns() >= end) {
+            ControlFlow::Break(Ok(0))
+        } else {
+            ControlFlow::Continue(deadline)
+        }
+    })?;
+    for (pointer, set) in pointers.into_iter().zip(&ready_sets) {
+        if pointer != 0 && bytes != 0 {
+            ctx.memory.write(pointer, &set[..bytes])?;
+        }
     }
     Ok(ready)
 }

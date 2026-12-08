@@ -304,6 +304,9 @@
               nasm
               binutils
               llvm
+              clang
+              lld
+              cbindgen
               gnumake
               gdb
               # The test and media scripts (check-wav.py, bav.py, ...) and

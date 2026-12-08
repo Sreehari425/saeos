@@ -89,6 +89,11 @@ mod imp {
     }
 
     pub fn shootdown(target_mask: u64, address: Option<VirtAddr>) {
+        // Pin this execution to its current CPU before deciding which bit
+        // is local. A preemption and migration here can otherwise make the
+        // sender put its own bit in PENDING_MASK and wait for itself.
+        let irq_was_enabled = cpu::interrupts_enabled();
+        cpu::cli();
         let my_bit = 1u64 << percpu::cpu_index();
 
         // 1. Always perform the local invalidation if our CPU is in `target_mask`.
@@ -102,14 +107,13 @@ mod imp {
         // 2. Fast path: no remote online CPU needs a flush.
         let online = percpu::online_mask();
         if (target_mask & online & !my_bit) == 0 {
+            if irq_was_enabled {
+                cpu::sti();
+            }
             return;
         }
 
-        // 3. Remote shootdown: disable interrupts, acquire `SHOOTDOWN_LOCK`
-        //    while servicing any incoming shootdown targeted at us.
-        let irq_was_enabled = cpu::interrupts_enabled();
-        cpu::cli();
-
+        // 3. Acquire `SHOOTDOWN_LOCK` while servicing any incoming shootdown.
         while SHOOTDOWN_LOCK
             .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_err()

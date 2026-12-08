@@ -63,8 +63,14 @@ pub trait ProcessOps {
     fn terminate_child(&self, _pid: u64) -> Result<(), Errno> {
         Err(Errno::EOPNOTSUPP)
     }
+    fn signal_process(&self, _pid: u64, _signal: i32) -> Result<(), Errno> {
+        Err(Errno::EOPNOTSUPP)
+    }
     fn set_signal_mask(&self, mask: u64);
     fn credentials(&self) -> Credentials;
+    fn file_creation_mask(&self, _replacement: Option<u16>) -> u16 {
+        0
+    }
     fn change_credentials(&self, change: CredentialChange) -> Result<(), Errno>;
     /// Wait for a child (`None`: any child) to exit; returns its pid and
     /// exit status, or `None` with `no_hang` when none has exited yet.
@@ -190,8 +196,14 @@ pub fn dispatch<M: UserMemory>(context: &Context<M>, number: u64, args: [u64; 6]
             Ok(0)
         }),
         POLL => descriptor::poll(context, a0, a1, a2 as i32),
+        #[cfg(not(host_model))]
+        PSELECT6 => descriptor::pselect(context, args),
         PIPE2 => descriptor::pipe2(context, a0, a1),
         FCNTL => descriptor::fcntl(context, a0, a1, a2),
+        FTRUNCATE if a1 as i64 >= 0 => fd(a0)
+            .and_then(|fd| context.vfs.ftruncate(context.files, fd, a1))
+            .map(|()| 0),
+        FTRUNCATE => Err(Errno::EINVAL),
         LSEEK => lseek(context, a0, a1, a2),
         MMAP => memory::mmap(context, a0, a1, a2, a3, a4, a5),
         MPROTECT => memory::mprotect(context.process, a0, a1, a2),
@@ -200,6 +212,13 @@ pub fn dispatch<M: UserMemory>(context: &Context<M>, number: u64, args: [u64; 6]
         RT_SIGACTION => signal::action(context, a0 as i32, a1, a2, a3),
         RT_SIGPROCMASK => signal::mask(context, a0 as i32, a1, a2, a3),
         IOCTL => ioctl(context, a0, a1, a2),
+        ACCESS if a1 <= 7 => path(context, a0).and_then(|name| {
+            context
+                .vfs
+                .access(&name, a1 as u16, &context.process.credentials())
+                .map(|()| 0)
+        }),
+        ACCESS => Err(Errno::EINVAL),
         SCHED_YIELD => {
             context.process.sched_yield();
             Ok(0)
@@ -266,11 +285,18 @@ pub fn dispatch<M: UserMemory>(context: &Context<M>, number: u64, args: [u64; 6]
         EXECVE => execve(context, a0, a1, a2),
         GETCWD => getcwd(context, a0, a1),
         CHDIR => chdir(context, a0),
+        UMASK => Ok(context
+            .process
+            .file_creation_mask(Some(a0 as u16 & 0o777))
+            .into()),
         EXIT => return Outcome::ExitThread((a0 & 0xff) as i32),
         EXIT_GROUP => return Outcome::ExitGroup((a0 & 0xff) as i32),
         WAIT4 => wait4(context, a0, a1, a2, a3),
         KILL if a0 > 0 && a0 <= i32::MAX as u64 && a1 == 9 => {
             context.process.terminate_child(a0).map(|()| 0)
+        }
+        KILL if a0 > 0 && a0 <= i32::MAX as u64 && a1 <= 64 => {
+            context.process.signal_process(a0, a1 as i32).map(|()| 0)
         }
         KILL => Err(Errno::EINVAL),
         RENAME => path(context, a0)
@@ -284,7 +310,11 @@ pub fn dispatch<M: UserMemory>(context: &Context<M>, number: u64, args: [u64; 6]
         MKDIR => path(context, a0).and_then(|path| {
             context
                 .vfs
-                .mkdir_as(&path, a1 as u16, &context.process.credentials())
+                .mkdir_as(
+                    &path,
+                    a1 as u16 & !context.process.file_creation_mask(None),
+                    &context.process.credentials(),
+                )
                 .map(|()| 0)
         }),
         RMDIR => path(context, a0).and_then(|path| {
@@ -761,7 +791,7 @@ fn open<M: UserMemory>(
         context.files,
         &path,
         flags,
-        mode,
+        mode & !context.process.file_creation_mask(None),
         &credentials,
     )?))
 }
@@ -1006,6 +1036,10 @@ mod kernel {
             crate::scheduler::terminate_child(process_id(0)?, ProcessId(pid))
         }
 
+        fn signal_process(&self, pid: u64, signal: i32) -> Result<(), Errno> {
+            crate::scheduler::signal_process(ProcessId(pid), signal)
+        }
+
         fn signal_mask(&self) -> u64 {
             crate::scheduler::current_signal_mask()
         }
@@ -1022,6 +1056,15 @@ mod kernel {
                 .expect("current process exists")
                 .credentials
                 .clone()
+        }
+
+        fn file_creation_mask(&self, replacement: Option<u16>) -> u16 {
+            let pid = current_process().expect("syscall is running in a process");
+            let mut table = crate::scheduler::PROCESSES.lock();
+            let process = table.process_mut(pid).expect("current process exists");
+            replacement.map_or(process.file_creation_mask, |mask| {
+                core::mem::replace(&mut process.file_creation_mask, mask)
+            })
         }
 
         fn change_credentials(&self, change: CredentialChange) -> Result<(), Errno> {

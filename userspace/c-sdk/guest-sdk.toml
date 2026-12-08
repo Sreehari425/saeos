@@ -1,0 +1,15 @@
+[[tree]]
+source = "../../target/saeos-sdk/include"
+target = "/usr/include"
+
+[[file]]
+source = "../../target/saeos-sdk/lib/libc.a"
+target = "/usr/lib/libc.a"
+
+[[file]]
+source = "../../target/saeos-sdk/lib/crt1.o"
+target = "/usr/lib/crt1.o"
+
+[[file]]
+source = "../../target/saeos-sdk/lib/user.ld"
+target = "/usr/lib/saeos/user.ld"

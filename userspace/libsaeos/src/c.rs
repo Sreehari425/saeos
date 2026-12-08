@@ -16,7 +16,7 @@ use alloc::alloc::{Layout, alloc, dealloc, realloc as resize};
 use core::ffi::{c_char, c_int};
 
 /// A raw result as C wants it: the value, or -1 with `errno` set.
-fn c_result(result: i64) -> isize {
+pub(crate) fn c_result(result: i64) -> isize {
     match check(result) {
         Ok(value) => value as isize,
         Err(error) => {
@@ -26,7 +26,7 @@ fn c_result(result: i64) -> isize {
     }
 }
 
-unsafe fn c_bytes<'a>(text: *const c_char) -> &'a [u8] {
+pub(crate) unsafe fn c_bytes<'a>(text: *const c_char) -> &'a [u8] {
     unsafe { c_string(text as *const u8) }
 }
 
@@ -40,11 +40,16 @@ pub unsafe extern "C" fn write(fd: c_int, buffer: *const u8, count: usize) -> is
     c_result(unsafe { raw::syscall3(raw::nr::WRITE, fd as u64, buffer as u64, count as u64) })
 }
 
-#[unsafe(no_mangle)]
+#[cfg_attr(not(feature = "c-sdk"), unsafe(no_mangle))]
+#[cfg_attr(feature = "c-sdk", unsafe(export_name = "__saeos_open"))]
 pub unsafe extern "C" fn open(path: *const c_char, flags: c_int, mode: u32) -> c_int {
     c_result(unsafe { raw::syscall3(raw::nr::OPEN, path as u64, flags as u64, u64::from(mode)) })
         as c_int
 }
+
+#[cfg(feature = "c-sdk")]
+#[unsafe(no_mangle)]
+pub static mut environ: *mut *mut c_char = core::ptr::null_mut();
 
 #[unsafe(no_mangle)]
 pub extern "C" fn close(fd: c_int) -> c_int {
@@ -54,6 +59,11 @@ pub extern "C" fn close(fd: c_int) -> c_int {
 /// Flush stdout and exit.
 #[unsafe(no_mangle)]
 pub extern "C" fn exit(code: c_int) -> ! {
+    #[cfg(feature = "c-sdk")]
+    unsafe {
+        crate::c_std::run_exit_handlers();
+        crate::c_stdio::fflush(core::ptr::null_mut());
+    }
     crate::process::exit(code)
 }
 
@@ -171,6 +181,9 @@ pub unsafe extern "C" fn strcpy(destination: *mut c_char, source: *const c_char)
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn getenv(name: *const c_char) -> *const c_char {
     let name = unsafe { c_bytes(name) };
+    #[cfg(feature = "c-sdk")]
+    let environment = unsafe { environ }.cast::<*const u8>().cast_const();
+    #[cfg(not(feature = "c-sdk"))]
     let environment = crate::env::raw_environment();
     if environment.is_null() {
         return core::ptr::null();
@@ -192,13 +205,18 @@ pub unsafe extern "C" fn getenv(name: *const c_char) -> *const c_char {
 /// Write `text` and a newline to stdout (after anything buffered).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn puts(text: *const c_char) -> c_int {
-    crate::io::flush();
-    let text = unsafe { c_bytes(text) };
-    match crate::io::write_all(1, text).and_then(|()| crate::io::write_all(1, b"\n")) {
-        Ok(()) => 0,
-        Err(error) => {
-            set_errno(error);
-            -1
+    #[cfg(feature = "c-sdk")]
+    return unsafe { crate::c_stdio::puts(text) };
+    #[cfg(not(feature = "c-sdk"))]
+    {
+        crate::io::flush();
+        let text = unsafe { c_bytes(text) };
+        match crate::io::write_all(1, text).and_then(|()| crate::io::write_all(1, b"\n")) {
+            Ok(()) => 0,
+            Err(error) => {
+                set_errno(error);
+                -1
+            }
         }
     }
 }

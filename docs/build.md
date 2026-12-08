@@ -103,6 +103,42 @@ the PC. Log in on the graphical console, run `echo USBKey`, and check that
 Ctrl-C interrupts `sleep 30` and that `echo $?` prints `130`. Record the PC
 model, firmware version, keyboard model, and physical port used.
 
+## Static C SDK and build tools
+
+`make c-sdk` stages the x86-64 SaeOS C SDK in `target/saeos-sdk`. It
+requires host Clang, LLD, and LLVM archive tools in addition to the pinned
+Rust toolchain. The compiler wrapper selects the SaeOS sysroot and startup
+object.
+
+```sh
+target/saeos-sdk/saeos-cc -std=c11 -O2 hello.c -o target/hello
+```
+
+The SDK includes a static archive, a C startup object, a linker script, and
+headers. Its runtime uses the C locale and UTC. The supported interfaces are
+the ones declared in the SDK headers. Formatted I/O currently supports the
+integer, string, and character conversions used by the ports, plus fixed-point
+output and pointer formatting.
+
+`make headers_check` checks the staged headers and verifies the generated
+display ABI header when cbindgen 0.29.4 is installed. Use `make headers_generate`
+to regenerate that header.
+
+`make initramfs-dev` builds `target/initramfs-dev.cpio` with the SDK headers
+under `/usr/include`, `libc.a` and `crt1.o` under `/usr/lib`, and the linker
+script at `/usr/lib/saeos/user.ld`. Boot the developer image with `make run-dev`
+and run `cat /usr/include/stdio.h` at the SaeOS prompt.
+
+`make nasm-port make-port` builds the two guest tools in
+`target/saeos-ports/bin`. `make c-sdk-test` boots the C startup, file, and
+process tests in QEMU.
+`make nasm-port-test` compares guest NASM 3.02's kernel assembly outputs with
+host NASM 3.02. `make make-port-test` runs GNU Make 4.4.1 and a recursive
+pipe jobserver in SaeOS, then checks incremental builds and failure handling.
+The port builds use checksum-verified release archives in
+`target/saeos-ports/distfiles`, downloading them on the first build when
+needed. The guest requires RTC support for build timestamps.
+
 ## Configuration
 
 SaeOS uses a small, declarative kernel configuration system.

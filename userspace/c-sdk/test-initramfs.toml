@@ -1,0 +1,14 @@
+[[file]]
+source = "../../target/saeos-sdk/tests/smoke"
+target = "/test/smoke"
+mode = 0o755
+
+[[file]]
+source = "../../target/saeos-sdk/tests/file-test"
+target = "/test/files"
+mode = 0o755
+
+[[file]]
+source = "../../target/saeos-sdk/tests/process-test"
+target = "/test/process"
+mode = 0o755

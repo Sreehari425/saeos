@@ -21,6 +21,7 @@ pub mod nr {
     pub const RT_SIGPROCMASK: u64 = 14;
     pub const RT_SIGRETURN: u64 = 15;
     pub const IOCTL: u64 = 16;
+    pub const ACCESS: u64 = 21;
     pub const SCHED_YIELD: u64 = 24;
     pub const DUP: u64 = 32;
     pub const DUP2: u64 = 33;
@@ -43,6 +44,7 @@ pub mod nr {
     pub const WAIT4: u64 = 61;
     pub const KILL: u64 = 62;
     pub const FCNTL: u64 = 72;
+    pub const FTRUNCATE: u64 = 77;
     pub const GETCWD: u64 = 79;
     pub const CHDIR: u64 = 80;
     pub const RENAME: u64 = 82;
@@ -51,6 +53,7 @@ pub mod nr {
     pub const UNLINK: u64 = 87;
     pub const CHMOD: u64 = 90;
     pub const CHOWN: u64 = 92;
+    pub const UMASK: u64 = 95;
     pub const GETUID: u64 = 102;
     pub const GETGID: u64 = 104;
     pub const SETUID: u64 = 105;
@@ -74,6 +77,7 @@ pub mod nr {
     pub const EXIT: u64 = 60;
     pub const EXIT_GROUP: u64 = 231;
     pub const TGKILL: u64 = 234;
+    pub const PSELECT6: u64 = 270;
     pub const ACCEPT4: u64 = 288;
     pub const PIPE2: u64 = 293;
     pub const CLOSE_RANGE: u64 = 436;
@@ -218,6 +222,8 @@ pub const O_WRONLY: u64 = 1;
 pub const O_RDWR: u64 = 2;
 pub const O_CREAT: u64 = 0o100;
 pub const O_TRUNC: u64 = 0o1000;
+pub const O_DIRECTORY: u64 = 0o200000;
+pub const O_CLOEXEC: u64 = 0o2000000;
 
 /// The child's pid in the parent, 0 in the child, or a negative errno.
 pub fn fork() -> i64 {

@@ -33,16 +33,28 @@ pub enum Flavour {
 
 /// Build the image described by the manifest at `path`.
 pub fn load(path: &Path, flavour: Flavour) -> Result<Image, String> {
+    let mut image = Image::default();
+    load_into(&mut image, path, flavour)?;
+    Ok(image)
+}
+
+/// Add a manifest to an image, resolving its sources relative to that manifest.
+pub fn load_into(image: &mut Image, path: &Path, flavour: Flavour) -> Result<(), String> {
     let text =
         std::fs::read_to_string(path).map_err(|error| format!("{}: {error}", path.display()))?;
     let base = path.parent().unwrap_or(Path::new("."));
-    parse(&text, base, flavour).map_err(|error| format!("{}: {error}", path.display()))
+    parse_into(image, &text, base, flavour).map_err(|error| format!("{}: {error}", path.display()))
 }
 
 /// Build the image from manifest `text`; sources are relative to `base`.
 pub fn parse(text: &str, base: &Path, flavour: Flavour) -> Result<Image, String> {
-    let table: toml::Table = text.parse().map_err(|error| format!("{error}"))?;
     let mut image = Image::default();
+    parse_into(&mut image, text, base, flavour)?;
+    Ok(image)
+}
+
+fn parse_into(image: &mut Image, text: &str, base: &Path, flavour: Flavour) -> Result<(), String> {
+    let table: toml::Table = text.parse().map_err(|error| format!("{error}"))?;
     for (key, value) in &table {
         let items = value
             .as_array()
@@ -55,7 +67,7 @@ pub fn parse(text: &str, base: &Path, flavour: Flavour) -> Result<Image, String>
             match key.as_str() {
                 "tree" => {
                     reject_unknown(item, &["source", "target"])?;
-                    add_tree(&mut image, &base.join(string(item, "source")?), target)?;
+                    add_tree(image, &base.join(string(item, "source")?), target)?;
                 }
                 "file" => {
                     reject_unknown(item, &["source", "target", "mode", "uid", "gid", "test"])?;
@@ -80,7 +92,7 @@ pub fn parse(text: &str, base: &Path, flavour: Flavour) -> Result<Image, String>
             }
         }
     }
-    Ok(image)
+    Ok(())
 }
 
 fn metadata(table: &toml::Table, default_mode: u32) -> Result<Metadata, String> {

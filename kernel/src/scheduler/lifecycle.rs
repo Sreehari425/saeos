@@ -343,6 +343,16 @@ pub fn set_current_signal_mask(mask: u64) -> u64 {
     })
 }
 
+pub fn set_wait_signal_mask(mask: u64) {
+    with_scheduler(|scheduler| {
+        let current = scheduler.current().expect("pselect without a current task");
+        let task = scheduler.task_mut(current).expect("pselect task");
+        debug_assert!(task.saved_wait_mask.is_none());
+        task.saved_wait_mask = Some(task.signal_mask);
+        task.signal_mask = crate::process::signals::sanitize_mask(mask);
+    });
+}
+
 pub fn set_clear_child_tid(uaddr: Option<u64>) -> u64 {
     with_scheduler(|scheduler| {
         let Some(current) = scheduler.current() else {
@@ -569,7 +579,38 @@ pub fn tgkill(tgid: ProcessId, tid: TaskId, signal: i32) -> Result<(), crate::fs
     Ok(())
 }
 
-fn wake_signaled(tasks: &[TaskId]) {
+pub fn signal_process(target: ProcessId, signal: i32) -> Result<(), crate::fs::Errno> {
+    use crate::fs::Errno;
+    use crate::process::signals::supported;
+
+    if signal != 0 && !supported(signal) {
+        return Err(Errno::EINVAL);
+    }
+    let caller = current_process().ok_or(Errno::ESRCH)?;
+    let signaled = {
+        let mut table = PROCESSES.lock();
+        let caller_uid = table.process(caller).ok_or(Errno::ESRCH)?.credentials.uid;
+        let process = table.process_mut(target).ok_or(Errno::ESRCH)?;
+        if caller_uid != 0 && caller_uid != process.credentials.uid {
+            return Err(Errno::EPERM);
+        }
+        if signal == 0 || process.exit_status.is_some() {
+            return Ok(());
+        }
+        let action = process.signals.action(signal);
+        if target == crate::process::INIT_PID && action.handler == 0 && !action.ignores(signal) {
+            return Err(Errno::EPERM);
+        }
+        if !process.signals.queue_process(signal) {
+            return Ok(());
+        }
+        process.threads.clone()
+    };
+    wake_signaled(&signaled);
+    Ok(())
+}
+
+pub(super) fn wake_signaled(tasks: &[TaskId]) {
     if tasks.is_empty() {
         return;
     }
@@ -597,6 +638,13 @@ enum UserReturnAction {
 #[unsafe(no_mangle)]
 pub extern "sysv64" fn saeos_prepare_user_return(
     frame: &mut crate::arch::x86_64::syscall::UserFrame,
+) {
+    prepare_user_return(frame, None);
+}
+
+pub fn prepare_user_return(
+    frame: &mut crate::arch::x86_64::syscall::UserFrame,
+    restart_syscall: Option<u64>,
 ) {
     use crate::arch::x86_64::{fpu, syscall::from_user};
     use crate::mm::uaccess::copy_to_user;
@@ -626,14 +674,16 @@ pub extern "sysv64" fn saeos_prepare_user_return(
             return UserReturnAction::ExitThread(ExitStatus(0));
         }
         let old_mask = task.signal_mask;
+        let restored = task.saved_wait_mask.take().unwrap_or(old_mask);
         let Some((signal, action, new_mask)) = process
             .signals
             .take_pending_for(&mut task.pending_signals, old_mask)
         else {
+            task.signal_mask = restored;
             return UserReturnAction::Continue;
         };
         task.signal_mask = new_mask;
-        UserReturnAction::Signal(signal, action, old_mask)
+        UserReturnAction::Signal(signal, action, restored)
     });
 
     let (signal, action, mask) = match decision {
@@ -665,6 +715,14 @@ pub extern "sysv64" fn saeos_prepare_user_return(
         fpu: FpuState::INITIAL,
         mask,
     };
+    if action.flags & crate::process::signals::SA_RESTART != 0
+        && let Some(number) = restart_syscall
+    {
+        // SYSCALL is two bytes. Replay it after the handler, with the
+        // original arguments still in the saved registers.
+        saved.frame.rip -= 2;
+        saved.frame.rax = number;
+    }
     // The kernel never uses FPU/SSE registers except to save/restore user state.
     unsafe { fpu::save(&mut saved.fpu) };
     let stored = with_scheduler(|scheduler| {

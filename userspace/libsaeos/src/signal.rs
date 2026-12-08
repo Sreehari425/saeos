@@ -50,7 +50,7 @@ core::arch::global_asm!(
 );
 
 unsafe extern "C" {
-    fn saeos_sigreturn();
+    pub(crate) fn saeos_sigreturn();
 }
 
 /// Install a one-argument handler, or select the default or ignored disposition.

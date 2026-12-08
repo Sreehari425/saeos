@@ -173,8 +173,12 @@ unsafe extern "sysv64" {
 /// Called by the entry stub with interrupts enabled, on the task's kernel
 /// stack. `exit` never returns here; every other call writes rax.
 extern "sysv64" fn saeos_syscall_rust(frame: &mut UserFrame) {
+    use crate::syscall::numbers::*;
+
     crate::scheduler::exit_if_termination_pending();
-    if frame.rax == crate::syscall::numbers::RT_SIGRETURN {
+    let number = frame.rax;
+    let mut restart = None;
+    if number == RT_SIGRETURN {
         cli();
         if let Err(error) = crate::scheduler::return_from_signal(frame) {
             frame.rax = (-i64::from(error.code())) as u64;
@@ -184,11 +188,16 @@ extern "sysv64" fn saeos_syscall_rust(frame: &mut UserFrame) {
             frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8, frame.r9,
         ];
         frame.rax = crate::syscall::dispatch_current(frame.rax, args) as u64;
+        if frame.rax as i64 == -i64::from(crate::fs::Errno::EINTR.code())
+            && matches!(number, READ | WRITE | WAIT4)
+        {
+            restart = Some(number);
+        }
         // All syscall resources have been released. Keep interrupts off
         // through signal delivery and IRET.
         cli();
     }
-    crate::scheduler::saeos_prepare_user_return(frame);
+    crate::scheduler::prepare_user_return(frame, restart);
 }
 
 /// Enable `syscall`/`sysret` and point `syscall` at the entry stub.
