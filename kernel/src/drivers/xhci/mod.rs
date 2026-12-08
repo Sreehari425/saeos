@@ -2,6 +2,7 @@
 
 mod controller;
 mod protocol;
+mod quirks;
 mod ring;
 
 use alloc::vec::Vec;

@@ -403,6 +403,7 @@ impl Controller {
         if !wait(TIMEOUT_MS, || regs.read(USBSTS) & HALTED == 0) {
             return Err("controller did not start");
         }
+        super::quirks::apply_pci_quirks(device);
         Ok(controller)
     }
 

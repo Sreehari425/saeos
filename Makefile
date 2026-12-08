@@ -73,6 +73,7 @@ UEFI_TEST_IMAGE := ./scripts/runner-uefi-x86_64.sh target/$(UEFI_TARGET)/debug/$
 
 .PHONY: check-std-lock userspace initramfs initramfs-test all bios uefi asm asm-bios asm-uefi run run-uefi run-debug run-uefi-debug debug debug-uefi gdb gdb-uefi symbolize check menuconfig defconfig tinyconfig olddefconfig savedefconfig
 .PHONY: net-test net-peer-test tcp-test prep-sshd run-sshd ssh-dev-image ssh-test rng-test usb-keyboard-test usb-keyboard-iso
+.PHONY: netboot netboot-serve netboot-test
 .PHONY: fb-multi-test modeset-test gpu-modeset-test virtio-gpu-virgl-test
 .PHONY: dev-gpu dev-gpu-bios
 .PHONY: authors
@@ -686,6 +687,18 @@ iso: olddefconfig initramfs
 	cargo build -p $(KERNEL) --target $(UEFI_TARGET) $(FEATURE_ARGS)
 	CMDLINE='$(CMDLINE)' ./scripts/make-iso.sh target/$(BIOS_TARGET)/debug/$(KERNEL) target/$(UEFI_TARGET)/debug/$(KERNEL).efi $(INITRAMFS_IMAGE) $(ISO_IMAGE)
 
+# Publish BIOS PXE files separately from the long-running LAN server.
+NETBOOT_ROOT ?= target/saeos-netboot
+NETBOOT_HTTP_PORT ?= 8090
+NETBOOT_KERNEL := target/$(BIOS_TARGET)/debug/$(KERNEL)
+netboot: private export CMDLINE := $(CMDLINE)
+netboot: olddefconfig initramfs
+	cargo build -p $(KERNEL) --target $(BIOS_TARGET) $(FEATURE_ARGS)
+	./scripts/make-netboot.sh $(NETBOOT_KERNEL) $(INITRAMFS_IMAGE) "$(NETBOOT_ROOT)"
+
+netboot-serve: netboot
+	./scripts/serve-netboot.sh "$(NETBOOT_ROOT)" "$(NETBOOT_IFACE)" "$(NETBOOT_NETWORK)" "$(NETBOOT_MAC)" "$(NETBOOT_HTTP_PORT)"
+
 # Physical USB keyboard validation image, independent of the saved configuration.
 usb-keyboard-iso: initramfs
 	$(USB_KEYBOARD_BUILD) --target $(BIOS_TARGET) --features $(USB_KEYBOARD_FEATURES),vga-text
@@ -707,6 +720,17 @@ iso-test: userspace
 	ISO_FIRMWARE=bios ISO_MEDIUM=usb $(ISO_TEST_RUN)
 	ISO_FIRMWARE=uefi ISO_MEDIUM=cdrom $(ISO_TEST_RUN)
 	ISO_FIRMWARE=uefi ISO_MEDIUM=usb $(ISO_TEST_RUN)
+
+netboot-test: userspace
+	cargo build -p $(KERNEL) --target $(BIOS_TARGET) --features $(BIOS_TEST_FEATURES),user-test
+	@set -eu; \
+	work=$$(mktemp -d "$(abspath target)/saeos-netboot-test.XXXXXX"); \
+	trap 'rm -rf -- "$$work"' EXIT; \
+	$(MKINITRAMFS) build scripts/iso-test-initramfs.toml -o "$$work/initramfs.cpio"; \
+	cp target/x86_64-saeos/release/hello "$$work/hello"; \
+	printf '%s\n' '[[file]]' 'source = "hello"' 'target = "/bin/hello-next"' 'mode = 0o755' > "$$work/next.toml"; \
+	$(MKINITRAMFS) build "$$work/next.toml" -o "$$work/next.cpio"; \
+	./scripts/test-netboot.sh $(NETBOOT_KERNEL) "$$work/initramfs.cpio" "$$work" $(ACCEL_ARGS)
 
 # The interactive shell as init, typed at: "echo typed-ok", "cd /etc",
 # "pwd", "exit 5" (the exit status is the verdict).
@@ -889,6 +913,7 @@ help:
 	@echo "  badapple-data (convert Bad Apple video into initramfs/badapple/ for /bin/badapple)"
 	@echo "  prep-sshd sets the SaeOS development password; run-sshd starts QEMU with host SSH"
 	@echo "  iso: target/saeos.iso for BIOS and UEFI, CD or USB stick (CMDLINE built in)"
+	@echo "  netboot netboot-serve netboot-test (publish, publish and serve, or test BIOS PXE)"
 	@echo "  menuconfig defconfig tinyconfig olddefconfig savedefconfig"
 	@echo "  test boot-test iommu-test smp-test smp-stress user-test net-test net-peer-test tcp-test ssh-test rng-test usb-keyboard-test sound-test fb-test virtio-gpu-test badapple-test iso-test usb-keyboard-iso host-test miri mm-stress mm-stress-uefi mm-guard-test fault-test panic-lock-test"
 	@echo "  fb-multi-test modeset-test gpu-modeset-test virtio-gpu-virgl-test (the VirGL test needs a QEMU OpenGL display backend)"

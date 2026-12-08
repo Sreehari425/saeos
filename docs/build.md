@@ -88,6 +88,43 @@ UEFI from a CD, the initramfs must stay under about 30 MiB (El Torito's
 limit); from a USB stick any size boots. `make iso-test` boots an ISO in
 QEMU all four ways.
 
+## Booting a test PC over the network
+
+`make netboot` publishes the configured BIOS kernel and standard initramfs to
+`target/saeos-netboot`. On the test PC, enable the onboard LAN boot ROM and
+select its **Legacy LAN / PXE** boot entry. Plug the PC into the same LAN as the
+build machine. The build machine can use Wi-Fi if the access point forwards
+the wired client's PXE requests to it.
+
+Build, publish, and start the server with one command on the build machine.
+
+```sh
+make netboot-serve NETBOOT_IFACE=wlp2s0 NETBOOT_NETWORK=192.168.1.0 \
+  NETBOOT_MAC=02:00:00:00:00:01 CMDLINE='loglevel=debug saeos.tty=shared'
+```
+
+Replace the example values with the build machine's LAN interface, its IPv4
+network address, and the test PC's Ethernet MAC shown by its PXE screen or
+router. The server uses `sudo` to open the PXE ports and logs requests in that
+terminal. The router continues assigning addresses, and the bench PC receives
+its boot file from the build machine. GRUB uses the build machine's address on
+the selected interface for the rest of the boot. It fetches the initramfs over
+HTTP on port 8090. Set `NETBOOT_HTTP_PORT` to use another port. Press Ctrl-C to
+stop both servers.
+
+For each build, rerun `make netboot` in another terminal with the desired
+`CMDLINE`, then reboot the test PC. The server uses the same directory and
+needs no restart. `NETBOOT_ROOT` overrides the directory for both targets.
+Previous payloads are retained for in-progress boots. To reclaim their space,
+stop the server and clear the staging directory before publishing again.
+
+If the firmware tries PXE but the server sees no request, run
+`sudo tcpdump -ni wlp2s0 -vv 'udp and (port 67 or port 68 or port 4011)'`
+with the actual interface and look for `PXEClient` as the test PC boots. If
+the access point separates Wi-Fi from Ethernet, connect both machines to the
+same wired LAN for the first test. `make netboot-test KVM=false` exercises the
+PXE path through QEMU's DHCP/TFTP server on an isolated virtual network.
+
 ## USB keyboard validation
 
 Enable **USB keyboard input** in `make menuconfig` to use a directly

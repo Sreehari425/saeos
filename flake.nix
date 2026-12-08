@@ -307,6 +307,9 @@
               llvmPackages.clang-unwrapped
               lld
               gnumake
+              dnsmasq
+              iproute2
+              util-linux
               gdb
               # The test and media scripts (check-wav.py, bav.py, ...) and
               # make badapple-data.
