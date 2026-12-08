@@ -1,6 +1,7 @@
 //! Generate the SaeOS C SDK header tree (`target/saeos-sdk/include/`) from
 //! `#[c_api(...)]`-annotated Rust items in `userspace/libsaeos/src/` and
-//! shared ABI modules like `shared/graphics/display_public.rs`.
+//! shared ABI modules like `shared/graphics/display_public.rs`, and optionally
+//! verify that every declared symbol is exported by `libc.a`.
 
 mod templates;
 
@@ -8,16 +9,25 @@ use saeos_c_api_core::{
     ALLOWED_HEADERS, CDecl, find_c_api_attr, has_raw_export_attr, render_item, render_plain_const,
     render_plain_struct,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 use syn::{Item, Visibility};
 
 /// Non-header runtime entry symbols in `libsaeos` that are intentionally
 /// exported via `#[unsafe(no_mangle)]` without `#[c_api(...)]`.
 const INTERNAL_EXPORTS: &[&str] = &["_start", "__saeos_start_c", "saeos_main"];
+
+/// Prototypes emitted statically in `string.h` and provided by
+/// `compiler-builtins` (`compiler-builtins-mem`) rather than `libsaeos`.
+const COMPILER_BUILTINS_SYMBOLS: &[(&str, &str)] = &[
+    ("memcpy", "string.h"),
+    ("memmove", "string.h"),
+    ("memset", "string.h"),
+    ("memcmp", "string.h"),
+];
 
 #[derive(Default)]
 struct HeaderBuckets {
@@ -26,6 +36,7 @@ struct HeaderBuckets {
     consts: Vec<(String, String)>,
     statics: Vec<String>,
     functions: Vec<String>,
+    exported_symbols: Vec<String>,
 }
 
 impl HeaderBuckets {
@@ -34,8 +45,14 @@ impl HeaderBuckets {
             CDecl::Typedef(s) => self.typedefs.push(s),
             CDecl::Struct(s) => self.structs.push(s),
             CDecl::Const { name, value } => self.consts.push((name, value)),
-            CDecl::Static(s) => self.statics.push(s),
-            CDecl::Function(s) => self.functions.push(s),
+            CDecl::Static { name, decl } => {
+                self.exported_symbols.push(name);
+                self.statics.push(decl);
+            }
+            CDecl::Function { name, decl } => {
+                self.exported_symbols.push(name);
+                self.functions.push(decl);
+            }
         }
     }
 }
@@ -43,6 +60,8 @@ impl HeaderBuckets {
 fn main() -> ExitCode {
     let mut args = env::args().skip(1);
     let mut output: Option<PathBuf> = None;
+    let mut verify_archive: Option<PathBuf> = None;
+    let mut nm_tool = env::var("SAEOS_NM").unwrap_or_else(|_| "llvm-nm".into());
     let mut root = PathBuf::from(".");
 
     while let Some(arg) = args.next() {
@@ -54,6 +73,20 @@ fn main() -> ExitCode {
                 };
                 output = Some(PathBuf::from(path));
             }
+            "--verify-archive" => {
+                let Some(path) = args.next() else {
+                    eprintln!("mkheaders: missing argument for --verify-archive");
+                    return ExitCode::FAILURE;
+                };
+                verify_archive = Some(PathBuf::from(path));
+            }
+            "--nm" => {
+                let Some(tool) = args.next() else {
+                    eprintln!("mkheaders: missing argument for --nm");
+                    return ExitCode::FAILURE;
+                };
+                nm_tool = tool;
+            }
             "--root" => {
                 let Some(path) = args.next() else {
                     eprintln!("mkheaders: missing argument for --root");
@@ -62,7 +95,9 @@ fn main() -> ExitCode {
                 root = PathBuf::from(path);
             }
             "--help" | "-h" => {
-                println!("Usage: mkheaders --output <include-dir> [--root <repo-root>]");
+                println!(
+                    "Usage: mkheaders [--output <include-dir>] [--verify-archive <libc.a>] [--nm <llvm-nm>] [--root <repo-root>]"
+                );
                 return ExitCode::SUCCESS;
             }
             other => {
@@ -72,29 +107,57 @@ fn main() -> ExitCode {
         }
     }
 
-    let Some(output_dir) = output else {
-        eprintln!("mkheaders: --output <include-dir> is required");
+    if output.is_none() && verify_archive.is_none() {
+        eprintln!("mkheaders: pass --output <include-dir> and/or --verify-archive <libc.a>");
         return ExitCode::FAILURE;
-    };
+    }
 
-    match generate_headers(&root, &output_dir) {
-        Ok(count) => {
-            if env::var_os("MKHEADERS_VERBOSE").is_some() {
-                eprintln!(
-                    "mkheaders: generated {count} headers in {}",
-                    output_dir.display()
-                );
-            }
-            ExitCode::SUCCESS
-        }
+    let headers = match collect_workspace_headers(&root) {
+        Ok(headers) => headers,
         Err(error) => {
             eprintln!("mkheaders: {error}");
-            ExitCode::FAILURE
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if let Some(output_dir) = &output {
+        match write_headers(&headers, output_dir) {
+            Ok(count) => {
+                if env::var_os("MKHEADERS_VERBOSE").is_some() {
+                    eprintln!(
+                        "mkheaders: generated {count} headers in {}",
+                        output_dir.display()
+                    );
+                }
+            }
+            Err(error) => {
+                eprintln!("mkheaders: {error}");
+                return ExitCode::FAILURE;
+            }
         }
     }
+
+    if let Some(archive_path) = &verify_archive {
+        match verify_archive_symbols(&headers, archive_path, &nm_tool) {
+            Ok(count) => {
+                if env::var_os("MKHEADERS_VERBOSE").is_some() {
+                    eprintln!(
+                        "mkheaders: verified {count} header symbols in {}",
+                        archive_path.display()
+                    );
+                }
+            }
+            Err(error) => {
+                eprintln!("mkheaders: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    ExitCode::SUCCESS
 }
 
-fn generate_headers(root: &Path, output_dir: &Path) -> Result<usize, String> {
+fn collect_workspace_headers(root: &Path) -> Result<BTreeMap<&'static str, HeaderBuckets>, String> {
     let mut headers: BTreeMap<&'static str, HeaderBuckets> = ALLOWED_HEADERS
         .iter()
         .map(|&name| (name, HeaderBuckets::default()))
@@ -112,6 +175,13 @@ fn generate_headers(root: &Path, output_dir: &Path) -> Result<usize, String> {
     let display_public = root.join("shared/graphics/display_public.rs");
     scan_plain_abi_file(&display_public, "saeos/abi.h", &mut headers)?;
 
+    Ok(headers)
+}
+
+fn write_headers(
+    headers: &BTreeMap<&'static str, HeaderBuckets>,
+    output_dir: &Path,
+) -> Result<usize, String> {
     if output_dir.exists() {
         fs::remove_dir_all(output_dir)
             .map_err(|e| format!("failed to clean {}: {e}", output_dir.display()))?;
@@ -120,7 +190,7 @@ fn generate_headers(root: &Path, output_dir: &Path) -> Result<usize, String> {
         .map_err(|e| format!("failed to create {}: {e}", output_dir.display()))?;
 
     let mut written = 0;
-    for (&header_name, buckets) in &headers {
+    for (&header_name, buckets) in headers {
         let content = render_header_file(header_name, buckets);
         let dest = output_dir.join(header_name);
         if let Some(parent) = dest.parent() {
@@ -133,6 +203,82 @@ fn generate_headers(root: &Path, output_dir: &Path) -> Result<usize, String> {
     }
 
     Ok(written)
+}
+
+fn declared_header_symbols(
+    headers: &BTreeMap<&'static str, HeaderBuckets>,
+) -> Vec<(String, String)> {
+    let mut declared = Vec::new();
+    for (&header, buckets) in headers {
+        for sym in &buckets.exported_symbols {
+            declared.push((sym.clone(), header.to_string()));
+        }
+    }
+    for &(sym, header) in COMPILER_BUILTINS_SYMBOLS {
+        declared.push((sym.to_string(), header.to_string()));
+    }
+    declared
+}
+
+fn verify_archive_symbols(
+    headers: &BTreeMap<&'static str, HeaderBuckets>,
+    archive: &Path,
+    nm_tool: &str,
+) -> Result<usize, String> {
+    let output = Command::new(nm_tool)
+        .args(["--defined-only", "--extern-only"])
+        .arg(archive)
+        .output()
+        .map_err(|e| format!("failed to run `{nm_tool}` on {}: {e}", archive.display()))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "`{nm_tool}` failed on {}: {}",
+            archive.display(),
+            stderr.trim()
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let defined = parse_nm_defined_symbols(&stdout);
+    let declared = declared_header_symbols(headers);
+    verify_symbols_present(&declared, &defined)?;
+    Ok(declared.len())
+}
+
+fn parse_nm_defined_symbols(nm_output: &str) -> BTreeSet<String> {
+    let mut symbols = BTreeSet::new();
+    for line in nm_output.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        // `nm` output formats: `<addr> <type> <name>` or `<type> <name>`.
+        let (kind, name) = match fields.as_slice() {
+            [_, kind, name] => (*kind, *name),
+            [kind, name] if kind.len() == 1 => (*kind, *name),
+            _ => continue,
+        };
+        if matches!(kind, "T" | "D" | "B" | "R" | "W" | "V" | "C" | "S" | "G") {
+            symbols.insert(name.to_string());
+        }
+    }
+    symbols
+}
+
+fn verify_symbols_present(
+    declared: &[(String, String)],
+    defined: &BTreeSet<String>,
+) -> Result<(), String> {
+    let missing: Vec<String> = declared
+        .iter()
+        .filter(|(sym, _)| !defined.contains(sym))
+        .map(|(sym, header)| format!("{sym} ({header})"))
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "{} header-declared symbol(s) missing from libc.a: {}",
+            missing.len(),
+            missing.join(", ")
+        ));
+    }
+    Ok(())
 }
 
 fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
@@ -362,34 +508,40 @@ mod tests {
                 r#"header = "unistd.h""#,
                 r#"pub unsafe extern "C" fn execve(p: *const c_char, argv: *const *mut c_char, envp: *const *mut c_char) -> c_int { 0 }"#,
             ),
-            vec![CDecl::Function(
-                "int execve(const char *, char *const *, char *const *);".into()
-            )]
+            vec![CDecl::Function {
+                name: "execve".into(),
+                decl: "int execve(const char *, char *const *, char *const *);".into(),
+            }]
         );
         assert_eq!(
             render_snippet(
                 r#"header = "stdio.h""#,
                 r#"pub unsafe extern "C" fn snprintf(buf: *mut c_char, n: usize, fmt: *const c_char, args: ...) -> c_int { 0 }"#,
             ),
-            vec![CDecl::Function(
-                "int snprintf(char *, size_t, const char *, ...);".into()
-            )]
+            vec![CDecl::Function {
+                name: "snprintf".into(),
+                decl: "int snprintf(char *, size_t, const char *, ...);".into(),
+            }]
         );
         assert_eq!(
             render_snippet(
                 r#"header = "stdio.h""#,
                 r#"pub unsafe extern "C" fn vfprintf(f: *mut File, fmt: *const c_char, args: VaList<'_>) -> c_int { 0 }"#,
             ),
-            vec![CDecl::Function(
-                "int vfprintf(FILE *, const char *, va_list);".into()
-            )]
+            vec![CDecl::Function {
+                name: "vfprintf".into(),
+                decl: "int vfprintf(FILE *, const char *, va_list);".into(),
+            }]
         );
         assert_eq!(
             render_snippet(
                 r#"header = "stdlib.h""#,
                 r#"pub extern "C" fn abort() -> ! { loop {} }"#,
             ),
-            vec![CDecl::Function("_Noreturn void abort(void);".into())]
+            vec![CDecl::Function {
+                name: "abort".into(),
+                decl: "_Noreturn void abort(void);".into(),
+            }]
         );
     }
 
@@ -400,16 +552,21 @@ mod tests {
                 r#"header = "stdlib.h""#,
                 r#"pub extern "C" fn atexit(handler: extern "C" fn()) -> c_int { 0 }"#,
             ),
-            vec![CDecl::Function("int atexit(void (*)(void));".into())]
+            vec![CDecl::Function {
+                name: "atexit".into(),
+                decl: "int atexit(void (*)(void));".into(),
+            }]
         );
         assert_eq!(
             render_snippet(
                 r#"header = "stdlib.h""#,
                 r#"pub unsafe extern "C" fn qsort(base: *mut c_void, n: usize, sz: usize, cmp: unsafe extern "C" fn(*const c_void, *const c_void) -> c_int) {}"#,
             ),
-            vec![CDecl::Function(
-                "void qsort(void *, size_t, size_t, int (*)(const void *, const void *));".into()
-            )]
+            vec![CDecl::Function {
+                name: "qsort".into(),
+                decl: "void qsort(void *, size_t, size_t, int (*)(const void *, const void *));"
+                    .into(),
+            }]
         );
     }
 
@@ -470,14 +627,50 @@ mod tests {
     }
 
     #[test]
+    fn parses_nm_defined_external_symbols() {
+        let sample = "\
+libsaeos.o:
+0000000000000000 T printf
+0000000000000000 B environ
+0000000000000000 D stdout
+0000000000000000 W memcpy
+0000000000000000 t local_helper
+                 U undefined_sym
+";
+        let symbols = parse_nm_defined_symbols(sample);
+        assert!(symbols.contains("printf"));
+        assert!(symbols.contains("environ"));
+        assert!(symbols.contains("stdout"));
+        assert!(symbols.contains("memcpy"));
+        assert!(!symbols.contains("local_helper"));
+        assert!(!symbols.contains("undefined_sym"));
+    }
+
+    #[test]
+    fn verify_symbols_reports_missing_exports() {
+        let declared = vec![
+            ("read".into(), "unistd.h".into()),
+            ("missing_fn".into(), "stdio.h".into()),
+        ];
+        let mut defined = BTreeSet::new();
+        defined.insert("read".into());
+        let err = verify_symbols_present(&declared, &defined).unwrap_err();
+        assert!(err.contains("missing_fn (stdio.h)"), "unexpected: {err}");
+
+        defined.insert("missing_fn".into());
+        assert!(verify_symbols_present(&declared, &defined).is_ok());
+    }
+
+    #[test]
     fn generates_workspace_headers() {
         let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .unwrap()
             .parent()
             .unwrap();
+        let headers = collect_workspace_headers(repo_root).unwrap();
         let tmp = env::temp_dir().join(format!("saeos-mkheaders-test-{}", std::process::id()));
-        let count = generate_headers(repo_root, &tmp).unwrap();
+        let count = write_headers(&headers, &tmp).unwrap();
         assert_eq!(count, ALLOWED_HEADERS.len());
         let abi = fs::read_to_string(tmp.join("saeos/abi.h")).unwrap();
         assert!(abi.contains("#define ABI_VERSION 1"));

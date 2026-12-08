@@ -204,10 +204,11 @@ check-std-lock:
 		|| { echo "userspace/std-library.Cargo.lock is stale for this toolchain" >&2; exit 1; }
 
 # Kernel and userspace code built for the host and tested there
-# (tools/host-tests), plus mkinitramfs and mkheaders. `mm-test` is the old name.
+# (tools/host-tests), plus mkinitramfs, saeos-c-api-core, and mkheaders. `mm-test` is the old name.
 host-test:
 	cargo test -p host-tests
 	cargo test -p mkinitramfs
+	cargo test -p saeos-c-api-core
 	cargo test -p mkheaders
 
 mm-test: host-test
@@ -779,6 +780,7 @@ DEV_INITRAMFS_IMAGE := target/initramfs-dev.cpio
 C_PORTS := target/saeos-ports
 SAEOS_CLANG ?= clang
 SAEOS_AR ?= llvm-ar
+SAEOS_NM ?= llvm-nm
 MKHEADERS := cargo run --quiet -p mkheaders --
 
 .PHONY: c-sdk c-sdk-test nasm-port make-port nasm-port-test make-port-test c-port-fixture
@@ -798,6 +800,7 @@ c-sdk: headers_install
 	cp userspace/user.ld $(C_SDK)/lib/user.ld
 	SAEOS_CLANG=$(SAEOS_CLANG) $(C_SDK)/saeos-cc -c $(C_SDK_SRC)/crt1.S -o $(C_SDK)/lib/crt1.o
 	cp target/c-sdk-rust/x86_64-saeos/release/liblibsaeos.a $(C_SDK)/lib/libc.a
+	$(MKHEADERS) --verify-archive $(C_SDK)/lib/libc.a --nm $(SAEOS_NM)
 
 initramfs-dev: userspace c-sdk
 	$(MKINITRAMFS) build initramfs.toml --add-manifest $(C_SDK_GUEST) -o $(DEV_INITRAMFS_IMAGE)

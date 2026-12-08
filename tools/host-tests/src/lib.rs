@@ -193,9 +193,14 @@ fn ssh_user_signature_cannot_replay_across_sessions() {
 }
 
 #[cfg(test)]
+mod c_abi_tests;
+#[cfg(test)]
 #[path = "../../../kernel/src/drivers/keymap.rs"]
 mod keymap;
 #[cfg(test)]
 mod mouse_tests;
 #[cfg(test)]
 mod usb_keyboard_tests;
+#[cfg(test)]
+#[path = "../../../userspace/libsaeos/src/c_types.rs"]
+mod user_c_types;

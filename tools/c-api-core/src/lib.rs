@@ -153,16 +153,16 @@ pub enum CDecl {
     Typedef(String),
     Struct(String),
     Const { name: String, value: String },
-    Static(String),
-    Function(String),
+    Static { name: String, decl: String },
+    Function { name: String, decl: String },
 }
 
 /// Validate a Rust item annotated with `#[c_api(...)]` and render its C
 /// declaration(s).
 pub fn render_item(attr: &CapiAttr, item: &Item) -> Result<Vec<CDecl>> {
     match item {
-        Item::Fn(func) => Ok(vec![CDecl::Function(render_fn(attr, func)?)]),
-        Item::Static(item_static) => Ok(vec![CDecl::Static(render_static(attr, item_static)?)]),
+        Item::Fn(func) => Ok(vec![render_fn(attr, func)?]),
+        Item::Static(item_static) => Ok(vec![render_static(attr, item_static)?]),
         Item::Struct(item_struct) => Ok(vec![render_struct(attr, item_struct)?]),
         Item::Type(item_type) => Ok(vec![CDecl::Typedef(render_type_alias(attr, item_type)?)]),
         Item::Const(item_const) => Ok(vec![render_const(attr, item_const)?]),
@@ -261,7 +261,7 @@ pub fn has_raw_export_attr(attrs: &[Attribute]) -> Option<String> {
     None
 }
 
-fn render_fn(attr: &CapiAttr, func: &ItemFn) -> Result<String> {
+fn render_fn(attr: &CapiAttr, func: &ItemFn) -> Result<CDecl> {
     require_pub(&func.vis, func.sig.ident.span(), "function")?;
 
     let is_extern_c = func.sig.abi.as_ref().is_some_and(|abi| match &abi.name {
@@ -310,27 +310,31 @@ fn render_fn(attr: &CapiAttr, func: &ItemFn) -> Result<String> {
     };
 
     let sig_decl = format!("{c_name}({param_list})");
-    match &func.sig.output {
-        ReturnType::Default => Ok(format!("void {sig_decl};")),
+    let decl = match &func.sig.output {
+        ReturnType::Default => format!("void {sig_decl};"),
         ReturnType::Type(_, ret_ty) => {
             if matches!(ret_ty.as_ref(), Type::Never(_)) {
-                Ok(format!("_Noreturn void {sig_decl};"))
+                format!("_Noreturn void {sig_decl};")
             } else {
                 let rendered = render_type_with_decl(ret_ty, false, &sig_decl)?;
-                Ok(format!("{rendered};"))
+                format!("{rendered};")
             }
         }
-    }
+    };
+    Ok(CDecl::Function { name: c_name, decl })
 }
 
-fn render_static(attr: &CapiAttr, item_static: &ItemStatic) -> Result<String> {
+fn render_static(attr: &CapiAttr, item_static: &ItemStatic) -> Result<CDecl> {
     require_pub(&item_static.vis, item_static.ident.span(), "static")?;
     let c_name = attr
         .name
         .clone()
         .unwrap_or_else(|| item_static.ident.to_string());
     let rendered = render_type_with_decl(&item_static.ty, false, &c_name)?;
-    Ok(format!("extern {rendered};"))
+    Ok(CDecl::Static {
+        name: c_name,
+        decl: format!("extern {rendered};"),
+    })
 }
 
 fn render_struct(attr: &CapiAttr, item_struct: &ItemStruct) -> Result<CDecl> {
@@ -732,4 +736,172 @@ fn map_named_type(ident: &str) -> Option<&'static str> {
         "FdSet" => "fd_set",
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn expect_attr_err(attr: &str, needle: &str) {
+        let err = parse_attr(attr.parse().unwrap()).unwrap_err().to_string();
+        assert!(err.contains(needle), "expected `{needle}` in `{err}`");
+    }
+
+    fn expect_render_err(attr: &str, code: &str, needle: &str) {
+        let parsed = parse_attr(attr.parse().unwrap()).unwrap();
+        let item: Item = syn::parse_str(code).unwrap();
+        let err = render_item(&parsed, &item).unwrap_err().to_string();
+        assert!(err.contains(needle), "expected `{needle}` in `{err}`");
+    }
+
+    #[test]
+    fn rejects_invalid_attributes() {
+        expect_attr_err(r#"header = "nonexistent.h""#, "unknown C SDK header");
+        expect_attr_err("opaque", "requires `header =");
+        expect_attr_err(
+            r#"header = "unistd.h", bogus = "1""#,
+            "unknown `#[c_api]` argument",
+        );
+    }
+
+    #[test]
+    fn rejects_non_public_items() {
+        expect_render_err(
+            r#"header = "unistd.h""#,
+            r#"extern "C" fn hidden() {}"#,
+            "must be `pub`",
+        );
+        expect_render_err(
+            r#"header = "unistd.h""#,
+            "static HIDDEN: c_int = 0;",
+            "must be `pub`",
+        );
+        expect_render_err(
+            r#"header = "unistd.h""#,
+            "#[repr(C)] struct Hidden { a: c_int }",
+            "must be `pub`",
+        );
+        expect_render_err(
+            r#"header = "unistd.h""#,
+            "const HIDDEN: c_int = 1;",
+            "must be `pub`",
+        );
+        expect_render_err(
+            r#"header = "unistd.h""#,
+            "type Hidden = c_int;",
+            "must be `pub`",
+        );
+    }
+
+    #[test]
+    fn rejects_wrong_abi_and_generics() {
+        expect_render_err(
+            r#"header = "unistd.h""#,
+            "pub fn rust_abi() {}",
+            "extern \"C\"",
+        );
+        expect_render_err(
+            r#"header = "unistd.h""#,
+            r#"pub extern "Rust" fn rust_abi() {}"#,
+            "extern \"C\"",
+        );
+        expect_render_err(
+            r#"header = "unistd.h""#,
+            r#"pub extern "C" fn generic<T>(x: *const T) {}"#,
+            "cannot be generic",
+        );
+        expect_render_err(
+            r#"header = "unistd.h""#,
+            "#[repr(C)] pub struct Generic<T> { x: *const T }",
+            "cannot be generic",
+        );
+        expect_render_err(
+            r#"header = "unistd.h""#,
+            "pub type Generic<T> = *const T;",
+            "cannot be generic",
+        );
+        expect_render_err(
+            r#"header = "stdlib.h""#,
+            r#"pub extern "C" fn bad_cb(f: fn(c_int)) {}"#,
+            "extern \"C\"",
+        );
+    }
+
+    #[test]
+    fn rejects_non_repr_c_and_tuple_structs() {
+        expect_render_err(
+            r#"header = "time.h""#,
+            "pub struct MissingRepr { pub x: c_int }",
+            "#[repr(C)]",
+        );
+        expect_render_err(
+            r#"header = "time.h""#,
+            "#[repr(C)] pub struct TupleStruct(pub c_int);",
+            "named fields",
+        );
+    }
+
+    #[test]
+    fn rejects_non_ffi_rust_types() {
+        for bad_ty in ["String", "&str", "&[u8]", "Option<c_int>", "Vec<u8>"] {
+            let code = format!(r#"pub extern "C" fn bad(x: {bad_ty}) {{}}"#);
+            let parsed = parse_attr(r#"header = "unistd.h""#.parse().unwrap()).unwrap();
+            let item: Item = syn::parse_str(&code).unwrap();
+            assert!(
+                render_item(&parsed, &item).is_err(),
+                "expected `{bad_ty}` to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_self_referential_and_complex_consts() {
+        expect_render_err(
+            r#"header = "fcntl.h""#,
+            "pub const O_CREAT: c_int = raw::O_CREAT as c_int;",
+            "cannot reference itself",
+        );
+        expect_render_err(
+            r#"header = "fcntl.h""#,
+            "pub const BAD: c_int = 1 + 2;",
+            "unsupported constant expression",
+        );
+    }
+
+    #[test]
+    fn rejects_unsupported_item_kinds() {
+        expect_render_err(
+            r#"header = "unistd.h""#,
+            "pub enum Bad { A }",
+            "only supported on",
+        );
+        expect_render_err(
+            r#"header = "unistd.h""#,
+            "pub trait Bad {}",
+            "only supported on",
+        );
+        expect_render_err(
+            r#"header = "errno.h""#,
+            "impl Errno { pub fn not_const() {} }",
+            "at least one `pub const`",
+        );
+    }
+
+    #[test]
+    fn detects_raw_export_attributes() {
+        for snippet in [
+            "#[no_mangle] pub extern \"C\" fn a() {}",
+            "#[unsafe(no_mangle)] pub extern \"C\" fn a() {}",
+            "#[unsafe(export_name = \"foo\")] pub extern \"C\" fn a() {}",
+            "#[cfg_attr(feature = \"c-sdk\", unsafe(no_mangle))] pub extern \"C\" fn a() {}",
+        ] {
+            let Item::Fn(func) = syn::parse_str(snippet).unwrap() else {
+                panic!("expected fn");
+            };
+            assert!(
+                has_raw_export_attr(&func.attrs).is_some(),
+                "failed to detect raw export on `{snippet}`"
+            );
+        }
+    }
 }

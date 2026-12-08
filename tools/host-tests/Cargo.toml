@@ -9,5 +9,7 @@ path = "src/lib.rs"
 [dev-dependencies]
 # The parser is tested against the real archive writer.
 mkinitramfs = { path = "../mkinitramfs" }
+# Needed to compile userspace/libsaeos/src/c_types.rs directly in ABI parity tests.
+saeos-c-api-macros = { path = "../c-api-macros" }
 # Reference implementation for the in-tree login verifier.
 argon2 = { version = "0.5.3", default-features = false, features = ["alloc", "password-hash", "zeroize"] }
