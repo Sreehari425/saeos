@@ -62,13 +62,10 @@
 
             buildPhase = ''
               runHook preBuild
-              features=""
-              if [ -f .config.cargo.toml ]; then
-                features="$(
-                  sed -n 's/^[[:space:]]*"\([^"]*\)",[[:space:]]*$/\1/p' .config.cargo.toml \
-                    | paste -sd, -
-                )"
-              fi
+              # Git flakes omit the ignored .config files. Resolve defaults
+              # just as Make does, preserving .config for path: flakes.
+              cargo run --frozen --locked -p ratconf -- olddefconfig
+              features="$(cargo run --quiet --frozen --locked -p ratconf -- features)"
               feature_args=()
               if [ -n "$features" ]; then
                 feature_args=(--features "$features")
@@ -243,6 +240,7 @@
           # CMDLINE="loglevel=debug" nix run .#bios
           text = ''
             exec qemu-system-x86_64 \
+              -m 1G \
               -kernel ${bios}/saeos.bin \
               -initrd ${bios}/initramfs.cpio \
               -append "''${CMDLINE:-}" \
@@ -266,6 +264,7 @@
 
             # Not exec: the trap must outlive QEMU to delete the ESP copy.
             qemu-system-x86_64 \
+              -m 1G \
               -bios ${pkgs.OVMF.fd}/FV/OVMF.fd \
               -drive format=raw,file=fat:rw:"$esp_dir" \
               -serial stdio \

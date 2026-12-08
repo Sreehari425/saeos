@@ -18,6 +18,14 @@ nix build .#uefi
 nix run .#uefi
 ```
 
+Both runners default to 1 GiB of RAM. Pass QEMU options after `--` to
+override it, for example `nix run .#uefi -- -m 2G`. Set `CMDLINE` to pass
+kernel options: `CMDLINE="loglevel=debug" nix run .#bios`.
+
+Git flakes use the default kernel configuration. To build with your local
+`make menuconfig` settings (stored in ignored files), use `nix run path:.#bios`
+or `nix run path:.#uefi`.
+
 To enter the development shell:
 
 ```sh
