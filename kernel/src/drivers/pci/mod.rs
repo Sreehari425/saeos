@@ -945,6 +945,18 @@ mod kernel {
     /// `/proc/pci`: one line per function, then its BARs indented.
     #[cfg(feature = "procfs")]
     pub fn proc_text() -> Vec<u8> {
+        format_proc_text(false)
+    }
+
+    /// `/proc/pci-drivers`: PCI inventory with the current driver on each line.
+    #[cfg(feature = "procfs")]
+    pub fn proc_text_with_drivers() -> Vec<u8> {
+        format_proc_text(true)
+    }
+
+    #[cfg(feature = "procfs")]
+    fn format_proc_text(show_drivers: bool) -> Vec<u8> {
+        let claimed = show_drivers.then(|| CLAIMED.lock().clone());
         let mut text = alloc::string::String::new();
         for device in DEVICES.lock().iter() {
             let _ = write!(text, "{device}");
@@ -968,6 +980,18 @@ mod kernel {
                 } else {
                     " ats"
                 });
+            }
+            if let Some(claimed) = &claimed {
+                let owner = claimed
+                    .iter()
+                    .find(|(address, _)| *address == device.address);
+                match owner {
+                    Some((_, PciOwner::Kernel(name))) => {
+                        let _ = write!(text, " (driver found: {name})");
+                    }
+                    Some((_, PciOwner::Vfio(_))) => text.push_str(" (driver found: vfio)"),
+                    None => text.push_str(" (no driver)"),
+                }
             }
             text.push('\n');
             for (index, bar) in device.bars.iter().enumerate() {

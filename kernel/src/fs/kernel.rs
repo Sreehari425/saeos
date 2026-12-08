@@ -128,6 +128,10 @@ pub fn mount_devices(boot_info: &BootInfo) {
             #[cfg(feature = "iommu")]
             ("iommu", generator(crate::arch::x86_64::iommu::proc_text)),
             ("pci", generator(crate::drivers::pci::proc_text)),
+            (
+                "pci-drivers",
+                generator(crate::drivers::pci::proc_text_with_drivers),
+            ),
             ("sound", generator(crate::sound::proc_text)),
             #[cfg(feature = "net")]
             ("netcfg", generator(crate::net::status)),
