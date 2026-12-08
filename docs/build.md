@@ -90,16 +90,23 @@ QEMU all four ways.
 
 ## Booting a test PC over the network
 
-`make netboot` publishes the configured BIOS kernel and standard initramfs to
-`target/saeos-netboot`. On the test PC, enable the onboard LAN boot ROM and
-select its **Legacy LAN / PXE** boot entry. Plug the PC into the same LAN as the
-build machine. The build machine can use Wi-Fi if the access point forwards
-the wired client's PXE requests to it.
+`make netboot` publishes the configured kernel and standard initramfs to
+`target/saeos-netboot`. Plug the test PC into the same LAN as the build machine.
+The build machine can use Wi-Fi if the access point forwards the wired client's
+PXE requests to it. Choose the boot mode that matches the firmware boot entry.
+
+- `BOOT_TYPE=bios` is the default. Select **Legacy LAN / PXE**. GRUB loads the
+  kernel over TFTP and the initramfs over HTTP.
+- `BOOT_TYPE=uefi` supports x86-64 UEFI IPv4 PXE. Select **UEFI IPv4 Network**
+  with Secure Boot disabled for the unsigned SaeOS image. Firmware loads iPXE
+  over TFTP, and iPXE loads the kernel, initramfs, and command line over HTTP.
+  On the first UEFI server start or test, the build machine downloads the pinned
+  iPXE archive into `target/downloads` and verifies its checksum.
 
 Build, publish, and start the server with one command on the build machine.
 
 ```sh
-make netboot-serve NETBOOT_IFACE=wlp2s0 NETBOOT_NETWORK=192.168.1.0 \
+make netboot-serve BOOT_TYPE=uefi NETBOOT_IFACE=wlp2s0 NETBOOT_NETWORK=192.168.1.0 \
   NETBOOT_MAC=02:00:00:00:00:01 CMDLINE='loglevel=debug saeos.tty=shared'
 ```
 
@@ -107,14 +114,15 @@ Replace the example values with the build machine's LAN interface, its IPv4
 network address, and the test PC's Ethernet MAC shown by its PXE screen or
 router. The server uses `sudo` to open the PXE ports and logs requests in that
 terminal. The router continues assigning addresses, and the bench PC receives
-its boot file from the build machine. GRUB uses the build machine's address on
-the selected interface for the rest of the boot. It fetches the initramfs over
-HTTP on port 8090. Set `NETBOOT_HTTP_PORT` to use another port. Press Ctrl-C to
-stop both servers.
+its boot file from the build machine. Both modes use the build machine's address
+on the selected interface and default to HTTP port 8090. Set
+`NETBOOT_HTTP_PORT` to use another port. Press Ctrl-C to stop both servers.
 
-For each build, rerun `make netboot` in another terminal with the desired
-`CMDLINE`, then reboot the test PC. The server uses the same directory and
-needs no restart. `NETBOOT_ROOT` overrides the directory for both targets.
+For each build, rerun `make netboot` in another terminal with the server's
+`BOOT_TYPE` and the desired `CMDLINE`, then reboot the test PC. The server uses
+the same directory and needs no restart for a new build. To serve a different
+boot mode, restart `make netboot-serve` with the new `BOOT_TYPE`. `NETBOOT_ROOT`
+overrides the staging directory for both targets.
 Previous payloads are retained for in-progress boots. To reclaim their space,
 stop the server and clear the staging directory before publishing again.
 
@@ -122,8 +130,9 @@ If the firmware tries PXE but the server sees no request, run
 `sudo tcpdump -ni wlp2s0 -vv 'udp and (port 67 or port 68 or port 4011)'`
 with the actual interface and look for `PXEClient` as the test PC boots. If
 the access point separates Wi-Fi from Ethernet, connect both machines to the
-same wired LAN for the first test. `make netboot-test KVM=false` exercises the
-PXE path through QEMU's DHCP/TFTP server on an isolated virtual network.
+same wired LAN for the first test. Run `make netboot-test BOOT_TYPE=bios KVM=false`
+or `make netboot-test BOOT_TYPE=uefi KVM=false` to exercise the chosen PXE path
+on an isolated QEMU network.
 
 ## USB keyboard validation
 

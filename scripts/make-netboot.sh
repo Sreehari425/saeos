@@ -1,16 +1,22 @@
 #!/usr/bin/env bash
-# Publish the BIOS kernel and initramfs for GRUB over PXE.
+# Publish a SaeOS kernel and initramfs for network boot.
 set -euo pipefail
 
-if [[ $# -ne 3 || -z "$3" ]]; then
-    echo "usage: $0 BIOS_ELF INITRAMFS TFTP_ROOT" >&2
+if [[ $# -lt 3 || $# -gt 4 || -z "$3" ]]; then
+    echo "usage: $0 KERNEL INITRAMFS NETBOOT_ROOT [bios|uefi]" >&2
     exit 2
 fi
 kernel=$1
 initramfs=$2
 root=$3
+boot_type=${4:-bios}
 
-for tool in objcopy grub-mknetdir grub-file grub-script-check flock; do
+case $boot_type in
+    bios) tools=(objcopy grub-mknetdir grub-file grub-script-check) ;;
+    uefi) tools=(objdump) ;;
+    *) echo "netboot: unknown boot type '$boot_type'" >&2; exit 2 ;;
+esac
+for tool in flock "${tools[@]}"; do
     if ! command -v "$tool" >/dev/null; then
         echo "netboot: $tool not found (run inside nix develop)" >&2
         exit 1
@@ -29,8 +35,6 @@ if [[ "$cmdline" == *$'\n'* || "$cmdline" == *$'\r'* ]]; then
     echo 'netboot: CMDLINE must fit on one line' >&2
     exit 2
 fi
-read -r -a arguments <<< "$cmdline"
-
 mkdir -p -- "$root"
 # Serialize publishers without blocking readers or exposing a lock file over TFTP.
 exec {publish_lock}<"$root"
@@ -39,6 +43,40 @@ work=$(mktemp -d -- "$root/.publish.XXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 
 mkdir -- "$work/payload"
+cp -- "$initramfs" "$work/payload/initramfs.cpio"
+
+publish_payload() {
+    mkdir -p -- "$root/saeos"
+    if [[ ! -d "$root$payload_path" ]]; then
+        mv -T -- "$work/payload" "$root$payload_path"
+    fi
+}
+
+if [[ "$boot_type" == uefi ]]; then
+    if ! header=$(LC_ALL=C objdump -p "$kernel") ||
+        [[ "$header" != *'file format pei-x86-64'* || "$header" != *'(EFI application)'* ]]; then
+        echo "netboot: $kernel is not an x86-64 EFI application" >&2
+        exit 1
+    fi
+    cp -- "$kernel" "$work/payload/saeos.efi"
+    printf '%s\n' "$cmdline" > "$work/payload/cmdline.txt"
+    payload_id=$(cd "$work/payload" && sha256sum saeos.efi initramfs.cpio cmdline.txt | sha256sum | cut -d ' ' -f 1)
+    payload_path=/saeos/$payload_id
+    {
+        printf '%s\n' '#!ipxe' 'echo Loading SaeOS initramfs...'
+        # The iPXE file names match the paths read by the SaeOS EFI loader.
+        printf 'imgfetch --name %s %s/initramfs.cpio || goto failed\n' 'saeos\initramfs.cpio' "$payload_path"
+        printf 'imgfetch --name %s %s/cmdline.txt || goto failed\n' 'saeos\cmdline.txt' "$payload_path"
+        printf 'chain %s/saeos.efi || goto failed\n' "$payload_path"
+        printf '%s\n' 'exit' ':failed' 'echo SaeOS boot stopped. Could not load the UEFI payload.' 'exit 1'
+    } > "$work/boot.ipxe"
+    mkdir -p -- "$root/uefi"
+    publish_payload
+    mv -fT -- "$work/boot.ipxe" "$root/uefi/boot.ipxe"
+    printf 'netboot: published UEFI %s in %s\n' "$payload_id" "$root"
+    exit
+fi
+
 # GRUB's Multiboot loader reads the ELF section table and seeks back for
 # nonloaded sections. Keep the debug and symbol data in the original kernel.
 objcopy --strip-all -O elf32-i386 "$kernel" "$work/payload/saeos.bin"
@@ -46,10 +84,9 @@ if ! grub-file --is-x86-multiboot "$work/payload/saeos.bin"; then
     echo "netboot: $kernel is not a Multiboot kernel" >&2
     exit 1
 fi
-cp -- "$initramfs" "$work/payload/initramfs.cpio"
-
 payload_id=$(cd "$work/payload" && sha256sum saeos.bin initramfs.cpio | sha256sum | cut -d ' ' -f 1)
 payload_path=/saeos/$payload_id
+read -r -a arguments <<< "$cmdline"
 {
     printf '%s\n' 'set timeout=0' 'set default=0' 'terminal_output console' 'menuentry "SaeOS" {'
     printf '%s\n' '    echo "Loading SaeOS kernel..."'
@@ -84,10 +121,7 @@ if [[ ! -s "$grub_dir/i386-pc/core.0" ]]; then
     exit 1
 fi
 
-mkdir -p -- "$root/saeos"
-if [[ ! -d "$root$payload_path" ]]; then
-    mv -T -- "$work/payload" "$root$payload_path"
-fi
+publish_payload
 # A boot that already fetched the old config will still find its payload.
 mv -fT -- "$work/grub.cfg" "$grub_dir/grub.cfg"
 printf 'netboot: published %s in %s\n' "$payload_id" "$root"

@@ -307,6 +307,7 @@
               llvmPackages.clang-unwrapped
               lld
               gnumake
+              curl
               dnsmasq
               iproute2
               util-linux

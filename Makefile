@@ -687,17 +687,35 @@ iso: olddefconfig initramfs
 	cargo build -p $(KERNEL) --target $(UEFI_TARGET) $(FEATURE_ARGS)
 	CMDLINE='$(CMDLINE)' ./scripts/make-iso.sh target/$(BIOS_TARGET)/debug/$(KERNEL) target/$(UEFI_TARGET)/debug/$(KERNEL).efi $(INITRAMFS_IMAGE) $(ISO_IMAGE)
 
-# Publish BIOS PXE files separately from the long-running LAN server.
+# Publish PXE files separately from the long-running LAN server.
+BOOT_TYPE ?= bios
 NETBOOT_ROOT ?= target/saeos-netboot
 NETBOOT_HTTP_PORT ?= 8090
+NETBOOT_IPXE_ARCHIVE ?= target/downloads/ipxeboot-v2.0.0.tar.gz
+NETBOOT_IPXE_EFI ?= ipxe-legacy.efi
+ifneq ($(filter netboot netboot-serve netboot-test,$(MAKECMDGOALS)),)
+ifneq ($(BOOT_TYPE),bios)
+ifneq ($(BOOT_TYPE),uefi)
+$(error BOOT_TYPE must be bios or uefi, got '$(BOOT_TYPE)')
+endif
+endif
+endif
+ifeq ($(BOOT_TYPE),uefi)
+NETBOOT_TARGET := $(UEFI_TARGET)
+NETBOOT_KERNEL := target/$(UEFI_TARGET)/debug/$(KERNEL).efi
+NETBOOT_TEST_FEATURES := $(UEFI_TEST_FEATURES)
+else
+NETBOOT_TARGET := $(BIOS_TARGET)
 NETBOOT_KERNEL := target/$(BIOS_TARGET)/debug/$(KERNEL)
+NETBOOT_TEST_FEATURES := $(BIOS_TEST_FEATURES)
+endif
 netboot: private export CMDLINE := $(CMDLINE)
 netboot: olddefconfig initramfs
-	cargo build -p $(KERNEL) --target $(BIOS_TARGET) $(FEATURE_ARGS)
-	./scripts/make-netboot.sh $(NETBOOT_KERNEL) $(INITRAMFS_IMAGE) "$(NETBOOT_ROOT)"
+	cargo build -p $(KERNEL) --target $(NETBOOT_TARGET) $(FEATURE_ARGS)
+	./scripts/make-netboot.sh $(NETBOOT_KERNEL) $(INITRAMFS_IMAGE) "$(NETBOOT_ROOT)" "$(BOOT_TYPE)"
 
 netboot-serve: netboot
-	./scripts/serve-netboot.sh "$(NETBOOT_ROOT)" "$(NETBOOT_IFACE)" "$(NETBOOT_NETWORK)" "$(NETBOOT_MAC)" "$(NETBOOT_HTTP_PORT)"
+	NETBOOT_IPXE_ARCHIVE="$(NETBOOT_IPXE_ARCHIVE)" NETBOOT_IPXE_EFI="$(NETBOOT_IPXE_EFI)" ./scripts/serve-netboot.sh "$(NETBOOT_ROOT)" "$(NETBOOT_IFACE)" "$(NETBOOT_NETWORK)" "$(NETBOOT_MAC)" "$(NETBOOT_HTTP_PORT)" "$(BOOT_TYPE)"
 
 # Physical USB keyboard validation image, independent of the saved configuration.
 usb-keyboard-iso: initramfs
@@ -722,7 +740,7 @@ iso-test: userspace
 	ISO_FIRMWARE=uefi ISO_MEDIUM=usb $(ISO_TEST_RUN)
 
 netboot-test: userspace
-	cargo build -p $(KERNEL) --target $(BIOS_TARGET) --features $(BIOS_TEST_FEATURES),user-test
+	cargo build -p $(KERNEL) --target $(NETBOOT_TARGET) --features $(NETBOOT_TEST_FEATURES),user-test
 	@set -eu; \
 	work=$$(mktemp -d "$(abspath target)/saeos-netboot-test.XXXXXX"); \
 	trap 'rm -rf -- "$$work"' EXIT; \
@@ -730,7 +748,7 @@ netboot-test: userspace
 	cp target/x86_64-saeos/release/hello "$$work/hello"; \
 	printf '%s\n' '[[file]]' 'source = "hello"' 'target = "/bin/hello-next"' 'mode = 0o755' > "$$work/next.toml"; \
 	$(MKINITRAMFS) build "$$work/next.toml" -o "$$work/next.cpio"; \
-	./scripts/test-netboot.sh $(NETBOOT_KERNEL) "$$work/initramfs.cpio" "$$work" $(ACCEL_ARGS)
+	NETBOOT_IPXE_ARCHIVE="$(NETBOOT_IPXE_ARCHIVE)" NETBOOT_IPXE_EFI="$(NETBOOT_IPXE_EFI)" ./scripts/test-netboot.sh $(NETBOOT_KERNEL) "$$work/initramfs.cpio" "$$work" "$(BOOT_TYPE)" $(ACCEL_ARGS)
 
 # The interactive shell as init, typed at: "echo typed-ok", "cd /etc",
 # "pwd", "exit 5" (the exit status is the verdict).
@@ -913,7 +931,7 @@ help:
 	@echo "  badapple-data (convert Bad Apple video into initramfs/badapple/ for /bin/badapple)"
 	@echo "  prep-sshd sets the SaeOS development password; run-sshd starts QEMU with host SSH"
 	@echo "  iso: target/saeos.iso for BIOS and UEFI, CD or USB stick (CMDLINE built in)"
-	@echo "  netboot netboot-serve netboot-test (publish, publish and serve, or test BIOS PXE)"
+	@echo "  netboot netboot-serve netboot-test (PXE with BOOT_TYPE=bios or BOOT_TYPE=uefi)"
 	@echo "  menuconfig defconfig tinyconfig olddefconfig savedefconfig"
 	@echo "  test boot-test iommu-test smp-test smp-stress user-test net-test net-peer-test tcp-test ssh-test rng-test usb-keyboard-test sound-test fb-test virtio-gpu-test badapple-test iso-test usb-keyboard-iso host-test miri mm-stress mm-stress-uefi mm-guard-test fault-test panic-lock-test"
 	@echo "  fb-multi-test modeset-test gpu-modeset-test virtio-gpu-virgl-test (the VirGL test needs a QEMU OpenGL display backend)"

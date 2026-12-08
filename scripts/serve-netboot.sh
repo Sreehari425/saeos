@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Serve the published BIOS boot files to a single PXE client on the bench LAN.
+# Serve published boot files to a single PXE client on the bench LAN.
 set -euo pipefail
 
-if [[ $# -ne 5 || -z "$1" || -z "$2" || -z "$3" || -z "$4" ]]; then
-    echo 'usage: make netboot-serve NETBOOT_IFACE=<interface> NETBOOT_NETWORK=<IPv4 network> NETBOOT_MAC=<client MAC> [NETBOOT_HTTP_PORT=8090]' >&2
+if [[ $# -lt 5 || $# -gt 6 || -z "$1" || -z "$2" || -z "$3" || -z "$4" ]]; then
+    echo 'usage: make netboot-serve NETBOOT_IFACE=<interface> NETBOOT_NETWORK=<IPv4 network> NETBOOT_MAC=<client MAC> [BOOT_TYPE=bios|uefi] [NETBOOT_HTTP_PORT=8090]' >&2
     exit 2
 fi
 root=$(realpath -m -- "$1")
@@ -11,9 +11,15 @@ interface=$2
 network=$3
 mac=$4
 http_port=$5
+boot_type=${6:-bios}
 
-if [[ ! -r "$root/boot/grub/grub.cfg" || ! -r "$root/boot/grub/i386-pc/core.0" ]]; then
-    echo "netboot-serve: no published build in $root (run make netboot first)" >&2
+case $boot_type in
+    bios) published="$root/boot/grub/grub.cfg" ;;
+    uefi) published="$root/uefi/boot.ipxe" ;;
+    *) echo "netboot-serve: unknown boot type '$boot_type'" >&2; exit 2 ;;
+esac
+if [[ ! -r "$published" || ( "$boot_type" == bios && ! -r "$root/boot/grub/i386-pc/core.0" ) ]]; then
+    echo "netboot-serve: no published $boot_type build in $root (run make netboot BOOT_TYPE=$boot_type)" >&2
     exit 1
 fi
 if [[ ! "$network" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ || ! "$mac" =~ ^([[:xdigit:]]{2}:){5}[[:xdigit:]]{2}$ ]]; then
@@ -40,7 +46,25 @@ if [[ ! "$server_ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
     echo "netboot-serve: no IPv4 address on $interface for network $network" >&2
     exit 1
 fi
-bootfile=$("$(dirname "$0")/make-netboot-loader.sh" "$root" "$server_ip" "$http_port")
+bootfile=$("$(dirname "$0")/make-netboot-loader.sh" "$root" "$server_ip" "$http_port" "$boot_type")
+if [[ "$boot_type" == uefi ]]; then
+    # Some x86-64 UEFI firmware reports 9 instead of 7. Option 175 identifies
+    # an already-running iPXE client so it can get the script without a loop.
+    # Ignore non-UEFI architectures so legacy BIOS PXE ROMs do not receive an
+    # empty Option 43 proxy reply (PXE-E76).
+    pxe_args=(
+        --dhcp-match=set:uefi_x64,option:client-arch,7
+        --dhcp-match=set:uefi_x64,option:client-arch,9
+        --dhcp-ignore=tag:!uefi_x64
+        --dhcp-match=set:ipxe,175
+    )
+    for architecture in 7 9; do
+        pxe_args+=("--pxe-service=tag:saeos,tag:!ipxe,$architecture,SaeOS,$bootfile"
+                  "--pxe-service=tag:saeos,tag:ipxe,$architecture,SaeOS,${bootfile%/*}/autoexec.ipxe")
+    done
+else
+    pxe_args=("--pxe-service=tag:saeos,x86PC,SaeOS,$bootfile")
+fi
 printf 'netboot-serve: offering %s from %s\n' "$bootfile" "$server_ip"
 
 # dnsmasq shuts down on SIGTERM in foreground mode. Handle Ctrl-C on the
@@ -67,7 +91,7 @@ exec sudo -- "$BASH" -c '
     }
     servers+=("$!")
     if [[ -z "${PXE_HTTP[0]:-}" ]] || ! IFS= read -r ready <&"${PXE_HTTP[0]}"; then
-        echo "netboot-serve: could not start the initramfs HTTP server" >&2
+        echo "netboot-serve: could not start the HTTP server" >&2
         exit 1
     fi
     printf "%s\n" "$ready"
@@ -76,8 +100,8 @@ exec sudo -- "$BASH" -c '
     servers+=("$!")
     wait -n "${servers[@]}"
 ' netboot-serve "$(id -u)" "$(id -g)" "$drop_privileges" "$python" "$server_ip" "$http_port" "$root" \
-    "$dnsmasq" --keep-in-foreground --conf-file=/dev/null --pid-file= \
+    "$dnsmasq" --keep-in-foreground --conf-file=/dev/null --pid-file= --leasefile-ro \
     --user="$(id -un)" --group="$(id -gn)" --port=0 --bind-interfaces \
     --interface="$interface" --enable-tftp="$interface" --tftp-root="$root" \
     --dhcp-range="$network,proxy" --dhcp-mac="set:saeos,$mac" --dhcp-ignore='tag:!saeos' \
-    --pxe-service="tag:saeos,x86PC,SaeOS,$bootfile" --log-dhcp --log-facility=-
+    "${pxe_args[@]}" --log-dhcp --log-facility=-
