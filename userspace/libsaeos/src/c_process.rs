@@ -3,34 +3,37 @@
 #![allow(clippy::missing_safety_doc)]
 
 use crate::c::{c_bytes, c_result, environ, getenv};
-use crate::c_fs::Timespec;
+use crate::c_types::{
+    F_SETFD, F_SETFL, FdSet, SA_RESTART, SigHandler, Timespec, gid_t, pid_t, sigset_t, uid_t,
+};
 use crate::errno::{Errno, errno, set_errno};
 use crate::raw::{self, nr};
 use alloc::vec::Vec;
-use core::ffi::{c_char, c_int, c_void};
+use core::ffi::{c_char, c_int};
 use core::ptr;
+use saeos_c_api_macros::c_api;
 
-#[unsafe(no_mangle)]
-pub extern "C" fn fork() -> c_int {
-    c_result(raw::fork()) as c_int
+#[c_api(header = "unistd.h")]
+pub extern "C" fn fork() -> pid_t {
+    c_result(raw::fork()) as pid_t
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int {
+#[c_api(header = "sys/wait.h")]
+pub unsafe extern "C" fn waitpid(pid: pid_t, status: *mut c_int, options: c_int) -> pid_t {
     c_result(unsafe {
         raw::syscall6(
             nr::WAIT4,
             [pid as u64, status as u64, options as u64, 0, 0, 0],
         )
-    }) as c_int
+    }) as pid_t
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn wait(status: *mut c_int) -> c_int {
+#[c_api(header = "sys/wait.h")]
+pub unsafe extern "C" fn wait(status: *mut c_int) -> pid_t {
     unsafe { waitpid(-1, status, 0) }
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "unistd.h")]
 pub unsafe extern "C" fn execve(
     path: *const c_char,
     argv: *const *mut c_char,
@@ -39,12 +42,12 @@ pub unsafe extern "C" fn execve(
     c_result(unsafe { raw::syscall3(nr::EXECVE, path as u64, argv as u64, envp as u64) }) as c_int
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "unistd.h")]
 pub unsafe extern "C" fn execv(path: *const c_char, argv: *const *mut c_char) -> c_int {
     unsafe { execve(path, argv, environ) }
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "unistd.h")]
 pub unsafe extern "C" fn execvp(name: *const c_char, argv: *const *mut c_char) -> c_int {
     let name_bytes = unsafe { c_bytes(name) };
     if name_bytes.contains(&b'/') {
@@ -88,50 +91,62 @@ pub unsafe extern "C" fn execvp(name: *const c_char, argv: *const *mut c_char) -
     -1
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn getpid() -> c_int {
-    raw::getpid() as c_int
+#[c_api(header = "unistd.h")]
+pub extern "C" fn getpid() -> pid_t {
+    raw::getpid() as pid_t
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn getppid() -> c_int {
-    raw::getppid() as c_int
+#[c_api(header = "unistd.h")]
+pub extern "C" fn getppid() -> pid_t {
+    raw::getppid() as pid_t
 }
 
-macro_rules! identity {
-    ($name:ident, $number:ident) => {
-        #[unsafe(no_mangle)]
-        pub extern "C" fn $name() -> u32 {
-            unsafe { raw::syscall3(nr::$number, 0, 0, 0) as u32 }
-        }
-    };
+#[c_api(header = "unistd.h")]
+pub extern "C" fn getuid() -> uid_t {
+    unsafe { raw::syscall3(nr::GETUID, 0, 0, 0) as uid_t }
 }
-identity!(getuid, GETUID);
-identity!(geteuid, GETEUID);
-identity!(getgid, GETGID);
-identity!(getegid, GETEGID);
 
-#[unsafe(no_mangle)]
+#[c_api(header = "unistd.h")]
+pub extern "C" fn geteuid() -> uid_t {
+    unsafe { raw::syscall3(nr::GETEUID, 0, 0, 0) as uid_t }
+}
+
+#[c_api(header = "unistd.h")]
+pub extern "C" fn getgid() -> gid_t {
+    unsafe { raw::syscall3(nr::GETGID, 0, 0, 0) as gid_t }
+}
+
+#[c_api(header = "unistd.h")]
+pub extern "C" fn getegid() -> gid_t {
+    unsafe { raw::syscall3(nr::GETEGID, 0, 0, 0) as gid_t }
+}
+
+#[c_api(header = "unistd.h")]
 pub extern "C" fn dup(fd: c_int) -> c_int {
     c_result(raw::dup(fd as u32)) as c_int
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "unistd.h")]
 pub extern "C" fn dup2(fd: c_int, target: c_int) -> c_int {
     c_result(raw::dup2(fd as u32, target as u32)) as c_int
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "unistd.h")]
 pub unsafe extern "C" fn pipe(fds: *mut c_int) -> c_int {
     c_result(unsafe { raw::syscall3(nr::PIPE2, fds as u64, 0, 0) }) as c_int
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn __saeos_fcntl(fd: c_int, command: c_int, value: c_int) -> c_int {
+#[c_api(header = "fcntl.h")]
+pub unsafe extern "C" fn fcntl(fd: c_int, command: c_int, mut args: ...) -> c_int {
+    let value = if command == F_SETFD || command == F_SETFL {
+        unsafe { args.next_arg::<c_int>() }
+    } else {
+        0
+    };
     c_result(unsafe { raw::syscall3(nr::FCNTL, fd as u64, command as u64, value as u64) }) as c_int
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "unistd.h")]
 pub extern "C" fn isatty(fd: c_int) -> c_int {
     let mut size = [0u16; 4];
     (c_result(raw::ioctl(
@@ -142,14 +157,15 @@ pub extern "C" fn isatty(fd: c_int) -> c_int {
         .into()
 }
 
+#[c_api(header = "signal.h", name = "sigaction")]
 #[repr(C)]
 pub struct Sigaction {
-    handler: usize,
-    mask: u64,
-    flags: c_int,
+    pub sa_handler: SigHandler,
+    pub sa_mask: sigset_t,
+    pub sa_flags: c_int,
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "signal.h")]
 pub unsafe extern "C" fn sigaction(
     signal: c_int,
     desired: *const Sigaction,
@@ -161,10 +177,10 @@ pub unsafe extern "C" fn sigaction(
     } else {
         let desired = unsafe { &*desired };
         [
-            desired.handler as u64,
-            desired.flags as u32 as u64 | SA_RESTORER,
+            desired.sa_handler as u64,
+            desired.sa_flags as u32 as u64 | SA_RESTORER,
             crate::signal::saeos_sigreturn as *const () as u64,
-            desired.mask,
+            desired.sa_mask,
         ]
     };
     let mut old = [0u64; 4];
@@ -184,17 +200,21 @@ pub unsafe extern "C" fn sigaction(
     if result == 0 && !previous.is_null() {
         unsafe {
             previous.write(Sigaction {
-                handler: old[0] as usize,
-                flags: (old[1] & !SA_RESTORER) as c_int,
-                mask: old[3],
+                sa_handler: old[0] as SigHandler,
+                sa_flags: (old[1] & !SA_RESTORER) as c_int,
+                sa_mask: old[3],
             });
         }
     }
     result
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn sigprocmask(how: c_int, desired: *const u64, previous: *mut u64) -> c_int {
+#[c_api(header = "signal.h")]
+pub unsafe extern "C" fn sigprocmask(
+    how: c_int,
+    desired: *const sigset_t,
+    previous: *mut sigset_t,
+) -> c_int {
     c_result(unsafe {
         raw::syscall6(
             nr::RT_SIGPROCMASK,
@@ -203,14 +223,14 @@ pub unsafe extern "C" fn sigprocmask(how: c_int, desired: *const u64, previous: 
     }) as c_int
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn sigemptyset(set: *mut u64) -> c_int {
+#[c_api(header = "signal.h")]
+pub unsafe extern "C" fn sigemptyset(set: *mut sigset_t) -> c_int {
     unsafe { set.write(0) };
     0
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn sigfillset(set: *mut u64) -> c_int {
+#[c_api(header = "signal.h")]
+pub unsafe extern "C" fn sigfillset(set: *mut sigset_t) -> c_int {
     unsafe { set.write(u64::MAX) };
     0
 }
@@ -224,8 +244,8 @@ fn signal_bit(signal: c_int) -> Option<u64> {
     }
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn sigaddset(set: *mut u64, signal: c_int) -> c_int {
+#[c_api(header = "signal.h")]
+pub unsafe extern "C" fn sigaddset(set: *mut sigset_t, signal: c_int) -> c_int {
     let Some(bit) = signal_bit(signal) else {
         return -1;
     };
@@ -233,8 +253,8 @@ pub unsafe extern "C" fn sigaddset(set: *mut u64, signal: c_int) -> c_int {
     0
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn sigdelset(set: *mut u64, signal: c_int) -> c_int {
+#[c_api(header = "signal.h")]
+pub unsafe extern "C" fn sigdelset(set: *mut sigset_t, signal: c_int) -> c_int {
     let Some(bit) = signal_bit(signal) else {
         return -1;
     };
@@ -242,39 +262,39 @@ pub unsafe extern "C" fn sigdelset(set: *mut u64, signal: c_int) -> c_int {
     0
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn sigismember(set: *const u64, signal: c_int) -> c_int {
+#[c_api(header = "signal.h")]
+pub unsafe extern "C" fn sigismember(set: *const sigset_t, signal: c_int) -> c_int {
     let Some(bit) = signal_bit(signal) else {
         return -1;
     };
     (unsafe { set.read() } & bit != 0).into()
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn signal(signal: c_int, handler: usize) -> usize {
+#[c_api(header = "signal.h")]
+pub extern "C" fn signal(signal: c_int, handler: SigHandler) -> SigHandler {
     let desired = Sigaction {
-        handler,
-        flags: 0x1000_0000,
-        mask: 0,
+        sa_handler: handler,
+        sa_flags: SA_RESTART,
+        sa_mask: 0,
     };
     let mut previous = Sigaction {
-        handler: 0,
-        flags: 0,
-        mask: 0,
+        sa_handler: 0,
+        sa_flags: 0,
+        sa_mask: 0,
     };
     if unsafe { sigaction(signal, &desired, &mut previous) } < 0 {
         usize::MAX
     } else {
-        previous.handler
+        previous.sa_handler
     }
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn kill(pid: c_int, signal: c_int) -> c_int {
+#[c_api(header = "signal.h")]
+pub extern "C" fn kill(pid: pid_t, signal: c_int) -> c_int {
     c_result(unsafe { raw::syscall3(nr::KILL, pid as u64, signal as u64, 0) }) as c_int
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "signal.h")]
 pub extern "C" fn strsignal(signal: c_int) -> *mut c_char {
     let text = match signal {
         1 => c"Hangup",
@@ -289,19 +309,20 @@ pub extern "C" fn strsignal(signal: c_int) -> *mut c_char {
         13 => c"Broken pipe",
         15 => c"Terminated",
         17 => c"Child exited",
+        28 => c"Window changed",
         _ => c"Unknown signal",
     };
     text.as_ptr().cast_mut()
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "sys/select.h")]
 pub unsafe extern "C" fn pselect(
     count: c_int,
-    read: *mut c_void,
-    write: *mut c_void,
-    except: *mut c_void,
+    read: *mut FdSet,
+    write: *mut FdSet,
+    except: *mut FdSet,
     timeout: *const Timespec,
-    mask: *const u64,
+    mask: *const sigset_t,
 ) -> c_int {
     let kernel_mask = [mask as u64, 8];
     let arg = if mask.is_null() {
@@ -324,15 +345,16 @@ pub unsafe extern "C" fn pselect(
     }) as c_int
 }
 
+#[c_api(header = "pwd.h", name = "passwd")]
 #[repr(C)]
 pub struct Passwd {
-    name: *mut c_char,
-    password: *mut c_char,
-    uid: u32,
-    gid: u32,
-    gecos: *mut c_char,
-    home: *mut c_char,
-    shell: *mut c_char,
+    pub pw_name: *mut c_char,
+    pub pw_passwd: *mut c_char,
+    pub pw_uid: uid_t,
+    pub pw_gid: gid_t,
+    pub pw_gecos: *mut c_char,
+    pub pw_dir: *mut c_char,
+    pub pw_shell: *mut c_char,
 }
 
 struct AccountBuffer {
@@ -379,18 +401,18 @@ fn passwd(
         strings.extend_from_slice(field);
         strings.push(0);
     }
-    let [name, password, gecos, home, shell] = pointers;
+    let [pw_name, pw_passwd, pw_gecos, pw_dir, pw_shell] = pointers;
     let account = &raw mut ACCOUNT;
     unsafe {
         *account = Some(AccountBuffer {
             record: Passwd {
-                name,
-                password,
-                uid: entry.uid,
-                gid: entry.gid,
-                gecos,
-                home,
-                shell,
+                pw_name,
+                pw_passwd,
+                pw_uid: entry.uid,
+                pw_gid: entry.gid,
+                pw_gecos,
+                pw_dir,
+                pw_shell,
             },
             strings,
         });
@@ -401,7 +423,7 @@ fn passwd(
     }
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "pwd.h")]
 pub unsafe extern "C" fn getpwnam(name: *const c_char) -> *mut Passwd {
     let Ok(name) = core::str::from_utf8(unsafe { c_bytes(name) }) else {
         return ptr::null_mut();
@@ -409,17 +431,17 @@ pub unsafe extern "C" fn getpwnam(name: *const c_char) -> *mut Passwd {
     passwd(|accounts| accounts.user(name))
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn getpwuid(uid: u32) -> *mut Passwd {
+#[c_api(header = "pwd.h")]
+pub extern "C" fn getpwuid(uid: uid_t) -> *mut Passwd {
     passwd(|accounts| accounts.user_by_id(uid))
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "unistd.h")]
 pub extern "C" fn getlogin() -> *mut c_char {
     let account = getpwuid(getuid());
     if account.is_null() {
         ptr::null_mut()
     } else {
-        unsafe { (*account).name }
+        unsafe { (*account).pw_name }
     }
 }

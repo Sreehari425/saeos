@@ -808,7 +808,7 @@ unsafe extern "C" {
         length: usize,
     ) -> i32;
     #[link_name = "open"]
-    fn c_open(path: *const core::ffi::c_char, flags: i32, mode: u32) -> i32;
+    fn c_open(path: *const core::ffi::c_char, flags: i32, ...) -> i32;
     fn __errno_location() -> *mut i32;
 }
 

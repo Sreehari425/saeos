@@ -2,9 +2,9 @@
 
 use crate::{Result, errno::check, raw};
 
-pub const SIGHUP: i32 = 1;
-pub const SIGINT: i32 = 2;
-pub const SIGWINCH: i32 = 28;
+pub const SIGHUP: i32 = crate::c_types::SIGHUP;
+pub const SIGINT: i32 = crate::c_types::SIGINT;
+pub const SIGWINCH: i32 = crate::c_types::SIGWINCH;
 const SA_RESTORER: u64 = 0x0400_0000;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

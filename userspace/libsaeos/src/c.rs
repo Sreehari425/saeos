@@ -9,11 +9,13 @@
 //! NUL-terminated strings, buffers of the given size, `malloc`'d blocks).
 #![allow(clippy::missing_safety_doc)]
 
+use crate::c_types::{O_CREAT, mode_t, ssize_t};
 use crate::errno::{Errno, check, set_errno};
 use crate::raw;
 use crate::startinfo::{c_string, entry};
 use alloc::alloc::{Layout, alloc, dealloc, realloc as resize};
-use core::ffi::{c_char, c_int};
+use core::ffi::{c_char, c_int, c_void};
+use saeos_c_api_macros::c_api;
 
 /// A raw result as C wants it: the value, or -1 with `errno` set.
 pub(crate) fn c_result(result: i64) -> isize {
@@ -30,34 +32,44 @@ pub(crate) unsafe fn c_bytes<'a>(text: *const c_char) -> &'a [u8] {
     unsafe { c_string(text as *const u8) }
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn read(fd: c_int, buffer: *mut u8, count: usize) -> isize {
+#[c_api(header = "unistd.h")]
+pub unsafe extern "C" fn read(fd: c_int, buffer: *mut c_void, count: usize) -> ssize_t {
     c_result(unsafe { raw::syscall3(raw::nr::READ, fd as u64, buffer as u64, count as u64) })
+        as ssize_t
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn write(fd: c_int, buffer: *const u8, count: usize) -> isize {
+#[c_api(header = "unistd.h")]
+pub unsafe extern "C" fn write(fd: c_int, buffer: *const c_void, count: usize) -> ssize_t {
     c_result(unsafe { raw::syscall3(raw::nr::WRITE, fd as u64, buffer as u64, count as u64) })
+        as ssize_t
 }
 
-#[cfg_attr(not(feature = "c-sdk"), unsafe(no_mangle))]
-#[cfg_attr(feature = "c-sdk", unsafe(export_name = "__saeos_open"))]
-pub unsafe extern "C" fn open(path: *const c_char, flags: c_int, mode: u32) -> c_int {
+pub(crate) unsafe fn open_mode(path: *const c_char, flags: c_int, mode: mode_t) -> c_int {
     c_result(unsafe { raw::syscall3(raw::nr::OPEN, path as u64, flags as u64, u64::from(mode)) })
         as c_int
 }
 
+#[c_api(header = "fcntl.h")]
+pub unsafe extern "C" fn open(path: *const c_char, flags: c_int, mut args: ...) -> c_int {
+    let mode = if flags & O_CREAT != 0 {
+        unsafe { args.next_arg::<mode_t>() }
+    } else {
+        0
+    };
+    unsafe { open_mode(path, flags, mode) }
+}
+
 #[cfg(feature = "c-sdk")]
-#[unsafe(no_mangle)]
+#[c_api(header = "unistd.h")]
 pub static mut environ: *mut *mut c_char = core::ptr::null_mut();
 
-#[unsafe(no_mangle)]
+#[c_api(header = "unistd.h")]
 pub extern "C" fn close(fd: c_int) -> c_int {
     c_result(raw::close(fd as u32)) as c_int
 }
 
 /// Flush stdout and exit.
-#[unsafe(no_mangle)]
+#[c_api(header = "stdlib.h")]
 pub extern "C" fn exit(code: c_int) -> ! {
     #[cfg(feature = "c-sdk")]
     unsafe {
@@ -68,7 +80,7 @@ pub extern "C" fn exit(code: c_int) -> ! {
 }
 
 /// Exit at once, without flushing.
-#[unsafe(no_mangle)]
+#[c_api(header = "unistd.h")]
 pub extern "C" fn _exit(code: c_int) -> ! {
     raw::exit_now(code)
 }
@@ -81,8 +93,8 @@ fn layout(total: usize) -> Option<Layout> {
     Layout::from_size_align(total, HEADER).ok()
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn malloc(size: usize) -> *mut u8 {
+#[c_api(header = "stdlib.h")]
+pub extern "C" fn malloc(size: usize) -> *mut c_void {
     let Some((total, layout)) = size
         .checked_add(HEADER)
         .and_then(|total| Some((total, layout(total)?)))
@@ -93,41 +105,41 @@ pub extern "C" fn malloc(size: usize) -> *mut u8 {
     let base = unsafe { alloc(layout) };
     if base.is_null() {
         set_errno(Errno::ENOMEM);
-        return base;
+        return base.cast();
     }
     unsafe {
         (base as *mut usize).write(total);
-        base.add(HEADER)
+        base.add(HEADER).cast()
     }
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn free(block: *mut u8) {
+#[c_api(header = "stdlib.h")]
+pub unsafe extern "C" fn free(block: *mut c_void) {
     if block.is_null() {
         return;
     }
     unsafe {
-        let base = block.sub(HEADER);
+        let base = block.cast::<u8>().sub(HEADER);
         let total = (base as *const usize).read();
         dealloc(base, layout(total).expect("malloc'd block"));
     }
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn calloc(count: usize, size: usize) -> *mut u8 {
+#[c_api(header = "stdlib.h")]
+pub extern "C" fn calloc(count: usize, size: usize) -> *mut c_void {
     let Some(bytes) = count.checked_mul(size) else {
         set_errno(Errno::ENOMEM);
         return core::ptr::null_mut();
     };
     let block = malloc(bytes);
     if !block.is_null() {
-        unsafe { core::ptr::write_bytes(block, 0, bytes) };
+        unsafe { core::ptr::write_bytes(block.cast::<u8>(), 0, bytes) };
     }
     block
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn realloc(block: *mut u8, size: usize) -> *mut u8 {
+#[c_api(header = "stdlib.h")]
+pub unsafe extern "C" fn realloc(block: *mut c_void, size: usize) -> *mut c_void {
     if block.is_null() {
         return malloc(size);
     }
@@ -140,24 +152,24 @@ pub unsafe extern "C" fn realloc(block: *mut u8, size: usize) -> *mut u8 {
         return core::ptr::null_mut();
     };
     unsafe {
-        let base = block.sub(HEADER);
+        let base = block.cast::<u8>().sub(HEADER);
         let old = (base as *const usize).read();
         let new = resize(base, layout(old).expect("malloc'd block"), total);
         if new.is_null() {
             set_errno(Errno::ENOMEM);
-            return new;
+            return new.cast();
         }
         (new as *mut usize).write(total);
-        new.add(HEADER)
+        new.add(HEADER).cast()
     }
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "string.h")]
 pub unsafe extern "C" fn strlen(text: *const c_char) -> usize {
     unsafe { c_bytes(text) }.len()
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "string.h")]
 pub unsafe extern "C" fn strcmp(left: *const c_char, right: *const c_char) -> c_int {
     let (left, right) = unsafe { (c_bytes(left), c_bytes(right)) };
     match left.cmp(right) {
@@ -167,7 +179,7 @@ pub unsafe extern "C" fn strcmp(left: *const c_char, right: *const c_char) -> c_
     }
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "string.h")]
 pub unsafe extern "C" fn strcpy(destination: *mut c_char, source: *const c_char) -> *mut c_char {
     unsafe {
         let source = c_bytes(source);
@@ -178,15 +190,15 @@ pub unsafe extern "C" fn strcpy(destination: *mut c_char, source: *const c_char)
 }
 
 /// The value of environment variable `name`, or NULL.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn getenv(name: *const c_char) -> *const c_char {
+#[c_api(header = "stdlib.h")]
+pub unsafe extern "C" fn getenv(name: *const c_char) -> *mut c_char {
     let name = unsafe { c_bytes(name) };
     #[cfg(feature = "c-sdk")]
     let environment = unsafe { environ }.cast::<*const u8>().cast_const();
     #[cfg(not(feature = "c-sdk"))]
     let environment = crate::env::raw_environment();
     if environment.is_null() {
-        return core::ptr::null();
+        return core::ptr::null_mut();
     }
     for index in 0.. {
         let pointer = unsafe { entry(environment, index) };
@@ -196,14 +208,14 @@ pub unsafe extern "C" fn getenv(name: *const c_char) -> *const c_char {
         let variable = unsafe { c_string(pointer) };
         if variable.len() > name.len() && variable.starts_with(name) && variable[name.len()] == b'='
         {
-            return unsafe { pointer.add(name.len() + 1) } as *const c_char;
+            return unsafe { pointer.add(name.len() + 1) }.cast_mut().cast();
         }
     }
-    core::ptr::null()
+    core::ptr::null_mut()
 }
 
 /// Write `text` and a newline to stdout (after anything buffered).
-#[unsafe(no_mangle)]
+#[c_api(header = "stdio.h")]
 pub unsafe extern "C" fn puts(text: *const c_char) -> c_int {
     #[cfg(feature = "c-sdk")]
     return unsafe { crate::c_stdio::puts(text) };

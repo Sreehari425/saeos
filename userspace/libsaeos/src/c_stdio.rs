@@ -2,19 +2,20 @@
 
 #![allow(clippy::missing_safety_doc)]
 
-use crate::c::{c_bytes, close, free, malloc, open, read, write};
+use crate::c::{c_bytes, close, free, malloc, open_mode, read, write};
 use crate::c_fs::lseek;
+use crate::c_types::{_IOFBF, _IOLBF, _IONBF, BUFSIZ, EOF, off_t};
 use crate::errno::{Errno, errno, set_errno};
 use crate::sync::Mutex;
 use alloc::vec::Vec;
 use core::ffi::{c_char, c_int, c_long, c_void};
 use core::{ptr, slice};
+use saeos_c_api_macros::c_api;
 
-const BUFFER_SIZE: usize = 4096;
-const EOF: c_int = -1;
-const FULL: c_int = 0;
-const LINE: c_int = 1;
-const NONE: c_int = 2;
+const BUFFER_SIZE: usize = BUFSIZ;
+const FULL: c_int = _IOFBF;
+const LINE: c_int = _IOLBF;
+const NONE: c_int = _IONBF;
 
 #[derive(PartialEq, Eq)]
 enum Direction {
@@ -238,17 +239,18 @@ impl Buffer {
     }
 }
 
+#[c_api(header = "stdio.h", name = "FILE", opaque, struct_tag = "__saeos_file")]
 pub struct File(Mutex<Buffer>);
 
 static STDIN: File = File(Mutex::new(Buffer::new(0, true, false, FULL)));
 static STDOUT: File = File(Mutex::new(Buffer::new(1, false, true, LINE)));
 static STDERR: File = File(Mutex::new(Buffer::new(2, false, true, NONE)));
 
-#[unsafe(no_mangle)]
+#[c_api(header = "stdio.h")]
 pub static mut stdin: *mut File = (&raw const STDIN).cast_mut();
-#[unsafe(no_mangle)]
+#[c_api(header = "stdio.h")]
 pub static mut stdout: *mut File = (&raw const STDOUT).cast_mut();
-#[unsafe(no_mangle)]
+#[c_api(header = "stdio.h")]
 pub static mut stderr: *mut File = (&raw const STDERR).cast_mut();
 
 // A stream stays in this list until fclose acquires the registry lock.
@@ -296,13 +298,13 @@ fn new_stream(fd: c_int, flags: c_int) -> *mut File {
     pointer
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "stdio.h")]
 pub unsafe extern "C" fn fopen(path: *const c_char, mode: *const c_char) -> *mut File {
     let Some(flags) = mode_flags(unsafe { c_bytes(mode) }) else {
         set_errno(Errno::EINVAL);
         return ptr::null_mut();
     };
-    let fd = unsafe { open(path, flags, 0o666) };
+    let fd = unsafe { open_mode(path, flags, 0o666) };
     if fd < 0 {
         return ptr::null_mut();
     }
@@ -313,7 +315,7 @@ pub unsafe extern "C" fn fopen(path: *const c_char, mode: *const c_char) -> *mut
     pointer
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "stdio.h")]
 pub unsafe extern "C" fn fdopen(fd: c_int, mode: *const c_char) -> *mut File {
     let Some(flags) = mode_flags(unsafe { c_bytes(mode) }) else {
         set_errno(Errno::EINVAL);
@@ -333,7 +335,7 @@ pub unsafe extern "C" fn fdopen(fd: c_int, mode: *const c_char) -> *mut File {
     new_stream(fd, flags)
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "stdio.h")]
 pub unsafe extern "C" fn fflush(stream: *mut File) -> c_int {
     if !stream.is_null() {
         return if unsafe { &*stream }.0.lock().flush() {
@@ -357,7 +359,7 @@ pub unsafe extern "C" fn fflush(stream: *mut File) -> c_int {
     if ok { 0 } else { EOF }
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "stdio.h")]
 pub unsafe extern "C" fn fclose(stream: *mut File) -> c_int {
     let mut streams = STREAMS.lock();
     let mut buffer = unsafe { &*stream }.0.lock();
@@ -376,29 +378,29 @@ pub unsafe extern "C" fn fclose(stream: *mut File) -> c_int {
     if flushed && closed { 0 } else { EOF }
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "stdio.h")]
 pub unsafe extern "C" fn fileno(stream: *mut File) -> c_int {
     unsafe { &*stream }.0.lock().fd
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "stdio.h")]
 pub unsafe extern "C" fn feof(stream: *mut File) -> c_int {
     unsafe { &*stream }.0.lock().eof.into()
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "stdio.h")]
 pub unsafe extern "C" fn ferror(stream: *mut File) -> c_int {
     unsafe { &*stream }.0.lock().error.into()
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "stdio.h")]
 pub unsafe extern "C" fn clearerr(stream: *mut File) {
     let mut buffer = unsafe { &*stream }.0.lock();
     buffer.eof = false;
     buffer.error = false;
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "stdio.h")]
 pub unsafe extern "C" fn fread(
     output: *mut c_void,
     size: usize,
@@ -432,7 +434,7 @@ pub unsafe extern "C" fn fread(
     filled / size
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "stdio.h")]
 pub unsafe extern "C" fn fwrite(
     input: *const c_void,
     size: usize,
@@ -457,8 +459,8 @@ pub unsafe extern "C" fn fwrite(
         / size
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn fseeko(stream: *mut File, offset: c_long, whence: c_int) -> c_int {
+#[c_api(header = "stdio.h")]
+pub unsafe extern "C" fn fseeko(stream: *mut File, offset: off_t, whence: c_int) -> c_int {
     let mut buffer = unsafe { &*stream }.0.lock();
     if !buffer.flush() || lseek(buffer.fd, offset, whence) < 0 {
         return -1;
@@ -467,28 +469,28 @@ pub unsafe extern "C" fn fseeko(stream: *mut File, offset: c_long, whence: c_int
     0
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "stdio.h")]
 pub unsafe extern "C" fn fseek(stream: *mut File, offset: c_long, whence: c_int) -> c_int {
     unsafe { fseeko(stream, offset, whence) }
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ftello(stream: *mut File) -> c_long {
+#[c_api(header = "stdio.h")]
+pub unsafe extern "C" fn ftello(stream: *mut File) -> off_t {
     unsafe { &*stream }.0.lock().tell()
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "stdio.h")]
 pub unsafe extern "C" fn ftell(stream: *mut File) -> c_long {
     unsafe { ftello(stream) }
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "stdio.h")]
 pub unsafe extern "C" fn rewind(stream: *mut File) {
     unsafe { fseeko(stream, 0, 0) };
     unsafe { clearerr(stream) };
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "stdio.h")]
 pub unsafe extern "C" fn fgetc(stream: *mut File) -> c_int {
     let mut byte = [0];
     if unsafe { &*stream }.0.lock().read(&mut byte) == 1 {
@@ -498,17 +500,17 @@ pub unsafe extern "C" fn fgetc(stream: *mut File) -> c_int {
     }
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "stdio.h")]
 pub unsafe extern "C" fn getc(stream: *mut File) -> c_int {
     unsafe { fgetc(stream) }
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "stdio.h")]
 pub extern "C" fn getchar() -> c_int {
     unsafe { fgetc(stdin) }
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "stdio.h")]
 pub unsafe extern "C" fn ungetc(byte: c_int, stream: *mut File) -> c_int {
     let mut buffer = unsafe { &*stream }.0.lock();
     if byte == EOF || buffer.pushed.is_some() || !buffer.change_direction(Direction::Read) {
@@ -519,7 +521,7 @@ pub unsafe extern "C" fn ungetc(byte: c_int, stream: *mut File) -> c_int {
     c_int::from(byte as u8)
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "stdio.h")]
 pub unsafe extern "C" fn fgets(output: *mut c_char, size: c_int, stream: *mut File) -> *mut c_char {
     if size <= 0 {
         return ptr::null_mut();
@@ -544,7 +546,7 @@ pub unsafe extern "C" fn fgets(output: *mut c_char, size: c_int, stream: *mut Fi
     output
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "stdio.h")]
 pub unsafe extern "C" fn fputc(byte: c_int, stream: *mut File) -> c_int {
     if unsafe { &*stream }.0.lock().write(&[byte as u8]) == 1 {
         c_int::from(byte as u8)
@@ -553,17 +555,17 @@ pub unsafe extern "C" fn fputc(byte: c_int, stream: *mut File) -> c_int {
     }
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "stdio.h")]
 pub unsafe extern "C" fn putc(byte: c_int, stream: *mut File) -> c_int {
     unsafe { fputc(byte, stream) }
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "stdio.h")]
 pub extern "C" fn putchar(byte: c_int) -> c_int {
     unsafe { fputc(byte, stdout) }
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "stdio.h")]
 pub unsafe extern "C" fn fputs(string: *const c_char, stream: *mut File) -> c_int {
     let bytes = unsafe { c_bytes(string) };
     if unsafe { &*stream }.0.lock().write(bytes) == bytes.len() {
@@ -583,7 +585,7 @@ pub(crate) unsafe fn puts(string: *const c_char) -> c_int {
     }
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "stdio.h")]
 pub unsafe extern "C" fn setvbuf(
     stream: *mut File,
     storage: *mut c_char,
@@ -608,7 +610,7 @@ pub unsafe extern "C" fn setvbuf(
     0
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "stdio.h")]
 pub unsafe extern "C" fn setbuf(stream: *mut File, storage: *mut c_char) {
     let mode = if storage.is_null() { NONE } else { FULL };
     unsafe { setvbuf(stream, storage, mode, BUFFER_SIZE) };
@@ -618,7 +620,7 @@ pub(crate) unsafe fn write_formatted(stream: *mut File, output: &[u8]) -> bool {
     unsafe { &*stream }.0.lock().write(output) == output.len()
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "stdio.h")]
 pub extern "C" fn tmpfile() -> *mut File {
     let variable = unsafe { crate::c::getenv(c"TMPDIR".as_ptr()) };
     let parent = if variable.is_null() || unsafe { *variable == 0 } {

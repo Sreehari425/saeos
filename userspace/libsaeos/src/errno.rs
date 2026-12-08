@@ -1,10 +1,14 @@
 //! Error numbers (Linux's) and the per-thread `errno` the C interface sets.
 
+use core::ffi::c_int;
+use saeos_c_api_macros::c_api;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Errno(pub i32);
 
 pub type Result<T> = core::result::Result<T, Errno>;
 
+#[c_api(header = "errno.h")]
 impl Errno {
     pub const EPERM: Self = Self(1);
     pub const ENOENT: Self = Self(2);
@@ -15,6 +19,7 @@ impl Errno {
     pub const ENOEXEC: Self = Self(8);
     pub const EBADF: Self = Self(9);
     pub const ECHILD: Self = Self(10);
+    pub const EAGAIN: Self = Self(11);
     pub const ENOMEM: Self = Self(12);
     pub const EACCES: Self = Self(13);
     pub const EFAULT: Self = Self(14);
@@ -24,25 +29,27 @@ impl Errno {
     pub const ENOTDIR: Self = Self(20);
     pub const EISDIR: Self = Self(21);
     pub const EINVAL: Self = Self(22);
+    pub const EMFILE: Self = Self(24);
     pub const ENOTTY: Self = Self(25);
     pub const ENOSPC: Self = Self(28);
+    pub const ESPIPE: Self = Self(29);
+    pub const EPIPE: Self = Self(32);
     pub const ERANGE: Self = Self(34);
     pub const ENAMETOOLONG: Self = Self(36);
     pub const ENOSYS: Self = Self(38);
     pub const ENOTEMPTY: Self = Self(39);
     pub const EOVERFLOW: Self = Self(75);
-    pub const EAGAIN: Self = Self(11);
     pub const ENOTSOCK: Self = Self(88);
     pub const EMSGSIZE: Self = Self(90);
     pub const EPROTONOSUPPORT: Self = Self(93);
     pub const EOPNOTSUPP: Self = Self(95);
+    pub const ENOTSUP: Self = Self::EOPNOTSUPP;
     pub const EAFNOSUPPORT: Self = Self(97);
     pub const EADDRINUSE: Self = Self(98);
     pub const EADDRNOTAVAIL: Self = Self(99);
     pub const ENETUNREACH: Self = Self(101);
-    pub const ENOBUFS: Self = Self(105);
-    pub const EPIPE: Self = Self(32);
     pub const ECONNRESET: Self = Self(104);
+    pub const ENOBUFS: Self = Self(105);
     pub const EISCONN: Self = Self(106);
     pub const ENOTCONN: Self = Self(107);
     pub const ETIMEDOUT: Self = Self(110);
@@ -61,6 +68,7 @@ impl Errno {
             8 => "ENOEXEC",
             9 => "EBADF",
             10 => "ECHILD",
+            11 => "EAGAIN",
             12 => "ENOMEM",
             13 => "EACCES",
             14 => "EFAULT",
@@ -70,13 +78,16 @@ impl Errno {
             20 => "ENOTDIR",
             21 => "EISDIR",
             22 => "EINVAL",
+            24 => "EMFILE",
             25 => "ENOTTY",
             28 => "ENOSPC",
+            29 => "ESPIPE",
+            32 => "Broken pipe",
             34 => "ERANGE",
             36 => "ENAMETOOLONG",
             38 => "ENOSYS",
             39 => "ENOTEMPTY",
-            11 => "EAGAIN",
+            75 => "EOVERFLOW",
             88 => "ENOTSOCK",
             90 => "EMSGSIZE",
             93 => "EPROTONOSUPPORT",
@@ -85,9 +96,8 @@ impl Errno {
             98 => "EADDRINUSE",
             99 => "EADDRNOTAVAIL",
             101 => "ENETUNREACH",
-            105 => "ENOBUFS",
-            32 => "Broken pipe",
             104 => "Connection reset by peer",
+            105 => "ENOBUFS",
             106 => "Socket is connected",
             107 => "Socket is not connected",
             110 => "Connection timed out",
@@ -110,6 +120,7 @@ impl Errno {
             8 => "Exec format error",
             9 => "Bad file descriptor",
             10 => "No child processes",
+            11 => "Resource temporarily unavailable",
             12 => "Cannot allocate memory",
             13 => "Permission denied",
             14 => "Bad address",
@@ -119,13 +130,16 @@ impl Errno {
             20 => "Not a directory",
             21 => "Is a directory",
             22 => "Invalid argument",
+            24 => "Too many open files",
             25 => "Inappropriate ioctl for device",
             28 => "No space left on device",
+            29 => "Illegal seek",
+            32 => "Broken pipe",
             34 => "Numerical result out of range",
             36 => "File name too long",
             38 => "Function not implemented",
             39 => "Directory not empty",
-            11 => "Resource temporarily unavailable",
+            75 => "Value too large for defined data type",
             88 => "Socket operation on non-socket",
             90 => "Message too long",
             93 => "Protocol not supported",
@@ -134,7 +148,14 @@ impl Errno {
             98 => "Address already in use",
             99 => "Cannot assign requested address",
             101 => "Network is unreachable",
+            104 => "Connection reset by peer",
             105 => "No buffer space available",
+            106 => "Socket is connected",
+            107 => "Socket is not connected",
+            110 => "Connection timed out",
+            111 => "Connection refused",
+            114 => "Operation already in progress",
+            115 => "Operation in progress",
             _ => "Unknown error",
         }
     }
@@ -157,11 +178,11 @@ pub fn check(result: i64) -> Result<u64> {
 
 /// The C `errno`: one per thread, in thread-local storage.
 #[thread_local]
-static mut ERRNO: i32 = 0;
+static mut ERRNO: c_int = 0;
 
 /// Where `errno` lives (C's `errno` macro expands to `*__errno_location()`).
-#[unsafe(no_mangle)]
-pub extern "C" fn __errno_location() -> *mut i32 {
+#[c_api(header = "errno.h")]
+pub extern "C" fn __errno_location() -> *mut c_int {
     &raw mut ERRNO
 }
 

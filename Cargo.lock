@@ -346,6 +346,9 @@ checksum = "3eaf3ede3fee6db1a4c2ee091bf8a8b4dccdc6d17f656fb07896ee72867612f2"
 [[package]]
 name = "libsaeos"
 version = "0.1.0"
+dependencies = [
+ "saeos-c-api-macros",
+]
 
 [[package]]
 name = "linux-raw-sys"
@@ -400,6 +403,15 @@ dependencies = [
  "log",
  "wasi",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "mkheaders"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "saeos-c-api-core",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -540,6 +552,24 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 [[package]]
 name = "saeos"
 version = "0.1.0"
+
+[[package]]
+name = "saeos-c-api-core"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "saeos-c-api-macros"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "saeos-c-api-core",
+ "syn 2.0.119",
+]
 
 [[package]]
 name = "scopeguard"

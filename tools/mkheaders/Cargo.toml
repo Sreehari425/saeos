@@ -1,0 +1,9 @@
+[package]
+name = "mkheaders"
+version = "0.1.0"
+edition.workspace = true
+
+[dependencies]
+proc-macro2 = "1"
+saeos-c-api-core = { path = "../c-api-core" }
+syn = { version = "2", features = ["full", "extra-traits"] }

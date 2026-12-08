@@ -217,13 +217,13 @@ pub fn arch_prctl(code: u64, address: u64) -> i64 {
     unsafe { syscall3(nr::ARCH_PRCTL, code, address, 0) }
 }
 
-pub const O_RDONLY: u64 = 0;
-pub const O_WRONLY: u64 = 1;
-pub const O_RDWR: u64 = 2;
-pub const O_CREAT: u64 = 0o100;
-pub const O_TRUNC: u64 = 0o1000;
-pub const O_DIRECTORY: u64 = 0o200000;
-pub const O_CLOEXEC: u64 = 0o2000000;
+pub const O_RDONLY: u64 = crate::c_types::O_RDONLY as u64;
+pub const O_WRONLY: u64 = crate::c_types::O_WRONLY as u64;
+pub const O_RDWR: u64 = crate::c_types::O_RDWR as u64;
+pub const O_CREAT: u64 = crate::c_types::O_CREAT as u64;
+pub const O_TRUNC: u64 = crate::c_types::O_TRUNC as u64;
+pub const O_DIRECTORY: u64 = crate::c_types::O_DIRECTORY as u64;
+pub const O_CLOEXEC: u64 = crate::c_types::O_CLOEXEC as u64;
 
 /// The child's pid in the parent, 0 in the child, or a negative errno.
 pub fn fork() -> i64 {
@@ -255,7 +255,7 @@ pub fn execve(path: &[u8], argv: &[&[u8]], envp: &[&[u8]]) -> i64 {
     }
 }
 
-pub const WNOHANG: u64 = 1;
+pub const WNOHANG: u64 = crate::c_types::WNOHANG as u64;
 
 /// `wait4(pid, &status, options, NULL)`: the collected child's pid (0 with
 /// `WNOHANG` if none has exited), or a negative errno.

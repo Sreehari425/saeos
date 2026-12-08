@@ -304,9 +304,8 @@
               nasm
               binutils
               llvm
-              clang
+              llvmPackages.clang-unwrapped
               lld
-              cbindgen
               gnumake
               gdb
               # The test and media scripts (check-wav.py, bav.py, ...) and

@@ -3,57 +3,93 @@
 #![allow(clippy::missing_safety_doc)]
 
 use crate::c::{c_bytes, malloc};
+use crate::c_types::{intmax_t, uintmax_t};
 use crate::errno::{Errno, set_errno};
 use crate::sync::Mutex;
 use alloc::vec::Vec;
-use core::ffi::{c_char, c_int, c_void};
+use core::ffi::{c_char, c_int, c_long, c_longlong, c_uint, c_ulong, c_ulonglong, c_void};
 use core::ptr;
+use saeos_c_api_macros::c_api;
 
-macro_rules! character_test {
-    ($name:ident, $predicate:expr) => {
-        #[unsafe(no_mangle)]
-        pub extern "C" fn $name(value: c_int) -> c_int {
-            u8::try_from(value).is_ok_and($predicate).into()
-        }
-    };
+fn test_ascii(value: c_int, predicate: fn(u8) -> bool) -> c_int {
+    u8::try_from(value).is_ok_and(predicate).into()
 }
 
-character_test!(isalnum, |b: u8| b.is_ascii_alphanumeric());
-character_test!(isalpha, |b: u8| b.is_ascii_alphabetic());
-character_test!(isblank, |b| matches!(b, b' ' | b'\t'));
-character_test!(iscntrl, |b: u8| b.is_ascii_control());
-character_test!(isdigit, |b: u8| b.is_ascii_digit());
-character_test!(isgraph, |b: u8| b.is_ascii_graphic());
-character_test!(islower, |b: u8| b.is_ascii_lowercase());
-character_test!(isprint, |b: u8| b == b' ' || b.is_ascii_graphic());
-character_test!(ispunct, |b: u8| b.is_ascii_punctuation());
-character_test!(isspace, |b| matches!(b, b' ' | b'\t'..=b'\r'));
-character_test!(isupper, |b: u8| b.is_ascii_uppercase());
-character_test!(isxdigit, |b: u8| b.is_ascii_hexdigit());
-character_test!(isascii, |b: u8| b.is_ascii());
+#[c_api(header = "ctype.h")]
+pub extern "C" fn isalnum(value: c_int) -> c_int {
+    test_ascii(value, |b| b.is_ascii_alphanumeric())
+}
+#[c_api(header = "ctype.h")]
+pub extern "C" fn isalpha(value: c_int) -> c_int {
+    test_ascii(value, |b| b.is_ascii_alphabetic())
+}
+#[c_api(header = "ctype.h")]
+pub extern "C" fn isblank(value: c_int) -> c_int {
+    test_ascii(value, |b| matches!(b, b' ' | b'\t'))
+}
+#[c_api(header = "ctype.h")]
+pub extern "C" fn iscntrl(value: c_int) -> c_int {
+    test_ascii(value, |b| b.is_ascii_control())
+}
+#[c_api(header = "ctype.h")]
+pub extern "C" fn isdigit(value: c_int) -> c_int {
+    test_ascii(value, |b| b.is_ascii_digit())
+}
+#[c_api(header = "ctype.h")]
+pub extern "C" fn isgraph(value: c_int) -> c_int {
+    test_ascii(value, |b| b.is_ascii_graphic())
+}
+#[c_api(header = "ctype.h")]
+pub extern "C" fn islower(value: c_int) -> c_int {
+    test_ascii(value, |b| b.is_ascii_lowercase())
+}
+#[c_api(header = "ctype.h")]
+pub extern "C" fn isprint(value: c_int) -> c_int {
+    test_ascii(value, |b| b == b' ' || b.is_ascii_graphic())
+}
+#[c_api(header = "ctype.h")]
+pub extern "C" fn ispunct(value: c_int) -> c_int {
+    test_ascii(value, |b| b.is_ascii_punctuation())
+}
+#[c_api(header = "ctype.h")]
+pub extern "C" fn isspace(value: c_int) -> c_int {
+    test_ascii(value, |b| matches!(b, b' ' | b'\t'..=b'\r'))
+}
+#[c_api(header = "ctype.h")]
+pub extern "C" fn isupper(value: c_int) -> c_int {
+    test_ascii(value, |b| b.is_ascii_uppercase())
+}
+#[c_api(header = "ctype.h")]
+pub extern "C" fn isxdigit(value: c_int) -> c_int {
+    test_ascii(value, |b| b.is_ascii_hexdigit())
+}
+#[c_api(header = "ctype.h")]
+pub extern "C" fn isascii(value: c_int) -> c_int {
+    test_ascii(value, |b| b.is_ascii())
+}
 
-#[unsafe(no_mangle)]
+#[c_api(header = "ctype.h")]
 pub extern "C" fn tolower(value: c_int) -> c_int {
     u8::try_from(value).map_or(value, |b| b.to_ascii_lowercase().into())
 }
-#[unsafe(no_mangle)]
+#[c_api(header = "ctype.h")]
 pub extern "C" fn toupper(value: c_int) -> c_int {
     u8::try_from(value).map_or(value, |b| b.to_ascii_uppercase().into())
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "string.h")]
 pub unsafe extern "C" fn strnlen(text: *const c_char, limit: usize) -> usize {
     (0..limit)
         .find(|&index| unsafe { text.add(index).read() == 0 })
         .unwrap_or(limit)
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "string.h")]
 pub unsafe extern "C" fn strncmp(left: *const c_char, right: *const c_char, limit: usize) -> c_int {
     unsafe { compare(left, right, limit, false) }
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "strings.h")]
 pub unsafe extern "C" fn strncasecmp(
     left: *const c_char,
     right: *const c_char,
@@ -62,7 +98,7 @@ pub unsafe extern "C" fn strncasecmp(
     unsafe { compare(left, right, limit, true) }
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "strings.h")]
 pub unsafe extern "C" fn strcasecmp(left: *const c_char, right: *const c_char) -> c_int {
     unsafe { strncasecmp(left, right, usize::MAX) }
 }
@@ -82,7 +118,7 @@ unsafe fn compare(left: *const c_char, right: *const c_char, limit: usize, fold:
     0
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "string.h")]
 pub unsafe extern "C" fn strchr(text: *const c_char, character: c_int) -> *mut c_char {
     let bytes = unsafe { c_bytes(text) };
     if character as u8 == 0 {
@@ -94,7 +130,7 @@ pub unsafe extern "C" fn strchr(text: *const c_char, character: c_int) -> *mut c
         .map_or(ptr::null_mut(), |i| unsafe { text.add(i).cast_mut() })
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "string.h")]
 pub unsafe extern "C" fn strrchr(text: *const c_char, character: c_int) -> *mut c_char {
     let bytes = unsafe { c_bytes(text) };
     if character as u8 == 0 {
@@ -106,7 +142,7 @@ pub unsafe extern "C" fn strrchr(text: *const c_char, character: c_int) -> *mut 
         .map_or(ptr::null_mut(), |i| unsafe { text.add(i).cast_mut() })
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "string.h")]
 pub unsafe extern "C" fn strstr(text: *const c_char, needle: *const c_char) -> *mut c_char {
     let (bytes, needle) = unsafe { (c_bytes(text), c_bytes(needle)) };
     if needle.is_empty() {
@@ -118,7 +154,7 @@ pub unsafe extern "C" fn strstr(text: *const c_char, needle: *const c_char) -> *
         .map_or(ptr::null_mut(), |i| unsafe { text.add(i).cast_mut() })
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "string.h")]
 pub unsafe extern "C" fn memchr(
     data: *const c_void,
     character: c_int,
@@ -132,12 +168,12 @@ pub unsafe extern "C" fn memchr(
         })
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "string.h")]
 pub unsafe extern "C" fn strdup(text: *const c_char) -> *mut c_char {
     unsafe { strndup(text, usize::MAX) }
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "string.h")]
 pub unsafe extern "C" fn strndup(text: *const c_char, limit: usize) -> *mut c_char {
     let size = unsafe { strnlen(text, limit) };
     let output = malloc(size + 1).cast::<c_char>();
@@ -150,7 +186,7 @@ pub unsafe extern "C" fn strndup(text: *const c_char, limit: usize) -> *mut c_ch
     output
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "string.h")]
 pub unsafe extern "C" fn stpcpy(output: *mut c_char, text: *const c_char) -> *mut c_char {
     let size = unsafe { c_bytes(text) }.len();
     unsafe {
@@ -159,7 +195,7 @@ pub unsafe extern "C" fn stpcpy(output: *mut c_char, text: *const c_char) -> *mu
     }
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "string.h")]
 pub unsafe extern "C" fn strncpy(
     output: *mut c_char,
     text: *const c_char,
@@ -173,20 +209,20 @@ pub unsafe extern "C" fn strncpy(
     output
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "string.h")]
 pub unsafe extern "C" fn strcat(output: *mut c_char, text: *const c_char) -> *mut c_char {
     let end = unsafe { c_bytes(output) }.len();
     unsafe { stpcpy(output.add(end), text) };
     output
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "string.h")]
 pub unsafe extern "C" fn strspn(text: *const c_char, accept: *const c_char) -> usize {
     let (text, accept) = unsafe { (c_bytes(text), c_bytes(accept)) };
     text.iter().take_while(|byte| accept.contains(byte)).count()
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "string.h")]
 pub unsafe extern "C" fn strcspn(text: *const c_char, reject: *const c_char) -> usize {
     let (text, reject) = unsafe { (c_bytes(text), c_bytes(reject)) };
     text.iter()
@@ -261,49 +297,61 @@ unsafe fn number(
     }
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn strtol(text: *const c_char, end: *mut *mut c_char, base: c_int) -> i64 {
-    unsafe { strtoll(text, end, base) }
+#[c_api(header = "stdlib.h")]
+pub unsafe extern "C" fn strtol(text: *const c_char, end: *mut *mut c_char, base: c_int) -> c_long {
+    unsafe { strtoll(text, end, base) as c_long }
 }
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn strtoll(text: *const c_char, end: *mut *mut c_char, base: c_int) -> i64 {
+#[c_api(header = "stdlib.h")]
+pub unsafe extern "C" fn strtoll(
+    text: *const c_char,
+    end: *mut *mut c_char,
+    base: c_int,
+) -> c_longlong {
     let (value, negative) = unsafe { number(text, end, base, true) };
     (if negative {
         value.wrapping_neg()
     } else {
         value
-    }) as i64
+    }) as c_longlong
 }
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn strtoul(text: *const c_char, end: *mut *mut c_char, base: c_int) -> u64 {
-    unsafe { strtoull(text, end, base) }
+#[c_api(header = "stdlib.h")]
+pub unsafe extern "C" fn strtoul(
+    text: *const c_char,
+    end: *mut *mut c_char,
+    base: c_int,
+) -> c_ulong {
+    unsafe { strtoull(text, end, base) as c_ulong }
 }
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn strtoull(text: *const c_char, end: *mut *mut c_char, base: c_int) -> u64 {
+#[c_api(header = "stdlib.h")]
+pub unsafe extern "C" fn strtoull(
+    text: *const c_char,
+    end: *mut *mut c_char,
+    base: c_int,
+) -> c_ulonglong {
     let (value, negative) = unsafe { number(text, end, base, false) };
-    if negative {
+    (if negative {
         value.wrapping_neg()
     } else {
         value
-    }
+    }) as c_ulonglong
 }
-#[unsafe(no_mangle)]
+#[c_api(header = "stdlib.h")]
 pub unsafe extern "C" fn atoi(text: *const c_char) -> c_int {
     unsafe { strtol(text, ptr::null_mut(), 10) as c_int }
 }
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn atol(text: *const c_char) -> i64 {
+#[c_api(header = "stdlib.h")]
+pub unsafe extern "C" fn atol(text: *const c_char) -> c_long {
     unsafe { strtol(text, ptr::null_mut(), 10) }
 }
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn atoll(text: *const c_char) -> i64 {
+#[c_api(header = "stdlib.h")]
+pub unsafe extern "C" fn atoll(text: *const c_char) -> c_longlong {
     unsafe { strtoll(text, ptr::null_mut(), 10) }
 }
 
 #[thread_local]
 static mut ERROR_TEXT: [u8; 96] = [0; 96];
 
-#[unsafe(no_mangle)]
+#[c_api(header = "string.h")]
 pub extern "C" fn strerror(error: c_int) -> *mut c_char {
     let message = Errno(error).description().as_bytes();
     let buffer = (&raw mut ERROR_TEXT).cast::<u8>();
@@ -314,7 +362,7 @@ pub extern "C" fn strerror(error: c_int) -> *mut c_char {
     buffer.cast()
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "stdio.h")]
 pub unsafe extern "C" fn perror(prefix: *const c_char) {
     let message = strerror(crate::errno::errno().0);
     let stream = unsafe { crate::c_stdio::stderr };
@@ -329,8 +377,8 @@ pub unsafe extern "C" fn perror(prefix: *const c_char) {
 type ExitHandler = extern "C" fn();
 static EXIT_HANDLERS: Mutex<Vec<ExitHandler>> = Mutex::new(Vec::new());
 
-#[unsafe(no_mangle)]
-pub extern "C" fn atexit(handler: ExitHandler) -> c_int {
+#[c_api(header = "stdlib.h")]
+pub extern "C" fn atexit(handler: extern "C" fn()) -> c_int {
     let mut list = EXIT_HANDLERS.lock();
     if list.try_reserve(1).is_err() {
         return -1;
@@ -349,22 +397,30 @@ pub(crate) fn run_exit_handlers() {
     }
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "stdlib.h")]
 pub extern "C" fn abort() -> ! {
     unsafe { core::arch::asm!("ud2", options(noreturn)) }
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn strtoimax(text: *const c_char, end: *mut *mut c_char, base: c_int) -> i64 {
-    unsafe { strtoll(text, end, base) }
+#[c_api(header = "inttypes.h")]
+pub unsafe extern "C" fn strtoimax(
+    text: *const c_char,
+    end: *mut *mut c_char,
+    base: c_int,
+) -> intmax_t {
+    unsafe { strtoll(text, end, base) as intmax_t }
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn strtoumax(text: *const c_char, end: *mut *mut c_char, base: c_int) -> u64 {
-    unsafe { strtoull(text, end, base) }
+#[c_api(header = "inttypes.h")]
+pub unsafe extern "C" fn strtoumax(
+    text: *const c_char,
+    end: *mut *mut c_char,
+    base: c_int,
+) -> uintmax_t {
+    unsafe { strtoull(text, end, base) as uintmax_t }
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "stdlib.h")]
 pub unsafe extern "C" fn strtod(text: *const c_char, end: *mut *mut c_char) -> f64 {
     let bytes = unsafe { c_bytes(text) };
     let start = bytes
@@ -417,15 +473,18 @@ pub unsafe extern "C" fn strtod(text: *const c_char, end: *mut *mut c_char) -> f
     number
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "stdlib.h")]
 pub unsafe extern "C" fn atof(text: *const c_char) -> f64 {
     unsafe { strtod(text, ptr::null_mut()) }
 }
 
-type Compare = unsafe extern "C" fn(*const c_void, *const c_void) -> c_int;
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn qsort(buffer: *mut c_void, count: usize, size: usize, compare: Compare) {
+#[c_api(header = "stdlib.h")]
+pub unsafe extern "C" fn qsort(
+    buffer: *mut c_void,
+    count: usize,
+    size: usize,
+    compare: unsafe extern "C" fn(*const c_void, *const c_void) -> c_int,
+) {
     if size == 0 || count < 2 {
         return;
     }
@@ -453,13 +512,13 @@ pub unsafe extern "C" fn qsort(buffer: *mut c_void, count: usize, size: usize, c
     }
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "stdlib.h")]
 pub unsafe extern "C" fn bsearch(
     key: *const c_void,
     array: *const c_void,
     count: usize,
     size: usize,
-    compare: Compare,
+    compare: unsafe extern "C" fn(*const c_void, *const c_void) -> c_int,
 ) -> *mut c_void {
     let (mut start, mut end) = (0, count);
     while start < end {
@@ -474,11 +533,11 @@ pub unsafe extern "C" fn bsearch(
     ptr::null_mut()
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "assert.h")]
 pub unsafe extern "C" fn __saeos_assert_fail(
     expression: *const c_char,
     file: *const c_char,
-    line: u32,
+    line: c_uint,
     function: *const c_char,
 ) -> ! {
     unsafe {
@@ -494,7 +553,7 @@ pub unsafe extern "C" fn __saeos_assert_fail(
     abort()
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "locale.h")]
 pub unsafe extern "C" fn setlocale(category: c_int, locale: *const c_char) -> *mut c_char {
     if (0..=6).contains(&category)
         && (locale.is_null() || matches!(unsafe { c_bytes(locale) }, b"" | b"C" | b"POSIX"))
@@ -505,25 +564,25 @@ pub unsafe extern "C" fn setlocale(category: c_int, locale: *const c_char) -> *m
     }
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "string.h")]
 pub unsafe extern "C" fn strcoll(left: *const c_char, right: *const c_char) -> c_int {
     unsafe { crate::c::strcmp(left, right) }
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "stdlib.h")]
 pub extern "C" fn abs(value: c_int) -> c_int {
     value.wrapping_abs()
 }
-#[unsafe(no_mangle)]
-pub extern "C" fn labs(value: i64) -> i64 {
+#[c_api(header = "stdlib.h")]
+pub extern "C" fn labs(value: c_long) -> c_long {
     value.wrapping_abs()
 }
-#[unsafe(no_mangle)]
-pub extern "C" fn llabs(value: i64) -> i64 {
+#[c_api(header = "stdlib.h")]
+pub extern "C" fn llabs(value: c_longlong) -> c_longlong {
     value.wrapping_abs()
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "string.h")]
 pub unsafe extern "C" fn strpbrk(text: *const c_char, accept: *const c_char) -> *mut c_char {
     let offset = unsafe { strcspn(text, accept) };
     let found = unsafe { text.add(offset) };
@@ -541,7 +600,7 @@ struct EnvPointer(*mut c_char);
 unsafe impl Send for EnvPointer {}
 static ENV_ARRAY: Mutex<Vec<EnvPointer>> = Mutex::new(Vec::new());
 
-#[unsafe(no_mangle)]
+#[c_api(header = "stdlib.h")]
 pub unsafe extern "C" fn putenv(entry: *mut c_char) -> c_int {
     let bytes = unsafe { c_bytes(entry) };
     let separator = bytes.iter().position(|&b| b == b'=');
@@ -585,16 +644,16 @@ pub unsafe extern "C" fn putenv(entry: *mut c_char) -> c_int {
     0
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "stdlib.h")]
 pub unsafe extern "C" fn mkstemp(template: *mut c_char) -> c_int {
-    use crate::c::{close, open, read};
+    use crate::c::{close, open_mode, read};
     const LETTERS: &[u8; 64] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-";
     let length = unsafe { c_bytes(template) }.len();
     if length < 6 || !unsafe { c_bytes(template) }.ends_with(b"XXXXXX") {
         set_errno(Errno::EINVAL);
         return -1;
     }
-    let random = unsafe { open(c"/dev/urandom".as_ptr(), 0, 0) };
+    let random = unsafe { open_mode(c"/dev/urandom".as_ptr(), 0, 0) };
     if random < 0 {
         return -1;
     }
@@ -603,7 +662,7 @@ pub unsafe extern "C" fn mkstemp(template: *mut c_char) -> c_int {
     for _ in 0..128 {
         let mut entropy = [0u8; 6];
         let got = unsafe { read(random, entropy.as_mut_ptr().cast(), entropy.len()) };
-        if got != entropy.len() as isize {
+        if got != entropy.len() as crate::c_types::ssize_t {
             if got >= 0 {
                 set_errno(Errno::EIO);
             }
@@ -612,7 +671,7 @@ pub unsafe extern "C" fn mkstemp(template: *mut c_char) -> c_int {
         for (index, value) in entropy.into_iter().enumerate() {
             unsafe { name.add(index).write(LETTERS[usize::from(value & 63)]) };
         }
-        result = unsafe { open(template, 0o302, 0o600) };
+        result = unsafe { open_mode(template, 0o302, 0o600) };
         if result >= 0 || crate::errno::errno() != Errno::EEXIST {
             break;
         }

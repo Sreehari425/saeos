@@ -120,9 +120,11 @@ the ones declared in the SDK headers. Formatted I/O currently supports the
 integer, string, and character conversions used by the ports, plus fixed-point
 output and pointer formatting.
 
-`make headers_check` checks the staged headers and verifies the generated
-display ABI header when cbindgen 0.29.4 is installed. Use `make headers_generate`
-to regenerate that header.
+`make headers_install` dynamically generates all C SDK headers into
+`target/saeos-sdk/include` from `#[c_api(...)]`-annotated Rust items in
+`userspace/libsaeos` and `shared/graphics/display_public.rs` via `mkheaders`
+(no `.h` files are committed to the repository). `make headers_check` generates
+the headers and compiles every header under Clang `-std=c11 -Wall -Wextra -Werror`.
 
 `make initramfs-dev` builds `target/initramfs-dev.cpio` with the SDK headers
 under `/usr/include`, `libc.a` and `crt1.o` under `/usr/lib`, and the linker

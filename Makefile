@@ -193,7 +193,9 @@ check: olddefconfig check-std-lock
 	cargo check -p ratconf
 	$(RATCONF) check
 	cargo check -p mkinitramfs
+	cargo check -p saeos-c-api-core -p saeos-c-api-macros -p mkheaders
 	cargo check -Zjson-target-spec -Zbuild-std=core,alloc --target $(USER_TARGET) -p libsaeos $(addprefix -p ,$(USER_PROGRAMS))
+	cargo check -Zjson-target-spec -Zbuild-std=core,alloc --target $(USER_TARGET) -p libsaeos --features c-sdk
 
 # The Nix build vendors the standard library's dependencies from this copy;
 # refresh it with the toolchain: cp "$$(rustc --print sysroot)/lib/rustlib/src/rust/library/Cargo.lock" userspace/std-library.Cargo.lock
@@ -202,10 +204,11 @@ check-std-lock:
 		|| { echo "userspace/std-library.Cargo.lock is stale for this toolchain" >&2; exit 1; }
 
 # Kernel and userspace code built for the host and tested there
-# (tools/host-tests), plus mkinitramfs. `mm-test` is the old name.
+# (tools/host-tests), plus mkinitramfs and mkheaders. `mm-test` is the old name.
 host-test:
 	cargo test -p host-tests
 	cargo test -p mkinitramfs
+	cargo test -p mkheaders
 
 mm-test: host-test
 
@@ -750,7 +753,9 @@ clippy: olddefconfig
 	cargo clippy -p $(KERNEL) --target $(UEFI_TARGET) --features $(TINY_FEATURES) -- -D warnings
 	cargo clippy -p ratconf -- -D warnings
 	cargo clippy -p mkinitramfs --all-targets -- -D warnings
+	cargo clippy -p saeos-c-api-core -p saeos-c-api-macros -p mkheaders --all-targets -- -D warnings
 	cargo clippy -Zjson-target-spec -Zbuild-std=core,alloc --target $(USER_TARGET) -p libsaeos $(addprefix -p ,$(USER_PROGRAMS)) -- -D warnings
+	cargo clippy -Zjson-target-spec -Zbuild-std=core,alloc --target $(USER_TARGET) -p libsaeos --features c-sdk -- -D warnings
 
 menuconfig:
 	$(RATCONF) menuconfig
@@ -774,24 +779,16 @@ DEV_INITRAMFS_IMAGE := target/initramfs-dev.cpio
 C_PORTS := target/saeos-ports
 SAEOS_CLANG ?= clang
 SAEOS_AR ?= llvm-ar
-CBINDGEN ?= cbindgen
-CBINDGEN_VERSION := 0.29.4
+MKHEADERS := cargo run --quiet -p mkheaders --
 
-.PHONY: c-sdk c-sdk-test headers_generate nasm-port make-port nasm-port-test make-port-test c-port-fixture
+.PHONY: c-sdk c-sdk-test nasm-port make-port nasm-port-test make-port-test c-port-fixture
 .PHONY: initramfs-dev run-dev
 headers_install:
-	mkdir -p $(C_SDK)/include
-	cp -R $(C_SDK_SRC)/include/. $(C_SDK)/include/
-
-headers_generate:
-	@test "$$($(CBINDGEN) --version)" = 'cbindgen $(CBINDGEN_VERSION)' || { echo 'Install cbindgen $(CBINDGEN_VERSION) or set CBINDGEN'; exit 1; }
-	$(CBINDGEN) --config $(C_SDK_SRC)/cbindgen.toml --output $(C_SDK_SRC)/include/saeos/abi.h shared/graphics/display_public.rs
+	$(MKHEADERS) --output $(C_SDK)/include
 
 headers_check: headers_install
 	$(SAEOS_CLANG) -std=c11 -Wall -Wextra -Werror -nostdinc -isystem $(C_SDK)/include \
-		-isystem "$$($(SAEOS_CLANG) -print-resource-dir)/include" -fsyntax-only $(C_SDK_SRC)/headers-check.c
-	@if command -v $(CBINDGEN) >/dev/null && test "$$($(CBINDGEN) --version)" = 'cbindgen $(CBINDGEN_VERSION)'; then \
-		$(CBINDGEN) --verify --config $(C_SDK_SRC)/cbindgen.toml --output $(C_SDK_SRC)/include/saeos/abi.h shared/graphics/display_public.rs; fi
+		-isystem "$$($(SAEOS_CLANG) -print-resource-dir)/include" -c -o /dev/null $(C_SDK_SRC)/headers-check.c
 
 c-sdk: headers_install
 	cargo rustc --release -Zjson-target-spec -Zbuild-std=core,alloc -Zbuild-std-features=compiler-builtins-mem \
@@ -800,9 +797,7 @@ c-sdk: headers_install
 	install -m 755 $(C_SDK_SRC)/saeos-cc $(C_SDK)/saeos-cc
 	cp userspace/user.ld $(C_SDK)/lib/user.ld
 	SAEOS_CLANG=$(SAEOS_CLANG) $(C_SDK)/saeos-cc -c $(C_SDK_SRC)/crt1.S -o $(C_SDK)/lib/crt1.o
-	SAEOS_CLANG=$(SAEOS_CLANG) $(C_SDK)/saeos-cc -std=c11 -O2 -c $(C_SDK_SRC)/variadic.c -o $(C_SDK)/lib/variadic.o
 	cp target/c-sdk-rust/x86_64-saeos/release/liblibsaeos.a $(C_SDK)/lib/libc.a
-	$(SAEOS_AR) rcs $(C_SDK)/lib/libc.a $(C_SDK)/lib/variadic.o
 
 initramfs-dev: userspace c-sdk
 	$(MKINITRAMFS) build initramfs.toml --add-manifest $(C_SDK_GUEST) -o $(DEV_INITRAMFS_IMAGE)

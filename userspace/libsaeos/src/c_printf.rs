@@ -8,6 +8,7 @@ use crate::errno::{Errno, set_errno};
 use alloc::{format, vec::Vec};
 use core::ffi::{VaList, c_char, c_int, c_void};
 use core::ptr;
+use saeos_c_api_macros::c_api;
 
 enum Destination {
     Stream(Vec<u8>),
@@ -324,7 +325,7 @@ fn result(result: Result<(), Errno>, count: usize) -> c_int {
     }
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "stdio.h")]
 pub unsafe extern "C" fn vsnprintf(
     buffer: *mut c_char,
     size: usize,
@@ -346,7 +347,7 @@ pub unsafe extern "C" fn vsnprintf(
     result(status, output.count)
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "stdio.h")]
 pub unsafe extern "C" fn snprintf(
     buffer: *mut c_char,
     size: usize,
@@ -356,7 +357,7 @@ pub unsafe extern "C" fn snprintf(
     unsafe { vsnprintf(buffer, size, spec, args) }
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "stdio.h")]
 pub unsafe extern "C" fn vsprintf(
     buffer: *mut c_char,
     spec: *const c_char,
@@ -365,12 +366,12 @@ pub unsafe extern "C" fn vsprintf(
     unsafe { vsnprintf(buffer, usize::MAX, spec, args) }
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "stdio.h")]
 pub unsafe extern "C" fn sprintf(buffer: *mut c_char, spec: *const c_char, args: ...) -> c_int {
     unsafe { vsprintf(buffer, spec, args) }
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "stdio.h")]
 pub unsafe extern "C" fn vfprintf(file: *mut File, spec: *const c_char, args: VaList<'_>) -> c_int {
     let mut output = Output {
         destination: Destination::Stream(Vec::new()),
@@ -390,22 +391,22 @@ pub unsafe extern "C" fn vfprintf(file: *mut File, spec: *const c_char, args: Va
     }
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "stdio.h")]
 pub unsafe extern "C" fn fprintf(file: *mut File, spec: *const c_char, args: ...) -> c_int {
     unsafe { vfprintf(file, spec, args) }
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "stdio.h")]
 pub unsafe extern "C" fn vprintf(spec: *const c_char, args: VaList<'_>) -> c_int {
     unsafe { vfprintf(stdout, spec, args) }
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "stdio.h")]
 pub unsafe extern "C" fn printf(spec: *const c_char, args: ...) -> c_int {
     unsafe { vprintf(spec, args) }
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "stdio.h")]
 pub unsafe extern "C" fn vsscanf(
     text: *const c_char,
     spec: *const c_char,
@@ -554,7 +555,7 @@ pub unsafe extern "C" fn vsscanf(
     assignments
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "stdio.h")]
 pub unsafe extern "C" fn sscanf(text: *const c_char, spec: *const c_char, args: ...) -> c_int {
     unsafe { vsscanf(text, spec, args) }
 }

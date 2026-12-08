@@ -32,6 +32,7 @@ mod c_process;
 mod c_std;
 #[cfg(feature = "c-sdk")]
 mod c_stdio;
+pub mod c_types;
 pub mod descriptor;
 pub mod display;
 pub mod env;

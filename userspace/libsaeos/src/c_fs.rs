@@ -1,80 +1,92 @@
 //! C descriptor, directory, and timestamp interfaces.
 
-use crate::c::{c_result, close, free, malloc, open};
+use crate::c::{c_result, close, free, malloc, open_mode};
+use crate::c_types::{
+    F_GETFL, F_SETFL, O_APPEND, O_CLOEXEC, O_DIRECTORY, Stat, Timespec, clockid_t, ino_t, mode_t,
+    off_t, suseconds_t, time_t,
+};
 use crate::errno::{Errno, set_errno};
 use crate::raw::{self, nr};
-use core::ffi::{c_char, c_int, c_long, c_void};
+use core::ffi::{c_char, c_int, c_uchar, c_ushort, c_void};
+use saeos_c_api_macros::c_api;
 
-#[unsafe(no_mangle)]
-pub extern "C" fn lseek(fd: c_int, offset: c_long, whence: c_int) -> c_long {
-    c_result(raw::lseek(fd as u32, offset, whence as u32)) as c_long
+#[c_api(header = "unistd.h")]
+pub extern "C" fn lseek(fd: c_int, offset: off_t, whence: c_int) -> off_t {
+    c_result(raw::lseek(fd as u32, offset, whence as u32)) as off_t
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn stat(path: *const c_char, output: *mut c_void) -> c_int {
+#[c_api(header = "sys/stat.h")]
+pub unsafe extern "C" fn stat(path: *const c_char, output: *mut Stat) -> c_int {
     c_result(unsafe { raw::syscall3(nr::STAT, path as u64, output as u64, 0) }) as c_int
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn lstat(path: *const c_char, output: *mut c_void) -> c_int {
+#[c_api(header = "sys/stat.h")]
+pub unsafe extern "C" fn lstat(path: *const c_char, output: *mut Stat) -> c_int {
     // SaeOS's VFS has no symbolic links, so both calls see the same object.
     unsafe { stat(path, output) }
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn umask(mask: u32) -> u32 {
-    unsafe { raw::syscall3(nr::UMASK, mask.into(), 0, 0) as u32 }
+#[c_api(header = "sys/stat.h")]
+pub extern "C" fn umask(mask: mode_t) -> mode_t {
+    unsafe { raw::syscall3(nr::UMASK, mask.into(), 0, 0) as mode_t }
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn fstat(fd: c_int, output: *mut c_void) -> c_int {
+#[c_api(header = "sys/stat.h")]
+pub unsafe extern "C" fn fstat(fd: c_int, output: *mut Stat) -> c_int {
     c_result(unsafe { raw::syscall3(nr::FSTAT, fd as u64, output as u64, 0) }) as c_int
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "unistd.h")]
 pub unsafe extern "C" fn access(path: *const c_char, mode: c_int) -> c_int {
     c_result(unsafe { raw::syscall3(nr::ACCESS, path as u64, mode as u64, 0) }) as c_int
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn ftruncate(fd: c_int, size: c_long) -> c_int {
+#[c_api(header = "unistd.h")]
+pub extern "C" fn ftruncate(fd: c_int, size: off_t) -> c_int {
     c_result(unsafe { raw::syscall3(nr::FTRUNCATE, fd as u64, size as u64, 0) }) as c_int
 }
 
 pub(crate) fn descriptor_flags(fd: c_int) -> c_int {
-    c_result(unsafe { raw::syscall3(nr::FCNTL, fd as u64, 3, 0) }) as c_int
+    c_result(unsafe { raw::syscall3(nr::FCNTL, fd as u64, F_GETFL as u64, 0) }) as c_int
 }
 
 pub(crate) fn set_append(fd: c_int, flags: c_int) -> bool {
-    c_result(unsafe { raw::syscall3(nr::FCNTL, fd as u64, 4, flags as u64 | 0o2000) }) == 0
+    c_result(unsafe {
+        raw::syscall3(
+            nr::FCNTL,
+            fd as u64,
+            F_SETFL as u64,
+            (flags | O_APPEND) as u64,
+        )
+    }) == 0
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn mkdir(path: *const c_char, mode: u32) -> c_int {
+#[c_api(header = "sys/stat.h")]
+pub unsafe extern "C" fn mkdir(path: *const c_char, mode: mode_t) -> c_int {
     c_result(unsafe { raw::syscall3(nr::MKDIR, path as u64, mode.into(), 0) }) as c_int
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn chmod(path: *const c_char, mode: u32) -> c_int {
+#[c_api(header = "sys/stat.h")]
+pub unsafe extern "C" fn chmod(path: *const c_char, mode: mode_t) -> c_int {
     c_result(unsafe { raw::syscall3(nr::CHMOD, path as u64, mode.into(), 0) }) as c_int
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "unistd.h")]
 pub unsafe extern "C" fn unlink(path: *const c_char) -> c_int {
     c_result(unsafe { raw::syscall3(nr::UNLINK, path as u64, 0, 0) }) as c_int
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "unistd.h")]
 pub unsafe extern "C" fn rmdir(path: *const c_char) -> c_int {
     c_result(unsafe { raw::syscall3(nr::RMDIR, path as u64, 0, 0) }) as c_int
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "stdio.h")]
 pub unsafe extern "C" fn rename(old: *const c_char, new: *const c_char) -> c_int {
     c_result(unsafe { raw::syscall3(nr::RENAME, old as u64, new as u64, 0) }) as c_int
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "stdio.h")]
 pub unsafe extern "C" fn remove(path: *const c_char) -> c_int {
     let result = unsafe { unlink(path) };
     if result == -1 && crate::errno::errno() == Errno::EISDIR {
@@ -84,12 +96,12 @@ pub unsafe extern "C" fn remove(path: *const c_char) -> c_int {
     }
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "unistd.h")]
 pub unsafe extern "C" fn chdir(path: *const c_char) -> c_int {
     c_result(unsafe { raw::syscall3(nr::CHDIR, path as u64, 0, 0) }) as c_int
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "unistd.h")]
 pub unsafe extern "C" fn getcwd(output: *mut c_char, size: usize) -> *mut c_char {
     if c_result(unsafe { raw::syscall3(nr::GETCWD, output as u64, size as u64, 0) }) < 0 {
         core::ptr::null_mut()
@@ -98,46 +110,42 @@ pub unsafe extern "C" fn getcwd(output: *mut c_char, size: usize) -> *mut c_char
     }
 }
 
-#[repr(C)]
-pub struct Timespec {
-    seconds: c_long,
-    nanoseconds: c_long,
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn clock_gettime(clock: c_int, output: *mut Timespec) -> c_int {
+#[c_api(header = "time.h")]
+pub unsafe extern "C" fn clock_gettime(clock: clockid_t, output: *mut Timespec) -> c_int {
     c_result(unsafe { raw::syscall3(nr::CLOCK_GETTIME, clock as u64, output as u64, 0) }) as c_int
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "time.h")]
 pub unsafe extern "C" fn nanosleep(request: *const Timespec, remaining: *mut Timespec) -> c_int {
     c_result(unsafe { raw::syscall3(nr::NANOSLEEP, request as u64, remaining as u64, 0) }) as c_int
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn time(output: *mut c_long) -> c_long {
+#[c_api(header = "time.h")]
+pub unsafe extern "C" fn time(output: *mut time_t) -> time_t {
     let mut value = Timespec {
-        seconds: 0,
-        nanoseconds: 0,
+        tv_sec: 0,
+        tv_nsec: 0,
     };
     if unsafe { clock_gettime(0, &mut value) } != 0 {
         return -1;
     }
     if !output.is_null() {
-        unsafe { output.write(value.seconds) };
+        unsafe { output.write(value.tv_sec) };
     }
-    value.seconds
+    value.tv_sec
 }
 
+#[c_api(header = "dirent.h", name = "dirent")]
 #[repr(C)]
 pub struct Dirent {
-    inode: u64,
-    offset: i64,
-    record_length: u16,
-    kind: u8,
-    name: [u8; 256],
+    pub d_ino: ino_t,
+    pub d_off: off_t,
+    pub d_reclen: c_ushort,
+    pub d_type: c_uchar,
+    pub d_name: [c_char; 256],
 }
 
+#[c_api(header = "dirent.h", name = "DIR", opaque, struct_tag = "__saeos_dir")]
 pub struct Directory {
     fd: c_int,
     offset: usize,
@@ -146,9 +154,9 @@ pub struct Directory {
     entry: Dirent,
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "dirent.h")]
 pub unsafe extern "C" fn opendir(path: *const c_char) -> *mut Directory {
-    let fd = unsafe { open(path, (raw::O_DIRECTORY | raw::O_CLOEXEC) as c_int, 0) };
+    let fd = unsafe { open_mode(path, O_DIRECTORY | O_CLOEXEC, 0) };
     if fd < 0 {
         return core::ptr::null_mut();
     }
@@ -164,18 +172,18 @@ pub unsafe extern "C" fn opendir(path: *const c_char) -> *mut Directory {
             length: 0,
             buffer: [0; 4096],
             entry: Dirent {
-                inode: 0,
-                offset: 0,
-                record_length: 0,
-                kind: 0,
-                name: [0; 256],
+                d_ino: 0,
+                d_off: 0,
+                d_reclen: 0,
+                d_type: 0,
+                d_name: [0; 256],
             },
         });
     }
     directory
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "dirent.h")]
 pub unsafe extern "C" fn readdir(directory: *mut Directory) -> *mut Dirent {
     let directory = unsafe { &mut *directory };
     if directory.offset == directory.length {
@@ -199,20 +207,25 @@ pub unsafe extern "C" fn readdir(directory: *mut Directory) -> *mut Dirent {
         return core::ptr::null_mut();
     };
     directory.offset += length;
-    directory.entry.inode = u64::from_le_bytes(record[..8].try_into().unwrap());
-    directory.entry.offset = i64::from_le_bytes(record[8..16].try_into().unwrap());
-    directory.entry.record_length = size_of::<Dirent>() as u16;
-    directory.entry.kind = record[18];
-    directory.entry.name[..=name_end].copy_from_slice(&name[..=name_end]);
+    directory.entry.d_ino = u64::from_le_bytes(record[..8].try_into().unwrap());
+    directory.entry.d_off = i64::from_le_bytes(record[8..16].try_into().unwrap());
+    directory.entry.d_reclen = size_of::<Dirent>() as c_ushort;
+    directory.entry.d_type = record[18];
+    for (dst, &src) in directory.entry.d_name[..=name_end]
+        .iter_mut()
+        .zip(&name[..=name_end])
+    {
+        *dst = src as c_char;
+    }
     &mut directory.entry
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "dirent.h")]
 pub unsafe extern "C" fn dirfd(directory: *mut Directory) -> c_int {
     unsafe { (*directory).fd }
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "dirent.h")]
 pub unsafe extern "C" fn rewinddir(directory: *mut Directory) {
     let directory = unsafe { &mut *directory };
     if lseek(directory.fd, 0, 0) >= 0 {
@@ -221,42 +234,43 @@ pub unsafe extern "C" fn rewinddir(directory: *mut Directory) {
     }
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "dirent.h")]
 pub unsafe extern "C" fn closedir(directory: *mut Directory) -> c_int {
     let result = close(unsafe { (*directory).fd });
     unsafe { free(directory.cast()) };
     result
 }
 
+#[c_api(header = "time.h", name = "tm")]
 #[repr(C)]
 pub struct CalendarTime {
-    second: c_int,
-    minute: c_int,
-    hour: c_int,
-    day: c_int,
-    month: c_int,
-    year: c_int,
-    weekday: c_int,
-    year_day: c_int,
-    daylight: c_int,
+    pub tm_sec: c_int,
+    pub tm_min: c_int,
+    pub tm_hour: c_int,
+    pub tm_mday: c_int,
+    pub tm_mon: c_int,
+    pub tm_year: c_int,
+    pub tm_wday: c_int,
+    pub tm_yday: c_int,
+    pub tm_isdst: c_int,
 }
 
 #[thread_local]
 static mut CALENDAR_TIME: CalendarTime = CalendarTime {
-    second: 0,
-    minute: 0,
-    hour: 0,
-    day: 0,
-    month: 0,
-    year: 0,
-    weekday: 0,
-    year_day: 0,
-    daylight: 0,
+    tm_sec: 0,
+    tm_min: 0,
+    tm_hour: 0,
+    tm_mday: 0,
+    tm_mon: 0,
+    tm_year: 0,
+    tm_wday: 0,
+    tm_yday: 0,
+    tm_isdst: 0,
 };
 
-#[unsafe(no_mangle)]
+#[c_api(header = "time.h")]
 pub unsafe extern "C" fn gmtime_r(
-    epoch: *const c_long,
+    epoch: *const time_t,
     output: *mut CalendarTime,
 ) -> *mut CalendarTime {
     let epoch = unsafe { epoch.read() };
@@ -281,41 +295,40 @@ pub unsafe extern "C" fn gmtime_r(
     let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
     unsafe {
         output.write(CalendarTime {
-            second: (seconds % 60) as c_int,
-            minute: (seconds / 60 % 60) as c_int,
-            hour: (seconds / 3600) as c_int,
-            day: day as c_int,
-            month: month as c_int,
-            year: tm_year,
-            weekday: (days + 4).rem_euclid(7) as c_int,
-            year_day: MONTH_START[month as usize] + day as c_int - 1
-                + i32::from(leap && month >= 2),
-            daylight: 0,
+            tm_sec: (seconds % 60) as c_int,
+            tm_min: (seconds / 60 % 60) as c_int,
+            tm_hour: (seconds / 3600) as c_int,
+            tm_mday: day as c_int,
+            tm_mon: month as c_int,
+            tm_year,
+            tm_wday: (days + 4).rem_euclid(7) as c_int,
+            tm_yday: MONTH_START[month as usize] + day as c_int - 1 + i32::from(leap && month >= 2),
+            tm_isdst: 0,
         });
     }
     output
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn gmtime(epoch: *const c_long) -> *mut CalendarTime {
+#[c_api(header = "time.h")]
+pub unsafe extern "C" fn gmtime(epoch: *const time_t) -> *mut CalendarTime {
     unsafe { gmtime_r(epoch, &raw mut CALENDAR_TIME) }
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn localtime(epoch: *const c_long) -> *mut CalendarTime {
+#[c_api(header = "time.h")]
+pub unsafe extern "C" fn localtime(epoch: *const time_t) -> *mut CalendarTime {
     // The SaeOS SDK uses UTC as its local timezone.
     unsafe { gmtime(epoch) }
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "time.h")]
 pub unsafe extern "C" fn localtime_r(
-    epoch: *const c_long,
+    epoch: *const time_t,
     output: *mut CalendarTime,
 ) -> *mut CalendarTime {
     unsafe { gmtime_r(epoch, output) }
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "time.h")]
 pub unsafe extern "C" fn strftime(
     output: *mut c_char,
     capacity: usize,
@@ -354,22 +367,22 @@ pub unsafe extern "C" fn strftime(
                 }
                 continue;
             }
-            Some(b'Y') => format!("{:04}", i64::from(date.year) + 1900),
-            Some(b'y') => format!("{:02}", date.year.rem_euclid(100)),
-            Some(b'm') => format!("{:02}", date.month + 1),
-            Some(b'd') => format!("{:02}", date.day),
-            Some(b'H') => format!("{:02}", date.hour),
-            Some(b'M') => format!("{:02}", date.minute),
-            Some(b'S') => format!("{:02}", date.second),
-            Some(b'j') => format!("{:03}", date.year_day + 1),
-            Some(b'w') => format!("{}", date.weekday),
+            Some(b'Y') => format!("{:04}", i64::from(date.tm_year) + 1900),
+            Some(b'y') => format!("{:02}", date.tm_year.rem_euclid(100)),
+            Some(b'm') => format!("{:02}", date.tm_mon + 1),
+            Some(b'd') => format!("{:02}", date.tm_mday),
+            Some(b'H') => format!("{:02}", date.tm_hour),
+            Some(b'M') => format!("{:02}", date.tm_min),
+            Some(b'S') => format!("{:02}", date.tm_sec),
+            Some(b'j') => format!("{:03}", date.tm_yday + 1),
+            Some(b'w') => format!("{}", date.tm_wday),
             Some(b'F') => format!(
                 "{:04}-{:02}-{:02}",
-                i64::from(date.year) + 1900,
-                date.month + 1,
-                date.day
+                i64::from(date.tm_year) + 1900,
+                date.tm_mon + 1,
+                date.tm_mday
             ),
-            Some(b'T') => format!("{:02}:{:02}:{:02}", date.hour, date.minute, date.second),
+            Some(b'T') => format!("{:02}:{:02}:{:02}", date.tm_hour, date.tm_min, date.tm_sec),
             Some(b'z') => {
                 if !emit(b"+0000") {
                     return 0;
@@ -395,17 +408,18 @@ pub unsafe extern "C" fn strftime(
     offset
 }
 
+#[c_api(header = "sys/time.h", name = "timeval")]
 #[repr(C)]
 pub struct Timeval {
-    seconds: c_long,
-    microseconds: c_long,
+    pub tv_sec: time_t,
+    pub tv_usec: suseconds_t,
 }
 
-#[unsafe(no_mangle)]
+#[c_api(header = "sys/time.h")]
 pub unsafe extern "C" fn gettimeofday(output: *mut Timeval, _timezone: *mut c_void) -> c_int {
     let mut stamp = Timespec {
-        seconds: 0,
-        nanoseconds: 0,
+        tv_sec: 0,
+        tv_nsec: 0,
     };
     if unsafe { clock_gettime(0, &mut stamp) } != 0 {
         return -1;
@@ -413,8 +427,8 @@ pub unsafe extern "C" fn gettimeofday(output: *mut Timeval, _timezone: *mut c_vo
     if !output.is_null() {
         unsafe {
             output.write(Timeval {
-                seconds: stamp.seconds,
-                microseconds: stamp.nanoseconds / 1000,
+                tv_sec: stamp.tv_sec,
+                tv_usec: stamp.tv_nsec / 1000,
             })
         };
     }
@@ -424,8 +438,8 @@ pub unsafe extern "C" fn gettimeofday(output: *mut Timeval, _timezone: *mut c_vo
 #[thread_local]
 static mut CTIME_TEXT: [u8; 26] = [0; 26];
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ctime(epoch: *const c_long) -> *mut c_char {
+#[c_api(header = "time.h")]
+pub unsafe extern "C" fn ctime(epoch: *const time_t) -> *mut c_char {
     use alloc::format;
     const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
     const MONTHS: [&str; 12] = [
@@ -436,19 +450,19 @@ pub unsafe extern "C" fn ctime(epoch: *const c_long) -> *mut c_char {
         return core::ptr::null_mut();
     }
     let date = unsafe { &*date };
-    let year = i64::from(date.year) + 1900;
+    let year = i64::from(date.tm_year) + 1900;
     if !(0..=9999).contains(&year) {
         set_errno(Errno::EOVERFLOW);
         return core::ptr::null_mut();
     }
     let text = format!(
         "{} {} {:2} {:02}:{:02}:{:02} {year:04}\n",
-        WEEKDAYS[date.weekday as usize],
-        MONTHS[date.month as usize],
-        date.day,
-        date.hour,
-        date.minute,
-        date.second
+        WEEKDAYS[date.tm_wday as usize],
+        MONTHS[date.tm_mon as usize],
+        date.tm_mday,
+        date.tm_hour,
+        date.tm_min,
+        date.tm_sec
     );
     let output = (&raw mut CTIME_TEXT).cast::<u8>();
     unsafe { core::ptr::copy_nonoverlapping(text.as_ptr(), output, text.len()) };

@@ -1,0 +1,13 @@
+[package]
+name = "saeos-c-api-macros"
+version = "0.1.0"
+edition.workspace = true
+
+[lib]
+proc-macro = true
+
+[dependencies]
+proc-macro2 = "1"
+quote = "1"
+saeos-c-api-core = { path = "../c-api-core" }
+syn = { version = "2", features = ["full"] }

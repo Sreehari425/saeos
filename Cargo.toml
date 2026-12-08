@@ -2,6 +2,9 @@
 resolver = "3"
 members = [
     "kernel",
+    "tools/c-api-core",
+    "tools/c-api-macros",
+    "tools/mkheaders",
     "tools/mkinitramfs",
     "tools/host-tests",
     "tools/kani-ring",
@@ -24,6 +27,9 @@ members = [
 # from source: `make userspace` (and `make clippy`) handle them.
 default-members = [
     "kernel",
+    "tools/c-api-core",
+    "tools/c-api-macros",
+    "tools/mkheaders",
     "tools/mkinitramfs",
     "tools/host-tests",
     "tools/ratconf",

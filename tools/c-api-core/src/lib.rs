@@ -1,0 +1,735 @@
+//! Shared schema, attribute parsing, validation, and Rust-to-C rendering for
+//! `#[c_api(...)]` declarations. Both `saeos-c-api-macros` (compile-time
+//! validation) and `mkheaders` (header generation) use this crate so accepted
+//! Rust signatures and emitted C headers cannot diverge.
+
+use proc_macro2::TokenStream;
+use syn::parse::{Parse, ParseStream};
+use syn::spanned::Spanned;
+use syn::{
+    Attribute, BareFnArg, Error, Expr, ExprLit, ExprUnary, FnArg, GenericArgument, Item, ItemConst,
+    ItemFn, ItemImpl, ItemStatic, ItemStruct, ItemType, Lit, Meta, PathArguments, Result,
+    ReturnType, Token, Type, UnOp, Visibility,
+};
+
+/// All headers the SaeOS C SDK is allowed to generate.
+pub const ALLOWED_HEADERS: &[&str] = &[
+    "alloca.h",
+    "ar.h",
+    "assert.h",
+    "ctype.h",
+    "dirent.h",
+    "errno.h",
+    "fcntl.h",
+    "inttypes.h",
+    "locale.h",
+    "pwd.h",
+    "saeos/abi.h",
+    "signal.h",
+    "stdio.h",
+    "stdlib.h",
+    "string.h",
+    "strings.h",
+    "sys/select.h",
+    "sys/stat.h",
+    "sys/time.h",
+    "sys/types.h",
+    "sys/wait.h",
+    "time.h",
+    "unistd.h",
+];
+
+/// Parsed arguments of `#[c_api(...)]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapiAttr {
+    pub header: String,
+    pub name: Option<String>,
+    pub opaque: bool,
+    pub struct_tag: Option<String>,
+    pub typedef: bool,
+    pub c_typedef: Option<String>,
+}
+
+impl Parse for CapiAttr {
+    fn parse(input: ParseStream<'_>) -> Result<Self> {
+        let mut header: Option<String> = None;
+        let mut name: Option<String> = None;
+        let mut opaque = false;
+        let mut struct_tag: Option<String> = None;
+        let mut typedef = false;
+        let mut c_typedef: Option<String> = None;
+
+        while !input.is_empty() {
+            let ident: syn::Ident = input.parse()?;
+            let key = ident.to_string();
+            match key.as_str() {
+                "header" => {
+                    input.parse::<Token![=]>()?;
+                    let lit: syn::LitStr = input.parse()?;
+                    let value = lit.value();
+                    if !ALLOWED_HEADERS.contains(&value.as_str()) {
+                        return Err(Error::new(
+                            lit.span(),
+                            format!("unknown C SDK header `{value}`"),
+                        ));
+                    }
+                    header = Some(value);
+                }
+                "name" => {
+                    input.parse::<Token![=]>()?;
+                    let lit: syn::LitStr = input.parse()?;
+                    name = Some(lit.value());
+                }
+                "struct_tag" => {
+                    input.parse::<Token![=]>()?;
+                    let lit: syn::LitStr = input.parse()?;
+                    struct_tag = Some(lit.value());
+                }
+                "c_typedef" => {
+                    input.parse::<Token![=]>()?;
+                    let lit: syn::LitStr = input.parse()?;
+                    c_typedef = Some(lit.value());
+                }
+                "opaque" => {
+                    opaque = true;
+                }
+                "typedef" => {
+                    typedef = true;
+                }
+                _ => {
+                    return Err(Error::new(
+                        ident.span(),
+                        format!("unknown `#[c_api]` argument `{key}`"),
+                    ));
+                }
+            }
+            if !input.is_empty() {
+                input.parse::<Token![,]>()?;
+            }
+        }
+
+        let Some(header) = header else {
+            return Err(Error::new(
+                input.span(),
+                "`#[c_api]` requires `header = \"...\"`",
+            ));
+        };
+
+        Ok(Self {
+            header,
+            name,
+            opaque,
+            struct_tag,
+            typedef,
+            c_typedef,
+        })
+    }
+}
+
+/// Parse `#[c_api(...)]` arguments from raw tokens.
+pub fn parse_attr(tokens: TokenStream) -> Result<CapiAttr> {
+    syn::parse2(tokens)
+}
+
+/// Find and parse a `#[c_api(...)]` attribute on an item's attribute list.
+pub fn find_c_api_attr(attrs: &[Attribute]) -> Result<Option<CapiAttr>> {
+    for attr in attrs {
+        let is_c_api = attr
+            .path()
+            .segments
+            .last()
+            .is_some_and(|seg| seg.ident == "c_api");
+        if is_c_api {
+            let parsed = attr.parse_args::<CapiAttr>()?;
+            return Ok(Some(parsed));
+        }
+    }
+    Ok(None)
+}
+
+/// A single C declaration rendered from a Rust item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CDecl {
+    Typedef(String),
+    Struct(String),
+    Const { name: String, value: String },
+    Static(String),
+    Function(String),
+}
+
+/// Validate a Rust item annotated with `#[c_api(...)]` and render its C
+/// declaration(s).
+pub fn render_item(attr: &CapiAttr, item: &Item) -> Result<Vec<CDecl>> {
+    match item {
+        Item::Fn(func) => Ok(vec![CDecl::Function(render_fn(attr, func)?)]),
+        Item::Static(item_static) => Ok(vec![CDecl::Static(render_static(attr, item_static)?)]),
+        Item::Struct(item_struct) => Ok(vec![render_struct(attr, item_struct)?]),
+        Item::Type(item_type) => Ok(vec![CDecl::Typedef(render_type_alias(attr, item_type)?)]),
+        Item::Const(item_const) => Ok(vec![render_const(attr, item_const)?]),
+        Item::Impl(item_impl) => render_impl_consts(attr, item_impl),
+        other => Err(Error::new(
+            other.span(),
+            "`#[c_api]` is only supported on `fn`, `static`, `struct`, `type`, `const`, and `impl` blocks",
+        )),
+    }
+}
+
+/// Render a `pub const` item without requiring `#[c_api]` (used for shared
+/// ABI files like `shared/graphics/display_public.rs`).
+pub fn render_plain_const(item_const: &ItemConst) -> Result<CDecl> {
+    let attr = CapiAttr {
+        header: String::new(),
+        name: None,
+        opaque: false,
+        struct_tag: None,
+        typedef: false,
+        c_typedef: None,
+    };
+    render_const(&attr, item_const)
+}
+
+/// Render a `#[repr(C)] pub struct` item without requiring `#[c_api]`.
+pub fn render_plain_struct(item_struct: &ItemStruct) -> Result<CDecl> {
+    let attr = CapiAttr {
+        header: String::new(),
+        name: None,
+        opaque: false,
+        struct_tag: None,
+        typedef: false,
+        c_typedef: None,
+    };
+    render_struct(&attr, item_struct)
+}
+
+fn require_pub(vis: &Visibility, span: proc_macro2::Span, kind: &str) -> Result<()> {
+    if !matches!(vis, Visibility::Public(_)) {
+        return Err(Error::new(span, format!("`#[c_api]` {kind} must be `pub`")));
+    }
+    Ok(())
+}
+
+fn has_repr_c(attrs: &[Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        if !attr.path().is_ident("repr") {
+            return false;
+        }
+        let mut found = false;
+        let _ = attr.parse_nested_meta(|meta| {
+            if meta.path.is_ident("C") {
+                found = true;
+            }
+            Ok(())
+        });
+        found
+    })
+}
+
+/// Check whether an attribute list already contains `no_mangle` or `export_name`.
+pub fn has_raw_export_attr(attrs: &[Attribute]) -> Option<String> {
+    for attr in attrs {
+        match &attr.meta {
+            Meta::Path(path) if path.is_ident("no_mangle") => {
+                return Some("no_mangle".into());
+            }
+            Meta::NameValue(nv) if nv.path.is_ident("export_name") => {
+                return Some("export_name".into());
+            }
+            Meta::List(list) if list.path.is_ident("unsafe") => {
+                let mut hit = None;
+                let _ = list.parse_nested_meta(|meta| {
+                    if meta.path.is_ident("no_mangle") {
+                        hit = Some("unsafe(no_mangle)".into());
+                    } else if meta.path.is_ident("export_name") {
+                        let _ = meta.value().and_then(|v| v.parse::<syn::LitStr>());
+                        hit = Some("unsafe(export_name)".into());
+                    }
+                    Ok(())
+                });
+                if hit.is_some() {
+                    return hit;
+                }
+            }
+            Meta::List(list) if list.path.is_ident("cfg_attr") => {
+                let text = list.tokens.to_string();
+                if text.contains("no_mangle") || text.contains("export_name") {
+                    return Some("cfg_attr(no_mangle/export_name)".into());
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn render_fn(attr: &CapiAttr, func: &ItemFn) -> Result<String> {
+    require_pub(&func.vis, func.sig.ident.span(), "function")?;
+
+    let is_extern_c = func.sig.abi.as_ref().is_some_and(|abi| match &abi.name {
+        Some(lit) => lit.value() == "C",
+        None => true,
+    });
+    if !is_extern_c {
+        return Err(Error::new(
+            func.sig.fn_token.span(),
+            "`#[c_api]` function must have `extern \"C\"` ABI",
+        ));
+    }
+    if !func.sig.generics.params.is_empty() {
+        return Err(Error::new(
+            func.sig.generics.span(),
+            "`#[c_api]` function cannot be generic",
+        ));
+    }
+
+    let c_name = attr
+        .name
+        .clone()
+        .unwrap_or_else(|| func.sig.ident.to_string());
+
+    let mut params = Vec::new();
+    for input in &func.sig.inputs {
+        match input {
+            FnArg::Receiver(r) => {
+                return Err(Error::new(
+                    r.span(),
+                    "`#[c_api]` function cannot take `self`",
+                ));
+            }
+            FnArg::Typed(pat_type) => {
+                params.push(render_type_with_decl(&pat_type.ty, false, "")?);
+            }
+        }
+    }
+    if func.sig.variadic.is_some() {
+        params.push("...".into());
+    }
+    let param_list = if params.is_empty() {
+        "void".into()
+    } else {
+        params.join(", ")
+    };
+
+    let sig_decl = format!("{c_name}({param_list})");
+    match &func.sig.output {
+        ReturnType::Default => Ok(format!("void {sig_decl};")),
+        ReturnType::Type(_, ret_ty) => {
+            if matches!(ret_ty.as_ref(), Type::Never(_)) {
+                Ok(format!("_Noreturn void {sig_decl};"))
+            } else {
+                let rendered = render_type_with_decl(ret_ty, false, &sig_decl)?;
+                Ok(format!("{rendered};"))
+            }
+        }
+    }
+}
+
+fn render_static(attr: &CapiAttr, item_static: &ItemStatic) -> Result<String> {
+    require_pub(&item_static.vis, item_static.ident.span(), "static")?;
+    let c_name = attr
+        .name
+        .clone()
+        .unwrap_or_else(|| item_static.ident.to_string());
+    let rendered = render_type_with_decl(&item_static.ty, false, &c_name)?;
+    Ok(format!("extern {rendered};"))
+}
+
+fn render_struct(attr: &CapiAttr, item_struct: &ItemStruct) -> Result<CDecl> {
+    require_pub(&item_struct.vis, item_struct.ident.span(), "struct")?;
+    if !item_struct.generics.params.is_empty() {
+        return Err(Error::new(
+            item_struct.generics.span(),
+            "`#[c_api]` struct cannot be generic",
+        ));
+    }
+
+    let c_name = attr
+        .name
+        .clone()
+        .unwrap_or_else(|| item_struct.ident.to_string());
+
+    if attr.opaque {
+        let tag = attr
+            .struct_tag
+            .clone()
+            .unwrap_or_else(|| format!("__saeos_{}", c_name.to_lowercase()));
+        return Ok(CDecl::Typedef(format!("typedef struct {tag} {c_name};")));
+    }
+
+    if !has_repr_c(&item_struct.attrs) {
+        return Err(Error::new(
+            item_struct.ident.span(),
+            "non-opaque `#[c_api]` struct must have `#[repr(C)]`",
+        ));
+    }
+
+    let syn::Fields::Named(fields) = &item_struct.fields else {
+        return Err(Error::new(
+            item_struct.fields.span(),
+            "`#[c_api]` struct must have named fields",
+        ));
+    };
+
+    let mut lines = Vec::new();
+    if attr.typedef {
+        lines.push("typedef struct {".into());
+    } else {
+        lines.push(format!("struct {c_name} {{"));
+    }
+    for field in &fields.named {
+        let field_name = field
+            .ident
+            .as_ref()
+            .expect("named field has ident")
+            .to_string();
+        let decl = render_type_with_decl(&field.ty, false, &field_name)?;
+        lines.push(format!("    {decl};"));
+    }
+    if attr.typedef {
+        lines.push(format!("}} {c_name};"));
+    } else {
+        lines.push("};".into());
+    }
+
+    Ok(CDecl::Struct(lines.join("\n")))
+}
+
+fn render_type_alias(attr: &CapiAttr, item_type: &ItemType) -> Result<String> {
+    require_pub(&item_type.vis, item_type.ident.span(), "type alias")?;
+    if !item_type.generics.params.is_empty() {
+        return Err(Error::new(
+            item_type.generics.span(),
+            "`#[c_api]` type alias cannot be generic",
+        ));
+    }
+    if let Some(raw) = &attr.c_typedef {
+        return Ok(format!("typedef {raw};"));
+    }
+    let c_name = attr
+        .name
+        .clone()
+        .unwrap_or_else(|| item_type.ident.to_string());
+    let rendered = render_type_with_decl(&item_type.ty, false, &c_name)?;
+    Ok(format!("typedef {rendered};"))
+}
+
+fn render_const(attr: &CapiAttr, item_const: &ItemConst) -> Result<CDecl> {
+    require_pub(&item_const.vis, item_const.ident.span(), "const")?;
+    let c_name = attr
+        .name
+        .clone()
+        .unwrap_or_else(|| item_const.ident.to_string());
+    let value = render_const_expr(&item_const.expr)?;
+    if value == c_name {
+        return Err(Error::new(
+            item_const.expr.span(),
+            format!("`#[c_api]` constant `{c_name}` cannot reference itself as a C `#define`"),
+        ));
+    }
+    Ok(CDecl::Const {
+        name: c_name,
+        value,
+    })
+}
+
+fn render_impl_consts(_attr: &CapiAttr, item_impl: &ItemImpl) -> Result<Vec<CDecl>> {
+    let mut decls = Vec::new();
+    for item in &item_impl.items {
+        if let syn::ImplItem::Const(c) = item {
+            if !matches!(c.vis, Visibility::Public(_)) {
+                continue;
+            }
+            let c_name = c.ident.to_string();
+            let value = render_const_expr(&c.expr)?;
+            if value == c_name {
+                return Err(Error::new(
+                    c.expr.span(),
+                    format!(
+                        "`#[c_api]` constant `{c_name}` cannot reference itself as a C `#define`"
+                    ),
+                ));
+            }
+            decls.push(CDecl::Const {
+                name: c_name,
+                value,
+            });
+        }
+    }
+    if decls.is_empty() {
+        return Err(Error::new(
+            item_impl.span(),
+            "`#[c_api]` on an `impl` block must contain at least one `pub const`",
+        ));
+    }
+    Ok(decls)
+}
+
+/// Render a Rust constant expression to a C `#define` value.
+pub fn render_const_expr(expr: &Expr) -> Result<String> {
+    match expr {
+        Expr::Lit(ExprLit { lit, .. }) => render_lit(lit),
+        Expr::Unary(ExprUnary {
+            op: UnOp::Neg(_),
+            expr: inner,
+            ..
+        }) => {
+            let val = render_const_expr(inner)?;
+            Ok(format!("(-{val})"))
+        }
+        Expr::Paren(p) => render_const_expr(&p.expr),
+        Expr::Group(g) => render_const_expr(&g.expr),
+        Expr::Cast(cast) => render_const_expr(&cast.expr),
+        // Support newtype wrappers like `Errno::ENOENT = Self(2)`.
+        Expr::Call(call) if call.args.len() == 1 => {
+            let is_newtype = matches!(&*call.func, Expr::Path(_));
+            if is_newtype {
+                render_const_expr(&call.args[0])
+            } else {
+                Err(Error::new(
+                    call.span(),
+                    "unsupported function call in `#[c_api]` constant",
+                ))
+            }
+        }
+        // Support constant aliases like `Self::EOPNOTSUPP` or `raw::O_CREAT`.
+        Expr::Path(path) => {
+            let ident = &path
+                .path
+                .segments
+                .last()
+                .ok_or_else(|| Error::new(path.span(), "empty constant path"))?
+                .ident;
+            Ok(ident.to_string())
+        }
+        other => Err(Error::new(
+            other.span(),
+            "unsupported constant expression for `#[c_api]` (use an integer literal, `-N`, `Self(N)`, or constant alias)",
+        )),
+    }
+}
+
+fn render_lit(lit: &Lit) -> Result<String> {
+    match lit {
+        Lit::Int(int_lit) => {
+            let raw = int_lit.base10_digits();
+            let token = int_lit.to_string();
+            // Strip any Rust integer type suffix (e.g., `u32`, `i32`, `u64`, `usize`)
+            // and underscores while preserving hex/octal prefix formatting.
+            let stripped = token
+                .strip_suffix(int_lit.suffix())
+                .unwrap_or(&token)
+                .replace('_', "");
+            if let Some(octal) = stripped
+                .strip_prefix("0o")
+                .or_else(|| stripped.strip_prefix("0O"))
+            {
+                if octal.starts_with('0') {
+                    Ok(octal.to_string())
+                } else {
+                    Ok(format!("0{octal}"))
+                }
+            } else if stripped.starts_with("0x") || stripped.starts_with("0X") {
+                Ok(stripped)
+            } else if stripped.starts_with("0b") || stripped.starts_with("0B") {
+                Ok(raw.to_string())
+            } else {
+                Ok(stripped)
+            }
+        }
+        Lit::Str(s) => Ok(format!("{:?}", s.value())),
+        other => Err(Error::new(
+            other.span(),
+            "unsupported literal in `#[c_api]` constant",
+        )),
+    }
+}
+
+/// Render a Rust FFI type using C's inside-out declarator grammar.
+pub fn render_type_with_decl(ty: &Type, is_const_here: bool, decl: &str) -> Result<String> {
+    match ty {
+        Type::Ptr(ptr) => {
+            let child_const = ptr.const_token.is_some();
+            let next_decl = if is_const_here {
+                if decl.is_empty() {
+                    "*const".into()
+                } else {
+                    format!("*const {decl}")
+                }
+            } else {
+                format!("*{decl}")
+            };
+            render_type_with_decl(&ptr.elem, child_const, &next_decl)
+        }
+        Type::Array(arr) => {
+            let len = render_const_expr(&arr.len)?;
+            let next_decl = if decl.starts_with('*') {
+                format!("({decl})[{len}]")
+            } else {
+                format!("{decl}[{len}]")
+            };
+            render_type_with_decl(&arr.elem, is_const_here, &next_decl)
+        }
+        Type::BareFn(bare_fn) => {
+            let is_c = bare_fn.abi.as_ref().is_some_and(|abi| match &abi.name {
+                Some(lit) => lit.value() == "C",
+                None => true,
+            });
+            if !is_c {
+                return Err(Error::new(
+                    bare_fn.span(),
+                    "function pointer in `#[c_api]` must use `extern \"C\"`",
+                ));
+            }
+            let mut params = Vec::new();
+            for BareFnArg { ty, .. } in &bare_fn.inputs {
+                params.push(render_type_with_decl(ty, false, "")?);
+            }
+            if bare_fn.variadic.is_some() {
+                params.push("...".into());
+            }
+            let param_list = if params.is_empty() {
+                "void".into()
+            } else {
+                params.join(", ")
+            };
+            let ptr_part = if is_const_here {
+                if decl.is_empty() {
+                    "(*const)".into()
+                } else {
+                    format!("(*const {decl})")
+                }
+            } else {
+                format!("(*{decl})")
+            };
+            let fn_decl = format!("{ptr_part}({param_list})");
+            match &bare_fn.output {
+                ReturnType::Default => Ok(format!("void {fn_decl}")),
+                ReturnType::Type(_, ret) => render_type_with_decl(ret, false, &fn_decl),
+            }
+        }
+        Type::Path(type_path) => {
+            if type_path.qself.is_some() {
+                return Err(Error::new(
+                    type_path.span(),
+                    "qualified self paths are not supported in `#[c_api]`",
+                ));
+            }
+            let seg = type_path
+                .path
+                .segments
+                .last()
+                .ok_or_else(|| Error::new(type_path.span(), "empty type path"))?;
+            let ident = seg.ident.to_string();
+
+            // Only `VaList<'_>` is allowed to carry generic lifetime arguments.
+            match &seg.arguments {
+                PathArguments::None => {}
+                PathArguments::AngleBracketed(args)
+                    if ident == "VaList"
+                        && args
+                            .args
+                            .iter()
+                            .all(|a| matches!(a, GenericArgument::Lifetime(_))) => {}
+                _ => {
+                    return Err(Error::new(
+                        seg.arguments.span(),
+                        format!("generic arguments on `{ident}` are not supported in `#[c_api]`"),
+                    ));
+                }
+            }
+
+            let c_base = map_named_type(&ident).ok_or_else(|| {
+                Error::new(
+                    seg.ident.span(),
+                    format!("unsupported FFI type `{ident}` in `#[c_api]`"),
+                )
+            })?;
+            let prefix = if is_const_here {
+                format!("const {c_base}")
+            } else {
+                c_base.to_string()
+            };
+            if decl.is_empty() {
+                Ok(prefix)
+            } else {
+                Ok(format!("{prefix} {decl}"))
+            }
+        }
+        Type::Tuple(tuple) if tuple.elems.is_empty() => {
+            if decl.is_empty() {
+                Ok("void".into())
+            } else {
+                Ok(format!("void {decl}"))
+            }
+        }
+        Type::Paren(paren) => render_type_with_decl(&paren.elem, is_const_here, decl),
+        Type::Group(group) => render_type_with_decl(&group.elem, is_const_here, decl),
+        other => Err(Error::new(
+            other.span(),
+            "unsupported Rust type in `#[c_api]` (use C FFI primitives, pointers, arrays, or `#[c_api]` types)",
+        )),
+    }
+}
+
+fn map_named_type(ident: &str) -> Option<&'static str> {
+    Some(match ident {
+        // core::ffi primitives
+        "c_void" => "void",
+        "c_char" => "char",
+        "c_schar" => "signed char",
+        "c_uchar" => "unsigned char",
+        "c_short" => "short",
+        "c_ushort" => "unsigned short",
+        "c_int" => "int",
+        "c_uint" => "unsigned int",
+        "c_long" => "long",
+        "c_ulong" => "unsigned long",
+        "c_longlong" => "long long",
+        "c_ulonglong" => "unsigned long long",
+        // Rust primitives
+        "usize" => "size_t",
+        "isize" => "ssize_t",
+        "f32" => "float",
+        "f64" => "double",
+        "i8" => "int8_t",
+        "u8" => "uint8_t",
+        "i16" => "int16_t",
+        "u16" => "uint16_t",
+        "i32" => "int32_t",
+        "u32" => "uint32_t",
+        "i64" => "int64_t",
+        "u64" => "uint64_t",
+        // C standard / POSIX typedefs
+        "VaList" => "va_list",
+        "ssize_t" => "ssize_t",
+        "off_t" => "off_t",
+        "time_t" => "time_t",
+        "pid_t" => "pid_t",
+        "mode_t" => "mode_t",
+        "uid_t" => "uid_t",
+        "gid_t" => "gid_t",
+        "dev_t" => "dev_t",
+        "ino_t" => "ino_t",
+        "nlink_t" => "nlink_t",
+        "blksize_t" => "blksize_t",
+        "blkcnt_t" => "blkcnt_t",
+        "suseconds_t" => "suseconds_t",
+        "clockid_t" => "clockid_t",
+        "sig_atomic_t" => "sig_atomic_t",
+        "sigset_t" => "sigset_t",
+        "SigHandler" => "__saeos_sighandler_t",
+        "intmax_t" => "intmax_t",
+        "uintmax_t" => "uintmax_t",
+        // C structs and opaque handles defined in libsaeos
+        "File" => "FILE",
+        "Directory" => "DIR",
+        "Stat" => "struct stat",
+        "Dirent" => "struct dirent",
+        "Timespec" => "struct timespec",
+        "Timeval" => "struct timeval",
+        "CalendarTime" => "struct tm",
+        "Sigaction" => "struct sigaction",
+        "Passwd" => "struct passwd",
+        "FdSet" => "fd_set",
+        _ => return None,
+    })
+}
