@@ -23,13 +23,13 @@ pub fn assignment(line: &str) -> Result<Option<(&str, &str)>, ParseError> {
     if line.len() > MAX_VALUE + 130 {
         return Err(ParseError::TooLong);
     }
-    let line = line.split('#').next().unwrap_or("").trim();
+    let line = line.split('#').next().unwrap_or("").trim_ascii();
     if line.is_empty() {
         return Ok(None);
     }
     let (key, value) = line.split_once('=').ok_or(ParseError::InvalidAssignment)?;
-    let key = key.trim();
-    let value = value.trim();
+    let key = key.trim_ascii();
+    let value = value.trim_ascii();
     path(key)?;
     if value.len() > MAX_VALUE {
         return Err(ParseError::TooLong);
@@ -107,6 +107,13 @@ mod tests {
         assert!(assignment("=x").is_err());
         assert!(assignment(&format!("crypto.x={}", "x".repeat(MAX_VALUE))).is_ok());
         assert!(assignment(&format!("crypto.x={}", "x".repeat(MAX_VALUE + 1))).is_err());
+        // Preserve Unicode values for subsystem validation rather than
+        // silently converting an unknown algorithm name into a valid one.
+        assert_eq!(
+            assignment("crypto.allowed_algorithms=\u{a0}sha256"),
+            Ok(Some(("crypto.allowed_algorithms", "\u{a0}sha256")))
+        );
+        assert_eq!(assignment("\u{a0}crypto.x=1"), Err(ParseError::InvalidKey));
     }
     #[test]
     fn file_load_continues_errors_and_last_successful_value_wins() {

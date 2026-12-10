@@ -40,6 +40,16 @@ fn check() -> Result<()> {
         Err(Errno::ENOENT)
     );
     assert_eq!(sysctl::read("crypto.allowed_algorithms")?.trim(), ALL);
+    for (key, value) in [
+        ("crypto.allowed_algorithms", "\u{a0}sha256"),
+        ("crypto.allowed_algorithms", "sha256\u{2003}"),
+        ("crypto.user_api_enabled", "\u{a0}0"),
+        ("crypto.max_request_bytes", "1\u{2003}"),
+    ] {
+        let previous = sysctl::read(key)?;
+        assert!(sysctl::write(key, value).is_err());
+        assert_eq!(sysctl::read(key)?, previous);
+    }
     let mut old = HashSession::sha256()?;
     old.update(b"pending")?;
     sysctl::write("crypto.allowed_algorithms", "sha512")?;

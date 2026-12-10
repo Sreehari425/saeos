@@ -63,7 +63,7 @@ impl Registry {
             let write = alloc::sync::Arc::new(move |bytes: &[u8]| {
                 let text = core::str::from_utf8(bytes)
                     .map_err(|_| Errno::EINVAL)?
-                    .trim();
+                    .trim_ascii();
                 match kind {
                     ValueType::Boolean if !matches!(text, "0" | "1") => return Err(Errno::EINVAL),
                     ValueType::Unsigned { min, max } => {

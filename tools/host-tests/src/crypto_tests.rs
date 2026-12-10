@@ -179,6 +179,24 @@ fn policy_defaults_invalid_updates_and_atomic_allowlist() {
     s.update("allowed_algorithms", &old).unwrap();
     assert!(parent(&s, "sha256").allowed());
 }
+
+#[test]
+fn unicode_whitespace_is_not_silently_normalized_in_policy_values() {
+    let s = service();
+    for (key, value) in [
+        ("allowed_algorithms", "\u{a0}sha256"),
+        ("allowed_algorithms", "sha256\u{2003}"),
+        ("allowed_algorithms", "\u{a0}"),
+        ("user_api_enabled", "\u{a0}0"),
+        ("max_request_bytes", "1\u{2003}"),
+    ] {
+        let previous = s.read(key);
+        assert!(s.update(key, value.as_bytes()).is_err(), "{key}={value:?}");
+        assert_eq!(s.read(key), previous);
+    }
+    s.update("allowed_algorithms", b" \tsha256\r\n").unwrap();
+    assert_eq!(s.read("allowed_algorithms"), b"sha256\n");
+}
 #[test]
 fn revocation_survives_reenable_for_parent_pending_and_idle_descriptors() {
     let s = service();

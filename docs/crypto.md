@@ -105,6 +105,10 @@ write does nothing. Invalid writes leave the previous value intact. Truncating
 on open does not change policy. New controls/discovery files have per-open read
 snapshots; reopen to observe a new value.
 
+Only ASCII whitespace is trimmed. Unicode whitespace is not silently removed
+from algorithm names, booleans, or numbers. The configuration loader preserves
+such value bytes for kernel validation and rejects non-ASCII key names.
+
 Disabling the interface revokes every existing crypto descriptor. Removing an
 algorithm revokes descriptors already bound to it and their accepted children.
 Re-enabling never revives these sessions: close and recreate them. Policy is
@@ -219,3 +223,85 @@ The optimized x86-64 arithmetic S-box assembly was inspected for conditional
 jumps and indexed table loads; it contains no conditional jumps and uses fixed
 stack spill offsets. This scoped inspection does not establish constant-time
 behavior for every target or replace independent cryptographic review.
+
+## Roadmap completion audit — 2026-12-11
+
+All six implementation stages are present. The final audit removed the remaining
+SSH and RNG secret wrappers and the RNG's SHA/HMAC compatibility module. Both
+consumers now use the shared private `Secret` type, and the kernel DRBG calls
+shared HMAC directly without changing generation boundaries or entropy policy.
+
+| Stage | Implementation and verification |
+| --- | --- |
+| SHA-256 and userspace controls | Hash sockets, generic settings registry, nested proc entries, sysctl CLI, boot loader, wrappers, quotas, fault rollback, privilege checks, and irreversible revocation |
+| HMAC and RNG | All seven RFC 4231 SHA-256 cases, independent empty/long-key references, original no-reseed/reseed NIST DRBG answers, request/reseed tests, and CPU/VirtIO/no-entropy guest checks |
+| HKDF | All three RFC 5869 SHA-256 cases; independent references through 8160 bytes; empty salt/info/output, multipart info, and unchanged output on excess length |
+| ChaCha20-Poly1305 | RFC, Wycheproof, and independent fixtures; malformed metadata, all authentication components, empty/partial blocks, counters, quotas, copy faults, and revocation |
+| SSH consolidation | Shared SHA-512/X25519/Ed25519, shared entropy adapter and private secrets; unchanged packet construction, 72 legacy cipher golden digests, and complete OpenSSH BIOS/UEFI suites |
+| AES-128-GCM | Portable arithmetic AES/GHASH; NIST, Wycheproof, and independent fixtures; same AEAD socket, policy, fault, and lifecycle checks |
+
+Additional offline fixtures are pinned in `extra-provenance.json` and checked by
+`scripts/crypto-extra-vectors.py --check`. They cover 386 NIST SHA-256/SHA-512
+short/long messages with seeded partitions; all 210 Ed25519 and 518 X25519
+Wycheproof cases; 134 generated SHA/HMAC/HKDF records; and 16 independent
+Ed25519 signing records. Numeric DRBG answers were moved unchanged into a
+checksummed fixture with their original source and baseline recorded.
+
+`pinned_wycheproof_curve_acceptance_rules` explicitly rejects malformed signature
+sizes before the fixed-size API, rejects small/mixed-order Ed25519 cases under
+the existing verification rules, accepts RFC 7748 noncanonical/twist X25519
+inputs, and rejects all-zero shared secrets. No curve vector is silently skipped.
+
+Named boundary regressions include `length_limit_rejects_without_mutation` for
+both SHA implementations, `secret_drop_wipes_owned_storage` (also run under
+Miri), compile-fail checks against copying/cloning/formatting/private secret
+access and wrong-sized HMAC tags, and
+`unicode_whitespace_is_not_silently_normalized_in_policy_values`. The latter
+failed before the ASCII-only policy fix and now passes on the host, under Miri,
+and through real proc writes in guests.
+
+### BIOS checks
+
+Passed the complete crypto/sysctl gate with four CPUs and no IPv4 networking,
+init configuration loading, interface-disabled boot, complete SSH suite, and
+RNG suite (CPU, VirtIO, unavailable entropy, and network consumers).
+
+### UEFI checks
+
+Passed the same complete crypto/sysctl, init loading, disabled-interface, SSH,
+and RNG gates. Both boot paths also build with just `serial,vga-text`, with
+crypto sockets enabled and disabled.
+
+### Host, interpreter, and Linux ABI checks
+
+- 348 host-model tests and all 26 shared-crate unit/integration/doctests passed.
+- The host test workflow, bounded seeded fuzz campaigns, crypto Miri gate,
+  secret-destructor Miri check, and final policy/parser Miri regressions passed.
+- Fixture integrity, formatting, and shared-crate strict Clippy checks passed.
+  Wider strict Clippy checks still report existing unrelated TTY/pipe, model,
+  and userspace display lints; those checks are not reported as passing.
+- `make crypto-linux-abi-vm` passed against Linux 7.3.7 in a disposable QEMU
+  guest: SHA-256/SHA-512/HMAC streaming, empty input, reuse, truncation, all 224
+  AEAD reference records in both directions, AAD-prefix layout, and corrupted-tag
+  `EBADMSG`. The host policy stayed at `crypto.af_alg_restrict=1` throughout.
+
+The VM comparison requires a matching installed Linux kernel/modules, QEMU,
+`modprobe`, `zstd`, and a C compiler with static libc. It creates a temporary
+initramfs and adjusts policy only inside that guest. Use
+`make crypto-linux-abi-vm KVM=false` for software emulation without KVM access.
+`make crypto-linux-abi`
+is also available on a host already permitting the required algorithms; it
+does not change host policy. The socket subset follows Linux's documented
+[hash](https://raw.githubusercontent.com/torvalds/linux/v6.12/crypto/algif_hash.c)
+and [AEAD](https://raw.githubusercontent.com/torvalds/linux/v6.12/crypto/algif_aead.c)
+contracts while retaining the documented restrictions and stronger failed-copy
+and authentication-failure guarantees.
+
+The optimized x86-64 S-box, GHASH multiplication loops, and Ed25519 scalar
+multiplication were inspected: the S-box has no conditional jumps; GHASH's field
+loops use fixed 128-iteration bounds; the scalar loop has a fixed bit-count
+backedge. This is a scoped code review, not a timing proof for every build.
+Coverage-guided fuzzing and independent cryptographic review remain useful
+follow-up assurance work; the routine fuzz targets are bounded seeded campaigns.
+TLS, certificates, P-256/RSA, hardware acceleration, and protected-key storage
+remain the subsequent projects agreed in the roadmap.

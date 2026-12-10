@@ -145,7 +145,7 @@ impl Service {
         }
         let text = core::str::from_utf8(input)
             .map_err(|_| Errno::EINVAL)?
-            .trim();
+            .trim_ascii();
         // Parse outside the publication lock. No partial updates.
         let allowed = if key == "allowed_algorithms" {
             let mut result = [false; 5];

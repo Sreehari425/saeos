@@ -1006,9 +1006,12 @@ crypto-fuzz:
 	cargo test -p host-tests aead_ancillary_deterministic_fuzz_and_operation_sequences
 	cargo test -p host-tests deterministic_ -- --nocapture
 
-.PHONY: crypto-linux-abi
+.PHONY: crypto-linux-abi crypto-linux-abi-vm
 crypto-linux-abi:
 	python3 scripts/crypto-linux-abi.py
+
+crypto-linux-abi-vm:
+	python3 scripts/crypto-linux-vm.py $(if $(filter false,$(KVM)),--tcg)
 
 # Large-buffer and long seeded campaigns run natively; interpret fault/ownership tests.
 crypto-miri: aead-miri
