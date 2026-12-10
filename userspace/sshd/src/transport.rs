@@ -6,7 +6,6 @@ use crate::wire::{self, Reader};
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use libsaeos::descriptor::{POLLIN, POLLOUT};
-use libsaeos::io::File;
 use libsaeos::{Errno, Result, time};
 
 pub const PACKET_LIMIT: usize = 40 * 1024;
@@ -17,33 +16,7 @@ const KEY_PACKETS: u32 = 1 << 24;
 const KEY_AGE: u64 = 3600 * time::NANOS_PER_SECOND;
 const KEX_TIMEOUT: u64 = 10 * time::NANOS_PER_SECOND;
 
-pub struct Entropy(File);
-
-impl Entropy {
-    pub fn open() -> Result<Self> {
-        let file = File::open("/dev/urandom")?;
-        libsaeos::descriptor::set_close_on_exec(file.fd(), true)?;
-        Ok(Self(file))
-    }
-
-    pub fn fill(&mut self, mut buffer: &mut [u8], deadline: u64) -> Result<()> {
-        while !buffer.is_empty() {
-            match self.0.read(buffer) {
-                Ok(0) => return Err(Errno::EIO),
-                Ok(count) => buffer = &mut buffer[count..],
-                Err(Errno::EAGAIN | Errno::EINTR) => {
-                    let now = time::now();
-                    if now >= deadline {
-                        return Err(Errno::ETIMEDOUT);
-                    }
-                    time::sleep_until(deadline.min(now + 10_000_000));
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        Ok(())
-    }
-}
+pub use libsaeos_crypto::OsRandom as Entropy;
 
 #[derive(Default)]
 struct Direction {
@@ -305,8 +278,8 @@ impl Transport {
         request.extend_from_slice(point);
         let response = self.broker(&request, deadline)?;
         let mut response = Reader::new(&response.0);
-        let c2s = Secret(*response.array::<64>().ok_or(Errno::EIO)?);
-        let s2c = Secret(*response.array::<64>().ok_or(Errno::EIO)?);
+        let c2s = Secret::new(*response.array::<64>().ok_or(Errno::EIO)?);
+        let s2c = Secret::new(*response.array::<64>().ok_or(Errno::EIO)?);
         if response.rest().first() != Some(&31) {
             return Err(Errno::EIO);
         }

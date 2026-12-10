@@ -11,6 +11,7 @@
 extern crate alloc;
 
 mod compositor;
+mod crypto;
 mod gpu_modeset;
 mod modeset;
 mod pty;
@@ -90,6 +91,7 @@ fn main(args: Args) -> i32 {
         Some(b"console-renew") => return console_renew(),
         Some(b"foreground") => foreground(args.get(2)),
         Some(b"net") => networking(args.get(2)),
+        Some(b"crypto") => return crypto::run(args.get(2) == Some(b"off")),
         Some(b"rng") => {
             entropy_device(true, true);
             exit(0)

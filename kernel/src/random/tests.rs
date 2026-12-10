@@ -20,39 +20,28 @@ fn known_answer(seed: &str, reseed: Option<&str>, expected: &str) {
     assert_eq!(output.as_slice(), bytes(expected));
 }
 
-// CAVP drbgtestvectors.zip, HMAC_DRBG.rsp, SHA-256, COUNT = 0.
-#[test]
-fn nist_no_reseed() {
+// NIST CAVP HMAC_DRBG SHA-256 COUNT=0; provenance pins the existing vectors.
+fn nist_case(index: usize) {
+    let row = include_str!("../../../shared/crypto/tests/vectors/hmac-drbg.tsv")
+        .lines()
+        .nth(index)
+        .unwrap();
+    let fields: alloc::vec::Vec<_> = row.split('\t').collect();
     known_answer(
-        concat!(
-            "ca851911349384bffe89de1cbdc46e6831e44d34a4fb935ee285dd14b71a7488",
-            "659ba96c601dc69fc902940805ec0ca8"
-        ),
-        None,
-        concat!(
-            "e528e9abf2dece54d47c7e75e5fe302149f817ea9fb4bee6f4199697d04d5b89",
-            "d54fbb978a15b5c443c9ec21036d2460b6f73ebad0dc2aba6e624abf07745bc1",
-            "07694bb7547bb0995f70de25d6b29e2d3011bb19d27676c07162c8b5ccde0668",
-            "961df86803482cb37ed6d5c0bb8d50cf1f50d476aa0458bdaba806f48be9dcb8"
-        ),
+        fields[1],
+        (!fields[2].is_empty()).then_some(fields[2]),
+        fields[3],
     );
 }
 
 #[test]
+fn nist_no_reseed() {
+    nist_case(0);
+}
+
+#[test]
 fn nist_reseed() {
-    known_answer(
-        concat!(
-            "06032cd5eed33f39265f49ecb142c511da9aff2af71203bffaf34a9ca5bd9c0d",
-            "0e66f71edc43e42a45ad3c6fc6cdc4df"
-        ),
-        Some("01920a4e669ed3a85ae8a33b35a74ad7fb2a6bb4cf395ce00334a9c9a5a5d552"),
-        concat!(
-            "76fc79fe9b50beccc991a11b5635783a83536add03c157fb30645e611c2898bb",
-            "2b1bc215000209208cd506cb28da2a51bdb03826aaf2bd2335d576d519160842",
-            "e7158ad0949d1a9ec3e66ea1b1a064b005de914eac2e9d4f2d72a8616a802254",
-            "22918250ff66a41bd2f864a6a38cc5b6499dc43f7f2bd09e1e0f8f5885935124"
-        ),
-    );
+    nist_case(1);
 }
 
 #[test]
@@ -89,7 +78,7 @@ fn readiness_short_reads_and_reseed_recovery() {
 
 #[test]
 fn sha256_padding_and_split_updates() {
-    use super::sha256::Sha256;
+    use saeos_crypto::Sha256;
 
     for (message, digest) in [
         (&b""[..], "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
@@ -116,7 +105,7 @@ fn hmac_sha256_rfc4231() {
     let mut key = [0; 32];
     key[..20].fill(0x0b);
     assert_eq!(
-        super::sha256::hmac(&key, &[b"Hi ", b"There"]).as_slice(),
+        saeos_crypto::hmac::hmac_sha256(&key, &[b"Hi ", b"There"]).as_slice(),
         bytes("b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7")
     );
 }

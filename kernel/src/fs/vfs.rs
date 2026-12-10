@@ -370,6 +370,16 @@ impl Vfs {
     }
 
     pub fn write(&self, files: &FileTable, fd: Fd, buf: &[u8]) -> FsResult<usize> {
+        self.write_as(files, fd, buf, &Credentials::ROOT)
+    }
+
+    pub fn write_as(
+        &self,
+        files: &FileTable,
+        fd: Fd,
+        buf: &[u8],
+        credentials: &Credentials,
+    ) -> FsResult<usize> {
         let file = files.get(fd)?;
         if !file.flags.contains(OpenFlags::WRITE) {
             return Err(Errno::EBADF);
@@ -381,7 +391,7 @@ impl Vfs {
         if file.status_flags().contains(OpenFlags::APPEND) {
             *offset = file.inode.stat().size;
         }
-        let count = file.inode.write_at(*offset, buf)?;
+        let count = file.inode.write_at_as(*offset, buf, credentials)?;
         *offset += count as u64;
         Ok(count)
     }

@@ -13,3 +13,11 @@ mkinitramfs = { path = "../mkinitramfs" }
 saeos-c-api-macros = { path = "../c-api-macros" }
 # Reference implementation for the in-tree login verifier.
 argon2 = { version = "0.5.3", default-features = false, features = ["alloc", "password-hash", "zeroize"] }
+
+[dependencies]
+saeos-crypto = { path = "../../shared/crypto" }
+
+[features]
+default = ["crypto-user-api"]
+sysctl = []
+crypto-user-api = ["sysctl"]

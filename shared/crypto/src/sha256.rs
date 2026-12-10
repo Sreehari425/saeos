@@ -36,14 +36,28 @@ impl Sha256 {
         }
     }
 
-    pub fn update(&mut self, mut input: &[u8]) {
-        self.bytes += input.len() as u64;
+    /// Panics if the SHA-256 bit-length field would overflow. Use
+    /// `try_update` when hashing an unbounded external stream.
+    pub fn update(&mut self, input: &[u8]) {
+        self.try_update(input).expect("SHA-256 message too long");
+    }
+
+    /// Reject an oversized message before changing the hash state.
+    pub fn try_update(&mut self, mut input: &[u8]) -> Result<(), MessageTooLong> {
+        let bytes = self
+            .bytes
+            .checked_add(input.len() as u64)
+            .ok_or(MessageTooLong)?;
+        if bytes > u64::MAX / 8 {
+            return Err(MessageTooLong);
+        }
+        self.bytes = bytes;
         if self.used != 0 {
             let count = (BLOCK_SIZE - self.used).min(input.len());
             self.block[self.used..self.used + count].copy_from_slice(&input[..count]);
             self.used += count;
             if self.used < BLOCK_SIZE {
-                return;
+                return Ok(());
             }
             compress(&mut self.state, &self.block);
             input = &input[count..];
@@ -54,6 +68,7 @@ impl Sha256 {
         }
         self.block[..remaining.len()].copy_from_slice(remaining);
         self.used = remaining.len();
+        Ok(())
     }
 
     pub fn finish(mut self) -> [u8; 32] {
@@ -123,4 +138,31 @@ fn compress(state: &mut [u32; 8], block: &[u8; BLOCK_SIZE]) {
         *stored = stored.wrapping_add(word);
     }
     wipe(&mut words);
+}
+
+impl Default for Sha256 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct MessageTooLong;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn length_limit_rejects_without_mutation() {
+        let mut hash = Sha256::new();
+        hash.update(b"buffered secret");
+        hash.bytes = u64::MAX / 8;
+        let (state, block, used) = (hash.state, hash.block, hash.used);
+        assert_eq!(hash.try_update(&[0]), Err(MessageTooLong));
+        assert_eq!(hash.bytes, u64::MAX / 8);
+        assert_eq!(hash.state, state);
+        assert_eq!(hash.block, block);
+        assert_eq!(hash.used, used);
+        assert_eq!(hash.try_update(&[]), Ok(()));
+    }
 }

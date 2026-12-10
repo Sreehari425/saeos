@@ -184,3 +184,8 @@ mode = 0o755
 source = "target/x86_64-saeos/release/sshd"
 target = "/bin/sshd"
 mode = 0o755
+
+[[file]]
+source = "target/x86_64-saeos/release/sysctl"
+target = "/bin/sysctl"
+mode = 0o755

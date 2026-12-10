@@ -1,6 +1,7 @@
 //! HMAC_DRBG using SHA-256, following SP 800-90A sections 10.1.2.2–10.1.2.5.
 
-use super::{sha256::hmac, wipe};
+use super::wipe;
+use saeos_crypto::hmac::hmac_sha256 as hmac;
 
 pub struct Drbg {
     key: [u8; 32],

@@ -272,6 +272,12 @@ fn main(_args: Args) -> i32 {
         eprintln!("init: device configuration failed ({error})");
         time::sleep(time::NANOS_PER_SECOND);
     }
+    if let Err(error) = libsaeos::sysctl::load("/etc/sysctl.conf", |line, key, error| {
+        eprintln!("init: /etc/sysctl.conf:{line}: {key}: {error}");
+    }) && error != Errno::ENOENT
+    {
+        eprintln!("init: sysctl configuration incomplete ({error}); continuing");
+    }
     let available: Vec<_> = TERMINALS
         .into_iter()
         .filter(|path| fs::metadata(path).is_ok())

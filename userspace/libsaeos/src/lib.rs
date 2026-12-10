@@ -53,6 +53,8 @@ pub mod sound;
 mod start;
 pub mod startinfo;
 pub mod sync;
+pub mod sysctl;
+pub mod sysctl_parse;
 pub mod thread;
 pub mod time;
 mod tls;

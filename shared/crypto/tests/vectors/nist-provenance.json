@@ -1,0 +1,16 @@
+{
+  "original_source": "https://csrc.nist.gov/CSRC/media/Projects/Cryptographic-Algorithm-Validation-Program/documents/mac/gcmtestvectors.zip",
+  "mirror": "https://github.com/pyca/cryptography",
+  "revision": "94852e345776d257539b88f8b0c81db9162198c3",
+  "files": {
+    "gcmEncryptExtIV128.rsp.gz": "ecf0fb7574789eaab7f9afb9d6b24b473a6848776bcec7a6e527b09dd61c24cc",
+    "gcmDecrypt128.rsp.gz": "3787f02b8272b9b478831b6bc12e576770ac4e010b428af410188ac6196432d4",
+    "nist-LICENSE": "3e0c7c091a948b82533ba98fd7cbb40432d6f1a9acbf85f5922d2f99a93ae6bb",
+    "nist-LICENSE.BSD": "602c4c7482de6479dd2e9793cda275e5e63d773dacd1eca689232ab7008fb4fb",
+    "nist-LICENSE.APACHE": "aac73b3148f6d1d7111dbca32099f68d26c644c6813ae1e4f05f6579aa2663fe"
+  },
+  "uncompressed_sha256": {
+    "gcmEncryptExtIV128.rsp.gz": "30156236f768b0d81e58a3e5bd3bd79ce294cf9ef0ba0a84cf7b869c89ebd9fd",
+    "gcmDecrypt128.rsp.gz": "0d1f98d0c9e176ede1f3e85484dd13de92c3436ca97df378ec3481e04c19a732"
+  }
+}

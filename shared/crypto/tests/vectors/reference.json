@@ -1,0 +1,7 @@
+{
+  "generator": "scripts/crypto-vectors.py",
+  "seed": "0x5ae05",
+  "oracle": "Python cryptography/OpenSSL",
+  "cryptography_version": "51.0.1",
+  "sha256": "6067804ec44f1a48865cabd4998b0b0fd8dbdb06a03c5647c79a90876d53f576"
+}

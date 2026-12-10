@@ -48,3 +48,33 @@ path = "kernel/src/drivers/font.rs"
 precedence = "override"
 SPDX-FileCopyrightText = ["2026 Sreehari Anil", "Sora Sagano"]
 SPDX-License-Identifier = "AGPL-3.0-only AND CC0-1.0"
+
+[[annotations]]
+# Vendored Wycheproof test vectors and license (https://github.com/C2SP/wycheproof).
+path = [
+    "shared/crypto/tests/vectors/LICENSE",
+    "shared/crypto/tests/vectors/aes_gcm_test.json",
+    "shared/crypto/tests/vectors/chacha20_poly1305_test.json",
+    "shared/crypto/tests/vectors/ed25519_test.json",
+    "shared/crypto/tests/vectors/x25519_test.json",
+]
+precedence = "override"
+SPDX-FileCopyrightText = "Google LLC and C2SP/wycheproof contributors"
+SPDX-License-Identifier = "Apache-2.0"
+
+[[annotations]]
+# Vendored NIST CAVP test vectors mirrored from pyca/cryptography and their license texts.
+path = [
+    "shared/crypto/tests/vectors/SHA256LongMsg.rsp",
+    "shared/crypto/tests/vectors/SHA256ShortMsg.rsp",
+    "shared/crypto/tests/vectors/SHA512LongMsg.rsp",
+    "shared/crypto/tests/vectors/SHA512ShortMsg.rsp",
+    "shared/crypto/tests/vectors/gcmDecrypt128.rsp.gz",
+    "shared/crypto/tests/vectors/gcmEncryptExtIV128.rsp.gz",
+    "shared/crypto/tests/vectors/nist-LICENSE",
+    "shared/crypto/tests/vectors/nist-LICENSE.APACHE",
+    "shared/crypto/tests/vectors/nist-LICENSE.BSD",
+]
+precedence = "override"
+SPDX-FileCopyrightText = "Individual contributors (pyca/cryptography)"
+SPDX-License-Identifier = "Apache-2.0 OR BSD-3-Clause"

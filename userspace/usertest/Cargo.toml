@@ -12,3 +12,4 @@ bench = false
 
 [dependencies]
 libsaeos = { path = "../libsaeos" }
+libsaeos-crypto = { path = "../libcrypto" }

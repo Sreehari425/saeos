@@ -73,6 +73,19 @@ impl OpenFile {
         Self::from_open(inode, None, flags)
     }
 
+    /// Fallible metadata allocation for bounded kernel crypto sessions.
+    #[cfg(feature = "crypto-user-api")]
+    pub fn try_new(inode: Arc<dyn Inode>, flags: OpenFlags) -> FsResult<Arc<Self>> {
+        Arc::try_new(Self {
+            inode,
+            node: None,
+            flags,
+            status: AtomicU32::new(flags.0 & (OpenFlags::NONBLOCK | OpenFlags::APPEND).0),
+            offset: Mutex::new(0),
+        })
+        .map_err(|_| Errno::ENOMEM)
+    }
+
     pub(super) fn from_open(
         node: Arc<dyn Inode>,
         session: Option<Arc<dyn Inode>>,
@@ -216,6 +229,51 @@ impl FileTable {
         }
         slots.push(Some(descriptor));
         Ok((slots.len() - 1) as Fd)
+    }
+
+    /// Count distinct matching inodes and install atomically with the quota check.
+    /// Duplicate/inherited descriptors refer to the same session, not a new one.
+    #[cfg(feature = "crypto-user-api")]
+    pub fn insert_limited(
+        &self,
+        file: Arc<OpenFile>,
+        limit: usize,
+        matches: impl Fn(&dyn Inode) -> bool,
+    ) -> FsResult<Fd> {
+        let mut slots = self.slots.lock();
+        let mut count = 0;
+        for (i, entry) in slots.iter().enumerate() {
+            let Some(entry) = entry else {
+                continue;
+            };
+            if matches(&*entry.file.inode)
+                && !slots[..i]
+                    .iter()
+                    .flatten()
+                    .any(|previous| Arc::ptr_eq(&previous.file.inode, &entry.file.inode))
+            {
+                count += 1;
+            }
+        }
+        if count >= limit {
+            return Err(Errno::EMFILE);
+        }
+        let index = slots
+            .iter()
+            .position(Option::is_none)
+            .unwrap_or(slots.len());
+        if index >= MAX_FDS {
+            return Err(Errno::EMFILE);
+        }
+        if index == slots.len() {
+            slots.try_reserve(1).map_err(|_| Errno::ENOMEM)?;
+            slots.push(None);
+        }
+        slots[index] = Some(Descriptor {
+            close_on_exec: file.flags.contains(OpenFlags::CLOEXEC),
+            file,
+        });
+        Ok(index as Fd)
     }
 
     pub fn get(&self, fd: Fd) -> FsResult<Arc<OpenFile>> {

@@ -1,0 +1,39 @@
+{
+  "wycheproof_revision": "c0cfeee0654850a5f407628a00381e6e685227cd",
+  "wycheproof_source": "https://github.com/C2SP/wycheproof/tree/c0cfeee0654850a5f407628a00381e6e685227cd/testvectors_v1",
+  "wycheproof_license": "LICENSE",
+  "nist_mirror": "https://github.com/pyca/cryptography/tree/46.0.3/vectors/cryptography_vectors/hashes/SHA2",
+  "nist_license": [
+    "nist-LICENSE",
+    "nist-LICENSE.APACHE",
+    "nist-LICENSE.BSD"
+  ],
+  "reference_oracle": "Python stdlib hashlib/hmac (OpenSSL), seed 0x5ae051",
+  "curve_acceptance": {
+    "ed25519": "Accept valid; reject invalid and acceptable small/mixed-order cases under the preserved strict verifier. Wrong-sized encodings rejected before fixed-size API.",
+    "x25519": "RFC 7748 accepts noncanonical and twist points; reject all-zero results including acceptable low-order inputs."
+  },
+  "files": {
+    "ed25519_test.json": "ea80ffebac085e21cb9d3e903e7fa2b448d96702da5b31f061d0b83b430b74b3",
+    "x25519_test.json": "35c3f5231cf25cc640b524d403461deee9e49441d5d915a3a25b2c8ff5adbe7d",
+    "SHA256ShortMsg.rsp": "75e1cb83994638481808e225b9eb0c1ebd0c232d952ac42b61abce6363be283c",
+    "SHA256LongMsg.rsp": "6fac36f37360bcf74ffcf4465c18e30d6d5a04cc90885b901fc3130c16060974",
+    "SHA512ShortMsg.rsp": "e53a36c03609e5a3e3cc4b6e117a499db7864c23ec825c6cec99503a45f40764",
+    "SHA512LongMsg.rsp": "b1f3f05d5c209777954d49521d7ea1349447c36a0c52849e044bc397a27dd410",
+    "signing-reference.tsv": "2273c7bb16f57e46c5735e22b5efcb30f377a1568c138618e7c529d125f2267c",
+    "hmac-drbg.tsv": "0c79c570e0cd72b2e08269eaeb35d101134904ebb2856eeb67b0dc4aff3ca166"
+  },
+  "signing_reference": {
+    "oracle": "Python cryptography/OpenSSL",
+    "version": "51.0.1",
+    "seed": "0xed25519",
+    "generator": "scripts/crypto-extra-vectors.py --generate-signatures"
+  },
+  "hmac_drbg": {
+    "source": "https://csrc.nist.gov/projects/cryptographic-algorithm-validation-program/random-number-generators",
+    "response": "drbgtestvectors.zip, HMAC_DRBG.rsp, SHA-256, COUNT=0, no-reseed and reseed",
+    "fixture_origin": "Existing in-tree known answers, kernel/src/random/tests.rs",
+    "baseline_commit": "e1effb43c002d584fd1a081f2326b01bbc7b042b",
+    "license": "Numeric known-answer data from NIST CAVP; no upstream implementation code is included."
+  }
+}

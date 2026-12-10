@@ -10,4 +10,6 @@ test = false
 bench = false
 
 [dependencies]
+saeos-crypto = { path = "../../shared/crypto" }
 libsaeos = { path = "../libsaeos" }
+libsaeos-crypto = { path = "../libcrypto" }

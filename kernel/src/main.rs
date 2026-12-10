@@ -1,3 +1,4 @@
+#![cfg_attr(feature = "crypto-user-api", feature(allocator_api))]
 #![no_std]
 #![no_main]
 
@@ -10,11 +11,15 @@ pub mod boot;
 mod boot_test;
 pub mod cmdline;
 pub mod collections;
+#[cfg(feature = "crypto-user-api")]
+pub mod crypto;
 pub mod drivers;
 pub mod exec;
 pub mod fatal;
 pub mod fs;
 pub mod init;
+#[cfg(feature = "sysctl")]
+pub mod sysctl;
 #[macro_use]
 pub mod klog;
 mod fault_tests;

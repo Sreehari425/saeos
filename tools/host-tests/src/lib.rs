@@ -1,3 +1,4 @@
+#![cfg_attr(feature = "crypto-user-api", feature(allocator_api))]
 #![allow(dead_code)]
 
 extern crate alloc;
@@ -98,6 +99,8 @@ mod sound_tests;
 #[cfg(test)]
 #[path = "../../../userspace/sshd/src/crypto.rs"]
 mod ssh_crypto;
+#[cfg(test)]
+mod ssh_exchange_tests;
 #[cfg(test)]
 #[path = "../../../userspace/sshd/src/privilege.rs"]
 mod ssh_privilege;
@@ -204,3 +207,19 @@ mod usb_keyboard_tests;
 #[cfg(test)]
 #[path = "../../../userspace/libsaeos/src/c_types.rs"]
 mod user_c_types;
+
+#[cfg(feature = "crypto-user-api")]
+#[path = "../../../kernel/src/crypto/mod.rs"]
+pub mod crypto;
+#[cfg(feature = "sysctl")]
+#[path = "../../../kernel/src/sysctl.rs"]
+pub mod sysctl;
+
+#[cfg(all(test, feature = "crypto-user-api"))]
+mod crypto_tests;
+#[cfg(test)]
+#[path = "../../../userspace/libsaeos/src/sysctl_parse.rs"]
+mod sysctl_parse;
+
+#[cfg(all(test, feature = "crypto-user-api"))]
+mod aead_tests;

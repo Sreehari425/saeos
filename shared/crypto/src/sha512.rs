@@ -95,39 +95,79 @@ const ROUND: [u64; 80] = [
     0x6c44198c4a475817,
 ];
 
-pub(super) fn hash(parts: &[&[u8]]) -> [u8; 64] {
-    let mut state = INITIAL;
-    let mut buffer = [0; 128];
-    let mut used = 0;
-    let mut length = 0u128;
-    for mut part in parts.iter().copied() {
-        length += part.len() as u128;
-        while !part.is_empty() {
-            let count = (128 - used).min(part.len());
-            buffer[used..used + count].copy_from_slice(&part[..count]);
-            used += count;
-            part = &part[count..];
-            if used == 128 {
-                compress(&mut state, &buffer);
-                used = 0;
-            }
+/// Streaming SHA-512. Owned state is wiped on drop.
+pub struct Sha512 {
+    state: [u64; 8],
+    buffer: [u8; 128],
+    used: usize,
+    length: u128,
+}
+impl Default for Sha512 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+impl Sha512 {
+    pub fn new() -> Self {
+        Self {
+            state: INITIAL,
+            buffer: [0; 128],
+            used: 0,
+            length: 0,
         }
     }
-    buffer[used] = 0x80;
-    buffer[used + 1..].fill(0);
-    if used >= 112 {
-        compress(&mut state, &buffer);
-        buffer.fill(0);
+    pub fn try_update(&mut self, mut part: &[u8]) -> Result<(), crate::sha256::MessageTooLong> {
+        let length = self
+            .length
+            .checked_add(part.len() as u128)
+            .ok_or(crate::sha256::MessageTooLong)?;
+        if length > u128::MAX / 8 {
+            return Err(crate::sha256::MessageTooLong);
+        }
+        self.length = length;
+        while !part.is_empty() {
+            let count = (128 - self.used).min(part.len());
+            self.buffer[self.used..self.used + count].copy_from_slice(&part[..count]);
+            self.used += count;
+            part = &part[count..];
+            if self.used == 128 {
+                compress(&mut self.state, &self.buffer);
+                self.used = 0;
+            }
+        }
+        Ok(())
     }
-    buffer[112..].copy_from_slice(&(length * 8).to_be_bytes());
-    compress(&mut state, &buffer);
-    let mut result = [0; 64];
-    for (output, word) in result.as_chunks_mut::<8>().0.iter_mut().zip(state) {
-        *output = word.to_be_bytes();
+    pub fn update(&mut self, part: &[u8]) {
+        self.try_update(part).expect("SHA-512 message too long");
     }
-    wipe(&mut state);
-    wipe(&mut buffer);
-    result
+    pub fn finish(mut self) -> [u8; 64] {
+        self.buffer[self.used] = 0x80;
+        self.buffer[self.used + 1..].fill(0);
+        if self.used >= 112 {
+            compress(&mut self.state, &self.buffer);
+            self.buffer.fill(0);
+        }
+        self.buffer[112..].copy_from_slice(&(self.length * 8).to_be_bytes());
+        compress(&mut self.state, &self.buffer);
+        let mut result = [0; 64];
+        for (output, word) in result.as_chunks_mut::<8>().0.iter_mut().zip(self.state) {
+            *output = word.to_be_bytes();
+        }
+        result
+    }
+}
+impl Drop for Sha512 {
+    fn drop(&mut self) {
+        wipe(&mut self.state);
+        wipe(&mut self.buffer);
+    }
+}
+pub fn hash(parts: &[&[u8]]) -> [u8; 64] {
+    let mut hash = Sha512::new();
+    for part in parts {
+        hash.update(part);
+    }
+    hash.finish()
 }
 
 fn compress(state: &mut [u64; 8], block: &[u8; 128]) {
@@ -168,4 +208,20 @@ fn compress(state: &mut [u64; 8], block: &[u8; 128]) {
         *word = word.wrapping_add(addition);
     }
     wipe(&mut words);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn length_limit_rejects_without_mutation() {
+        let mut hash = Sha512::new();
+        hash.update(b"buffered secret");
+        hash.length = u128::MAX / 8;
+        let (state, buffer, used) = (hash.state, hash.buffer, hash.used);
+        assert_eq!(hash.try_update(&[1]), Err(crate::sha256::MessageTooLong));
+        assert_eq!((hash.state, hash.buffer, hash.used), (state, buffer, used));
+        assert_eq!(hash.length, u128::MAX / 8);
+        assert_eq!(hash.try_update(&[]), Ok(()));
+    }
 }

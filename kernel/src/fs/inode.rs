@@ -90,6 +90,11 @@ pub trait Inode: Send + Sync + Any {
         Err(Errno::EISDIR)
     }
 
+    /// Credential-sensitive control files recheck authority on every write.
+    fn write_at_as(&self, offset: u64, buf: &[u8], _credentials: &Credentials) -> FsResult<usize> {
+        self.write_at(offset, buf)
+    }
+
     fn truncate(&self, _size: u64) -> FsResult<()> {
         Err(Errno::EINVAL)
     }

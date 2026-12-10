@@ -14,6 +14,8 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(host_model)"] }
 
 [features]
 default = []
+sysctl = ["procfs"]
+crypto-user-api = ["sysctl"]
 serial = []
 framebuffer = []
 vga-text = []
@@ -58,3 +60,6 @@ scheduler-debug = []
 name = "saeos"
 test = false
 bench = false
+
+[dependencies]
+saeos-crypto = { path = "../shared/crypto" }

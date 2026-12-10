@@ -28,6 +28,22 @@ make clean         # Remove Cargo build artifacts
 
 See [formal verification](verification/README.md) for the Kani, Verus, and Lean checks.
 
+The SSH suite repeats three 128 KiB transfers in both directions with OpenSSH's
+64 KiB rekey limit, checking that every transfer completes a rekey. This covers
+the relay disconnect caused by rejecting exchanges less than 50 ms apart:
+queued channel data can legitimately trigger another exchange immediately.
+The host test `ssh_back_to_back_rekeys_do_not_disconnect_or_change_session_id`
+exercises the production broker exchange with a frozen clock, including overlap
+and identity-change rejection and preservation of the original session ID.
+
+Disabled-listener checks repeat across three fresh guests. QEMU's forwarding
+socket accepts locally before the guest TCP handshake; cold ARP resolution can
+delay the guest-bound SYN until retransmission (observed at about 6.5 seconds).
+The absence probe retries fresh connections within eight seconds and requires
+EOF, reset, or refusal. Silence never passes, and any received byte fails the
+check, including a fragmented SSH banner. `scripts/test_ssh_probe.py` tests these
+cases with a deterministic clock and runs under both `host-test` and `ssh-test`.
+
 ## Debugging
 
 Panics and CPU exceptions print a backtrace. Resolve it to functions and

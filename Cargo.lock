@@ -264,6 +264,7 @@ dependencies = [
  "argon2",
  "mkinitramfs",
  "saeos-c-api-macros",
+ "saeos-crypto",
 ]
 
 [[package]]
@@ -349,6 +350,14 @@ name = "libsaeos"
 version = "0.1.0"
 dependencies = [
  "saeos-c-api-macros",
+]
+
+[[package]]
+name = "libsaeos-crypto"
+version = "0.1.0"
+dependencies = [
+ "libsaeos",
+ "saeos-crypto",
 ]
 
 [[package]]
@@ -553,6 +562,9 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 [[package]]
 name = "saeos"
 version = "0.1.0"
+dependencies = [
+ "saeos-crypto",
+]
 
 [[package]]
 name = "saeos-c-api-core"
@@ -571,6 +583,10 @@ dependencies = [
  "saeos-c-api-core",
  "syn 2.0.119",
 ]
+
+[[package]]
+name = "saeos-crypto"
+version = "0.1.0"
 
 [[package]]
 name = "scopeguard"
@@ -665,6 +681,8 @@ name = "sshd"
 version = "0.1.0"
 dependencies = [
  "libsaeos",
+ "libsaeos-crypto",
+ "saeos-crypto",
 ]
 
 [[package]]
@@ -816,6 +834,7 @@ name = "usertest"
 version = "0.1.0"
 dependencies = [
  "libsaeos",
+ "libsaeos-crypto",
 ]
 
 [[package]]

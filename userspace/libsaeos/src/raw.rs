@@ -38,6 +38,7 @@ pub mod nr {
     pub const SHUTDOWN: u64 = 48;
     pub const BIND: u64 = 49;
     pub const LISTEN: u64 = 50;
+    pub const SETSOCKOPT: u64 = 54;
     pub const CLONE: u64 = 56;
     pub const FORK: u64 = 57;
     pub const EXECVE: u64 = 59;

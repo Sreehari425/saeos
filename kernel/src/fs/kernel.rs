@@ -115,27 +115,47 @@ pub fn mount_devices(boot_info: &BootInfo) {
     #[cfg(feature = "procfs")]
     mount_pseudo(
         "/proc",
-        ProcFs::new(alloc::vec![
-            ("cmdline", generator(proc_cmdline)),
-            ("cpuinfo", generator(crate::arch::x86_64::smp::proc_text)),
-            (
-                "interrupts",
-                generator(crate::arch::x86_64::vectors::proc_text)
-            ),
-            ("meminfo", generator(proc_meminfo)),
-            ("mounts", generator(proc_mounts)),
-            ("fb", generator(crate::drivers::fb::proc_text)),
-            #[cfg(feature = "iommu")]
-            ("iommu", generator(crate::arch::x86_64::iommu::proc_text)),
-            ("pci", generator(crate::drivers::pci::proc_text)),
-            (
-                "pci-drivers",
-                generator(crate::drivers::pci::proc_text_with_drivers),
-            ),
-            ("sound", generator(crate::sound::proc_text)),
-            #[cfg(feature = "net")]
-            ("netcfg", generator(crate::net::status)),
-        ]),
+        ProcFs::with_entries({
+            let files: Vec<(&'static str, Generator)> = alloc::vec![
+                ("cmdline", generator(proc_cmdline)),
+                ("cpuinfo", generator(crate::arch::x86_64::smp::proc_text)),
+                (
+                    "interrupts",
+                    generator(crate::arch::x86_64::vectors::proc_text)
+                ),
+                ("meminfo", generator(proc_meminfo)),
+                ("mounts", generator(proc_mounts)),
+                ("fb", generator(crate::drivers::fb::proc_text)),
+                #[cfg(feature = "iommu")]
+                ("iommu", generator(crate::arch::x86_64::iommu::proc_text)),
+                ("pci", generator(crate::drivers::pci::proc_text)),
+                (
+                    "pci-drivers",
+                    generator(crate::drivers::pci::proc_text_with_drivers),
+                ),
+                ("sound", generator(crate::sound::proc_text)),
+                #[cfg(feature = "net")]
+                ("netcfg", generator(crate::net::status)),
+            ];
+            let entries: Vec<_> = files
+                .into_iter()
+                .map(|(name, read)| (name, super::procfs::Entry::File(read)))
+                .collect();
+            #[cfg(feature = "crypto-user-api")]
+            let entries = entries
+                .into_iter()
+                .chain(crate::crypto::global().proc_entries())
+                .collect();
+            #[cfg(all(feature = "sysctl", not(feature = "crypto-user-api")))]
+            let entries = entries
+                .into_iter()
+                .chain(core::iter::once((
+                    "sys",
+                    crate::sysctl::Registry::default().into_entry(),
+                )))
+                .collect();
+            entries
+        }),
     );
 }
 

@@ -10,3 +10,19 @@ type = "bool"
 default = true
 feature = "procfs"
 help = "Mount procfs at /proc: cmdline, interrupts, meminfo, mounts, fb, pci, sound. lspci and fbinfo read it."
+
+[[option]]
+id = "sysctl"
+name = "Runtime kernel settings (/proc/sys)"
+type = "bool"
+default = true
+feature = "sysctl"
+help = "Enable registered, validated runtime settings. Enables procfs."
+
+[[option]]
+id = "crypto_user_api"
+name = "Restricted crypto sockets"
+type = "bool"
+default = true
+feature = "crypto-user-api"
+help = "Expose approved hash/HMAC/AEAD algorithms through AF_ALG, controlled by runtime sysctl policy. Enables sysctl and procfs."

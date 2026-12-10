@@ -1,0 +1,9 @@
+{
+  "repository": "https://github.com/C2SP/wycheproof",
+  "revision": "c0cfeee0654850a5f407628a00381e6e685227cd",
+  "files": {
+    "chacha20_poly1305_test.json": "fe61d25f90e1bde4461d00eafe61049e5f29bd999f36b766df9cda90906ad53d",
+    "aes_gcm_test.json": "985e5ecc172e181eaf49e89508b9470dcf478002eb7e8559c707eb42dc97dfe7",
+    "LICENSE": "58d1e17ffe5109a7ae296caafcadfdbe6a7d176f0bc4ab01e12a689b0499d8bd"
+  }
+}

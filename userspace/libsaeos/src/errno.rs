@@ -15,6 +15,8 @@ impl Errno {
     pub const ESRCH: Self = Self(3);
     pub const EINTR: Self = Self(4);
     pub const EIO: Self = Self(5);
+    pub const ENOKEY: Self = Self(126);
+    pub const EBADMSG: Self = Self(74);
     pub const E2BIG: Self = Self(7);
     pub const ENOEXEC: Self = Self(8);
     pub const EBADF: Self = Self(9);
@@ -64,6 +66,8 @@ impl Errno {
             3 => "ESRCH",
             4 => "EINTR",
             5 => "EIO",
+            126 => "ENOKEY",
+            74 => "EBADMSG",
             7 => "E2BIG",
             8 => "ENOEXEC",
             9 => "EBADF",

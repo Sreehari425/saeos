@@ -340,7 +340,7 @@ fn parse_host_key(decoded: &[u8]) -> Option<SigningKey> {
     if padding.len() > 7 || !padding.iter().copied().eq(1..=padding.len() as u8) {
         return None;
     }
-    let seed = Secret(secret[..32].try_into().ok()?);
-    let signing = SigningKey::new(&seed.0);
+    let seed = Secret::new(secret[..32].try_into().ok()?);
+    let signing = SigningKey::new(seed.as_bytes());
     crypto::equal(&signing.public, public).then_some(signing)
 }

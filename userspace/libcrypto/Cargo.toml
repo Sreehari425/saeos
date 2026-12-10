@@ -1,0 +1,13 @@
+[package]
+name = "libsaeos-crypto"
+version = "0.1.0"
+edition.workspace = true
+
+[dependencies]
+saeos-crypto = { path = "../../shared/crypto" }
+libsaeos = { path = "../libsaeos" }
+
+[lib]
+test = false
+bench = false
+doctest = false

@@ -13,6 +13,8 @@
 //! directly.
 
 pub mod abi;
+#[cfg(feature = "crypto-user-api")]
+pub(crate) mod crypto;
 mod descriptor;
 #[cfg(not(host_model))]
 mod local;
@@ -229,6 +231,24 @@ pub fn dispatch<M: UserMemory>(context: &Context<M>, number: u64, args: [u64; 6]
         FUTEX => futex(context, a0, a1, a2, a3),
         CLONE => context.process.clone_thread(a0, a1, a2, a3, a4),
         TGKILL => tgkill(context, a0, a1, a2),
+        #[cfg(feature = "crypto-user-api")]
+        SOCKET if a0 == 38 => crypto::socket(context, a1, a2),
+        #[cfg(feature = "crypto-user-api")]
+        BIND if crypto::is_socket(context, a0) => crypto::bind(context, a0, a1, a2),
+        #[cfg(feature = "crypto-user-api")]
+        SETSOCKOPT if crypto::is_socket(context, a0) => crypto::setsockopt(context, args),
+        #[cfg(feature = "crypto-user-api")]
+        ACCEPT if crypto::is_socket(context, a0) => crypto::accept(context, a0, a1, a2, 0),
+        #[cfg(feature = "crypto-user-api")]
+        ACCEPT4 if crypto::is_socket(context, a0) => crypto::accept(context, a0, a1, a2, a3),
+        #[cfg(feature = "crypto-user-api")]
+        SENDMSG if crypto::is_socket(context, a0) => crypto::sendmsg(context, a0, a1, a2),
+        #[cfg(feature = "crypto-user-api")]
+        RECVMSG if crypto::is_socket(context, a0) => crypto::recvmsg(context, a0, a1, a2),
+        #[cfg(feature = "crypto-user-api")]
+        CONNECT | LISTEN | SHUTDOWN | SENDTO | RECVFROM if crypto::is_socket(context, a0) => {
+            Err(Errno::EOPNOTSUPP)
+        }
         #[cfg(not(host_model))]
         SOCKET if a0 == 1 => local::socket(context, a1, a2),
         #[cfg(not(host_model))]
@@ -265,6 +285,17 @@ pub fn dispatch<M: UserMemory>(context: &Context<M>, number: u64, args: [u64; 6]
         ACCEPT4 => net::accept(context, a0, a1, a2, a3),
         #[cfg(all(feature = "net", not(host_model)))]
         SHUTDOWN => net::shutdown(context, a0, a1),
+        #[cfg(any(not(feature = "net"), host_model))]
+        SOCKET => Err(Errno::EAFNOSUPPORT),
+        SETSOCKOPT => fd(a0)
+            .and_then(|fd| context.files.get(fd))
+            .and_then(|file| {
+                if file.inode.kind() == crate::fs::inode::InodeKind::Socket {
+                    Err(Errno::EOPNOTSUPP)
+                } else {
+                    Err(Errno::ENOTSOCK)
+                }
+            }),
         GETPID => Ok(context.process.getpid()),
         GETPPID => Ok(context.process.getppid()),
         GETSID => context.process.job(a0 as i32).map(|job| job.session.0),
@@ -735,6 +766,10 @@ fn read<M: UserMemory>(
     buffer: u64,
     count: u64,
 ) -> Result<u64, Errno> {
+    #[cfg(feature = "crypto-user-api")]
+    if crypto::is_socket(context, fd_value) {
+        return crypto::read(context, fd_value, buffer, count);
+    }
     let fd = fd(fd_value)?;
     let count = usize::try_from(count)
         .unwrap_or(usize::MAX)
@@ -768,6 +803,10 @@ fn write<M: UserMemory>(
     buffer: u64,
     count: u64,
 ) -> Result<u64, Errno> {
+    #[cfg(feature = "crypto-user-api")]
+    if crypto::is_socket(context, fd_value) {
+        return crypto::write(context, fd_value, buffer, count);
+    }
     let fd = fd(fd_value)?;
     let count = usize::try_from(count)
         .unwrap_or(usize::MAX)
@@ -775,7 +814,9 @@ fn write<M: UserMemory>(
     check_range(buffer, count)?;
     let mut data = alloc::vec![0u8; count];
     context.memory.read(buffer, &mut data)?;
-    Ok(context.vfs.write(context.files, fd, &data)? as u64)
+    Ok(context
+        .vfs
+        .write_as(context.files, fd, &data, &context.process.credentials())? as u64)
 }
 
 fn open<M: UserMemory>(

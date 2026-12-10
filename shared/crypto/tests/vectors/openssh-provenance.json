@@ -1,0 +1,12 @@
+{
+  "baseline_commit": "e1effb43c002d584fd1a081f2326b01bbc7b042b",
+  "source_paths": [
+    "userspace/sshd/src/crypto/symmetric.rs",
+    "shared/crypto/sha256.rs"
+  ],
+  "cases": 72,
+  "key": "key[i] = (3*i + 1) mod 256",
+  "packet": "byte[i] = (17*i + sequence) mod 251; first 4 bytes = big-endian (length-4)",
+  "digest": "SHA-256(ciphertext || tag)",
+  "sha256": "25d64f3152f8a10774202864d969f50cd1c3038b92901c7d459ed928a04f4f6c"
+}

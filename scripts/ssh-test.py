@@ -95,6 +95,15 @@ def guest(runner, image, *, enabled=True, entropy=True, expect=None):
         try:
             reader.expect(expect or (b"sshd: listening on 10.0.2.15:22" if enabled else PROMPT), timeout=40)
             yield vm, reader, port
+        except BaseException:
+            # Preserve the server side of a failed regression before teardown.
+            while select.select([vm.stdout], [], [], 0)[0]:
+                chunk = os.read(vm.stdout.fileno(), 32768)
+                if not chunk:
+                    break
+                reader.pending = (reader.pending + chunk)[-32768:]
+            print(f"guest serial failure tail: {reader.pending!r}", file=sys.stderr, flush=True)
+            raise
         finally:
             if vm.poll() is None:
                 os.killpg(vm.pid, signal.SIGTERM)
@@ -161,12 +170,27 @@ def rejected(port, known, identity, user):
 
 
 def no_ssh(port):
-    try:
-        with socket.create_connection(("127.0.0.1", port), timeout=2) as connection:
-            connection.settimeout(2)
-            assert not connection.recv(255).startswith(b"SSH-"), "unexpected SSH listener"
-    except (ConnectionResetError, ConnectionRefusedError):
-        pass
+    # QEMU accepts the host connection before its guest-side handshake. With
+    # a cold ARP cache the first SYN can wait for retransmission (observed at
+    # 6.5 s). Retry with fresh connections, but require an actual refusal or
+    # closure: a silent or unreachable guest must never count as a pass.
+    deadline = time.monotonic() + 8
+    while (left := deadline - time.monotonic()) > 0:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=min(2, left)) as connection:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    break
+                connection.settimeout(min(2, left))
+                data = connection.recv(255)
+                # Even one byte may be the start of a fragmented SSH banner.
+                assert not data, f"unexpected listener data: {data!r}"
+                return
+        except (ConnectionResetError, ConnectionRefusedError):
+            return
+        except TimeoutError:
+            continue
+    raise AssertionError("SSH absence probe timed out without a refusal or closure")
 
 
 def unexpected_first_message(port):
@@ -251,6 +275,11 @@ def relay(reader, fd):
                     received.extend(os.read(fd, 32768))
                 except BlockingIOError:
                     pass
+                except OSError as error:
+                    raise AssertionError(
+                        f"PTY relay closed ({len(todo)} unsent, {len(received)} received): "
+                        f"tail={bytes(received[-256:])!r}"
+                    ) from error
         assert received[:length] == b"Y" * length, received[:128]
         reader.pending = bytes(received[length:])
     finally:
@@ -279,9 +308,17 @@ def advanced(port, known, identity):
                     assert wire.readline(255) == b"SSH-2.0-SaeOS\r\n"
             no_ssh(port)
             assert b"/home/sae" in command(first, a, "pwd")
-        command(other, b, "/test/bin/usertest ssh-relay", b"relay ready\n")
-        relay(other, b)
-        assert trace.read_text().count("SSH2_MSG_NEWKEYS received") >= 2, "relay never rekeyed"
+        # Repeated full-duplex transfers exercise immediate successive rekeys:
+        # queued channel data can exhaust the next 64 KiB key budget at once.
+        for _ in range(3):
+            before = trace.read_text().count("SSH2_MSG_NEWKEYS received")
+            command(other, b, "/test/bin/usertest ssh-relay", b"relay ready\n")
+            try:
+                relay(other, b)
+            except BaseException:
+                print(f"OpenSSH relay trace:\n{trace.read_text()[-12000:]}", file=sys.stderr, flush=True)
+                raise
+            assert trace.read_text().count("SSH2_MSG_NEWKEYS received") > before, "relay never rekeyed"
         os.write(b, b"sleep 30\n")
         other.expect(b"sleep 30")
         time.sleep(0.25)
@@ -327,8 +364,10 @@ def main(argv):
             advanced(port, known, identity)
         with guest(argv, image) as (_, _, port):
             numbering(port, known, identity)
-        with guest(argv, image, enabled=False) as (_, _, port):
-            no_ssh(port)
+        for attempt in range(3):
+            with guest(argv, image, enabled=False) as (_, _, port):
+                no_ssh(port)
+            print(f"ssh-test: disabled listener cold-start probe {attempt + 1}/3 PASS", flush=True)
         with guest(argv, demo, expect=b"sshd: service configuration (Operation not permitted") as (_, _, port):
             no_ssh(port)
         with guest(argv, image, entropy=False, expect=b"sshd: server stopped (No such device") as (_, _, port):

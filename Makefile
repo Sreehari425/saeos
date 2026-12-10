@@ -87,7 +87,7 @@ all: bios
 # whose entry point is in its executable segment.
 USER_PROGRAMS := hello usertest init getty login sh sshd coreutils
 # The executables they produce (checked, and installed by initramfs.toml).
-USER_BINARIES := hello usertest init getty login sh sshd ls cat echo mkdir rm mv stat id true false lspci sleep play fbinfo fbtest modetest badapple ping ip curl
+USER_BINARIES := sysctl hello usertest init getty login sh sshd ls cat echo mkdir rm mv stat id true false lspci sleep play fbinfo fbtest modetest badapple ping ip curl
 USER_TARGET := userspace/x86_64-saeos.json
 USER_BUILD = cargo build --release -Zjson-target-spec \
 	-Zbuild-std=core,alloc -Zbuild-std-features=compiler-builtins-mem \
@@ -207,6 +207,10 @@ check-std-lock:
 # Kernel and userspace code built for the host and tested there
 # (tools/host-tests), plus mkinitramfs, saeos-c-api-core, and mkheaders. `mm-test` is the old name.
 host-test:
+	python3 scripts/test_ssh_probe.py
+	python3 scripts/crypto-extra-vectors.py --check
+	python3 scripts/crypto-vectors.py --check
+	cargo test -p saeos-crypto
 	cargo test -p host-tests
 	cargo test -p mkinitramfs
 	cargo test -p saeos-c-api-core
@@ -227,11 +231,12 @@ kani kani-mapping kani-buddy lean-check verus-check verify:
 # The host tests under Miri, which checks for undefined behaviour the
 # normal tests cannot see.
 miri:
-	cargo miri test -p host-tests
+	cargo miri test -p saeos-crypto --lib
+	cargo miri test -p host-tests -- --skip aead_maximum_records --skip aead_ancillary_deterministic --skip aead_global_storage
 
 # Host tests plus every QEMU test on both boot paths; each run ends with the
 # kernel's own verdict through isa-debug-exit.
-test: host-test miri boot-test iommu-test user-test net-peer-test tcp-test ssh-test rng-test usb-keyboard-test sound-test fb-test virtio-gpu-test fb-multi-test modeset-test badapple-test iso-test mm-guard-test fault-test panic-lock-test
+test: host-test miri crypto-test boot-test iommu-test user-test net-peer-test tcp-test ssh-test rng-test usb-keyboard-test sound-test fb-test virtio-gpu-test fb-multi-test modeset-test badapple-test iso-test mm-guard-test fault-test panic-lock-test
 
 # Each target boots twice: on QEMU's default CPU, and with -cpu max, where
 # SMEP/SMAP exist and the user-memory test checks they are enforced.
@@ -421,6 +426,7 @@ tcp-test: initramfs-test
 	$(call tcp_test,$(UEFI_TEST_IMAGE))
 
 ssh-test: initramfs-test
+	python3 scripts/test_ssh_probe.py
 	cargo build -p $(KERNEL) --target $(BIOS_TARGET) --features $(BIOS_TEST_FEATURES),user-test,e1000
 	INITRAMFS=$(INITRAMFS_TEST_IMAGE) python3 ./scripts/ssh-test.py $(BIOS_TEST_IMAGE)
 	cargo build -p $(KERNEL) --target $(UEFI_TARGET) --features $(UEFI_TEST_FEATURES),user-test,e1000
@@ -970,3 +976,49 @@ gpu-topology-test: initramfs-test
 	QEMU_TEST_SCREENDUMPS="$$(printf '%s\n' 'usertest: gpu topology resized|$(abspath target/topology-resized.ppm)|saeos-gpu-a|0' 'usertest: gpu topology resized|$(abspath target/topology-connected.ppm)|saeos-gpu-a|1')" \
 	QEMU_TEST_POSTCHECK='./scripts/check-screen.py solid target/topology-resized.ppm 1152x864 663399 && ./scripts/check-screen.py solid target/topology-connected.ppm 1024x768 408080' \
 	INITRAMFS=$(INITRAMFS_TEST_IMAGE) dbus-run-session -- ./scripts/run-qemu-test.sh $(BIOS_TEST_IMAGE) -m 2G -vga std -nic none $(MULTI_GPU_A_DEVICE),max_outputs=2
+
+.PHONY: crypto-test
+# Crypto sockets are local and must work with the IPv4 stack compiled out.
+crypto-test: initramfs-test
+	cargo build -p $(KERNEL) --target $(BIOS_TARGET) --features $(BIOS_TEST_FEATURES),user-test,crypto-user-api
+	CMDLINE='init=/test/bin/usertest -- crypto' QEMU_TEST_TIMEOUT=90 QEMU_TEST_EXPECT='usertest: crypto PASS' $(USER_TEST_RUN) $(BIOS_TEST_IMAGE) -m 2G -smp 4 -cpu max -nic none
+	INITRAMFS=$(INITRAMFS_TEST_IMAGE) python3 ./scripts/crypto-init-test.py $(BIOS_TEST_IMAGE)
+	cargo build -p $(KERNEL) --target $(UEFI_TARGET) --features $(UEFI_TEST_FEATURES),user-test,crypto-user-api
+	CMDLINE='init=/test/bin/usertest -- crypto' QEMU_TEST_TIMEOUT=90 QEMU_TEST_EXPECT='usertest: crypto PASS' $(USER_TEST_RUN) $(UEFI_TEST_IMAGE) -m 2G -smp 4 -cpu max -nic none
+	INITRAMFS=$(INITRAMFS_TEST_IMAGE) python3 ./scripts/crypto-init-test.py $(UEFI_TEST_IMAGE)
+	cargo build -p $(KERNEL) --target $(BIOS_TARGET) --features $(BIOS_TEST_FEATURES),user-test
+	CMDLINE='init=/test/bin/usertest -- crypto off' QEMU_TEST_TIMEOUT=45 QEMU_TEST_EXPECT='usertest: crypto disabled PASS' $(USER_TEST_RUN) $(BIOS_TEST_IMAGE) -m 2G -nic none
+	cargo build -p $(KERNEL) --target $(UEFI_TARGET) --features $(UEFI_TEST_FEATURES),user-test
+	CMDLINE='init=/test/bin/usertest -- crypto off' QEMU_TEST_TIMEOUT=45 QEMU_TEST_EXPECT='usertest: crypto disabled PASS' $(USER_TEST_RUN) $(UEFI_TEST_IMAGE) -m 2G -nic none
+
+.PHONY: crypto-host-test crypto-fuzz crypto-miri
+crypto-host-test:
+	python3 scripts/crypto-extra-vectors.py --check
+	python3 scripts/crypto-vectors.py --check
+	cargo test -p saeos-crypto
+	cargo test -p host-tests crypto_tests
+	cargo test -p host-tests aead_tests
+	cargo test -p host-tests crypto::policy::tests
+	cargo test -p host-tests sysctl_parse
+
+# Bounded deterministic campaigns over production parsers and session transitions.
+crypto-fuzz:
+	cargo test -p host-tests aead_ancillary_deterministic_fuzz_and_operation_sequences
+	cargo test -p host-tests deterministic_ -- --nocapture
+
+.PHONY: crypto-linux-abi
+crypto-linux-abi:
+	python3 scripts/crypto-linux-abi.py
+
+# Large-buffer and long seeded campaigns run natively; interpret fault/ownership tests.
+crypto-miri: aead-miri
+	cargo miri test -p host-tests crypto_tests:: -- --skip resource_boundaries --skip deterministic_ --skip concurrent_sessions --skip concurrent_descriptor --skip maximum_request
+	cargo miri test -p host-tests sysctl_parse
+
+# AEAD ownership and no-plaintext-on-error paths under the interpreter.
+.PHONY: aead-miri
+aead-miri:
+	cargo miri test -p saeos-crypto --lib
+	cargo miri test -p saeos-crypto --test coverage secret_drop_wipes_owned_storage
+	cargo miri test -p host-tests aead_syscall_all_receive_copy_faults_preserve_cached_output
+	cargo miri test -p host-tests aead_authentication_failure_never_invokes_output_and_consumes_request

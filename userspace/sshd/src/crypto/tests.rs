@@ -79,7 +79,7 @@ fn chacha_and_poly1305_vectors() {
 
 #[test]
 fn packet_authentication_precedes_decryption() {
-    let key = PacketKey::new(Secret(core::array::from_fn(|i| i as u8)));
+    let key = PacketKey::new(Secret::new(core::array::from_fn(|i| i as u8)));
     let mut packet = *b"\x00\x00\x00\x08abcdefgh";
     let original = packet;
     let tag: [u8; TAG_SIZE] = key.seal(3, &mut packet);

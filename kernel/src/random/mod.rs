@@ -2,7 +2,6 @@
 //! locks and no device operation runs while the generator lock is held.
 
 mod drbg;
-mod sha256;
 #[cfg(all(test, host_model))]
 mod tests;
 
@@ -17,23 +16,10 @@ const SOFT_NS: u64 = 60_000_000_000;
 const HARD_BYTES: usize = 64 * 1024 * 1024;
 const HARD_CALLS: u32 = 1 << 20;
 
-/// Volatile writes preserve the wipe when the compiler can see the end of
-/// a buffer's lifetime. This operates on owned byte and word buffers.
-pub(crate) fn wipe<T: Copy + Default>(buffer: &mut [T]) {
-    for slot in buffer {
-        // The mutable slice owns every aligned element being overwritten.
-        unsafe { core::ptr::write_volatile(slot, T::default()) };
-    }
-    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
-}
+pub(crate) use saeos_crypto::wipe;
 
-struct Secret<const N: usize>([u8; N]);
-
-impl<const N: usize> Drop for Secret<N> {
-    fn drop(&mut self) {
-        wipe(&mut self.0);
-    }
-}
+#[cfg(not(host_model))]
+use saeos_crypto::Secret;
 
 struct Generator {
     state: Option<Drbg>,
@@ -130,8 +116,8 @@ mod runtime {
             let Some(word) = (0..10).find_map(|_| cpu::rdrand64()) else {
                 return false;
             };
-            let word = Secret(word.to_le_bytes());
-            chunk.copy_from_slice(&word.0[..chunk.len()]);
+            let word = Secret::new(word.to_le_bytes());
+            chunk.copy_from_slice(&word.as_bytes()[..chunk.len()]);
             true
         })
     }
@@ -164,9 +150,9 @@ mod runtime {
         let available = cpu_available || virtio_available();
         GENERATOR.lock().available = available;
         if cpu_available {
-            let mut seed = Secret([0; INITIAL]);
-            if cpu_fill(&mut seed.0) {
-                GENERATOR.lock().provide(&seed.0, now());
+            let mut seed = Secret::new([0; INITIAL]);
+            if cpu_fill(seed.as_mut_bytes()) {
+                GENERATOR.lock().provide(seed.as_bytes(), now());
             }
         }
         if available {
@@ -176,7 +162,7 @@ mod runtime {
 
     fn worker() -> ! {
         let cpu_available = cpu::has_rdrand();
-        let mut seed = Secret([0; INITIAL]);
+        let mut seed = Secret::new([0; INITIAL]);
         let mut filled = 0;
         let mut collecting_virtio = false;
         loop {
@@ -185,22 +171,22 @@ mod runtime {
                 crate::scheduler::sleep_ms(100);
                 continue;
             }
-            if !collecting_virtio && cpu_available && cpu_fill(&mut seed.0[..needed]) {
-                GENERATOR.lock().provide(&seed.0[..needed], now());
-                wipe(&mut seed.0);
+            if !collecting_virtio && cpu_available && cpu_fill(&mut seed.as_mut_bytes()[..needed]) {
+                GENERATOR.lock().provide(&seed.as_bytes()[..needed], now());
+                wipe(seed.as_mut_bytes());
                 continue;
             }
             collecting_virtio = virtio_available();
-            filled += virtio_poll(&mut seed.0[filled..needed]);
+            filled += virtio_poll(&mut seed.as_mut_bytes()[filled..needed]);
             if filled == needed {
-                GENERATOR.lock().provide(&seed.0[..needed], now());
-                wipe(&mut seed.0);
+                GENERATOR.lock().provide(&seed.as_bytes()[..needed], now());
+                wipe(seed.as_mut_bytes());
                 filled = 0;
                 collecting_virtio = false;
             }
             if !virtio_available() {
                 GENERATOR.lock().available = cpu_available;
-                wipe(&mut seed.0);
+                wipe(seed.as_mut_bytes());
                 filled = 0;
                 collecting_virtio = false;
             }
@@ -219,14 +205,14 @@ mod runtime {
 
     #[cfg(feature = "net")]
     pub fn word() -> FsResult<u64> {
-        let mut bytes = Secret([0; 8]);
+        let mut bytes = Secret::new([0; 8]);
         let mut generator = GENERATOR.lock();
         // A kernel word is all-or-error, including at the reseed boundary.
-        if super::HARD_BYTES - generator.bytes < bytes.0.len() {
+        if super::HARD_BYTES - generator.bytes < bytes.as_bytes().len() {
             return Err(generator.unavailable());
         }
-        generator.fill(&mut bytes.0)?;
-        Ok(u64::from_le_bytes(bytes.0))
+        generator.fill(bytes.as_mut_bytes())?;
+        Ok(u64::from_le_bytes(*bytes.as_bytes()))
     }
 }
 

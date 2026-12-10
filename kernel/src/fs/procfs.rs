@@ -1,172 +1,207 @@
-//! `/proc`: read-only files whose contents are generated on every read,
-//! like Linux's procfs. `cmdline` and `mounts` are registered by the kernel
-//! (`fs::init`); the filesystem itself only knows names and generators.
-//!
-//! Each read regenerates the whole file and serves the requested offset,
-//! so a reader that reads in small pieces sees one consistent snapshot only
-//! if the contents do not change in between, as on Linux for small files.
-//! `stat` reports size 0, also as on Linux.
-
+//! Registered proc entries. Existing files remain generated on each read;
+//! controls and discovery files capture a consistent snapshot per open.
+use super::credentials::{Credentials, Permissions};
 use super::errno::{Errno, FsResult};
+use super::file::OpenFlags;
 use super::inode::{DirEntry, FileSystem, Inode, InodeKind, Stat, new_fs_id};
-use alloc::string::ToString;
-use alloc::sync::Arc;
-use alloc::vec::Vec;
+use alloc::{string::ToString, sync::Arc, vec::Vec};
 use core::any::Any;
 
-/// Produces a file's current contents.
 pub type Generator = Arc<dyn Fn() -> Vec<u8> + Send + Sync>;
+pub type Setter = Arc<dyn Fn(&[u8]) -> FsResult<()> + Send + Sync>;
 
-struct ProcFile {
-    ino: u64,
-    fs_id: u64,
-    generate: Generator,
+pub enum Entry {
+    File(Generator),
+    Snapshot(Generator),
+    Setting { read: Generator, write: Setter },
+    Directory(Vec<(&'static str, Entry)>),
 }
 
+struct ProcFile {
+    stat: Stat,
+    generate: Generator,
+    setter: Option<Setter>,
+    snapshot_on_open: bool,
+    snapshot: Option<Vec<u8>>,
+}
 impl Inode for ProcFile {
     fn stat(&self) -> Stat {
-        Stat {
-            ino: self.ino,
-            fs_id: self.fs_id,
-            kind: InodeKind::File,
-            size: 0,
-            nlink: 1,
-            mtime_ns: 0,
-            permissions: crate::fs::credentials::Permissions::root(0o444),
-        }
+        self.stat
     }
-
-    fn kind(&self) -> InodeKind {
-        InodeKind::File
-    }
-
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> FsResult<usize> {
-        let contents = (self.generate)();
-        let Ok(start) = usize::try_from(offset) else {
-            return Ok(0);
+        let generated;
+        let contents = if let Some(snapshot) = &self.snapshot {
+            snapshot
+        } else {
+            generated = (self.generate)();
+            &generated
         };
-        let Some(rest) = contents.get(start..) else {
+        let Some(rest) = usize::try_from(offset)
+            .ok()
+            .and_then(|start| contents.get(start..))
+        else {
             return Ok(0);
         };
         let count = rest.len().min(buf.len());
         buf[..count].copy_from_slice(&rest[..count]);
         Ok(count)
     }
-
-    fn write_at(&self, _offset: u64, _buf: &[u8]) -> FsResult<usize> {
+    fn write_at(&self, _: u64, _: &[u8]) -> FsResult<usize> {
         Err(Errno::EROFS)
     }
-
-    fn truncate(&self, _size: u64) -> FsResult<()> {
-        Err(Errno::EROFS)
+    fn write_at_as(&self, offset: u64, buf: &[u8], credentials: &Credentials) -> FsResult<usize> {
+        let setter = self.setter.as_ref().ok_or(Errno::EROFS)?;
+        if credentials.uid != 0 {
+            return Err(Errno::EPERM);
+        }
+        if offset != 0 {
+            return Err(Errno::EINVAL);
+        }
+        if buf.len() > 4096 {
+            return Err(Errno::E2BIG);
+        }
+        if !buf.is_empty() {
+            setter(buf)?;
+        }
+        Ok(buf.len())
     }
-
+    fn truncate(&self, size: u64) -> FsResult<()> {
+        if self.setter.is_some() && size == 0 {
+            Ok(())
+        } else {
+            Err(Errno::EROFS)
+        }
+    }
+    fn open(&self, flags: OpenFlags, _: &Credentials) -> FsResult<Option<Arc<dyn Inode>>> {
+        if self.setter.is_some() && flags.contains(OpenFlags::APPEND) {
+            return Err(Errno::EINVAL);
+        }
+        if !self.snapshot_on_open {
+            return Ok(None);
+        }
+        Ok(Some(Arc::new(Self {
+            stat: self.stat,
+            generate: self.generate.clone(),
+            setter: self.setter.clone(),
+            snapshot_on_open: false,
+            snapshot: Some((self.generate)()),
+        })))
+    }
     fn as_any(&self) -> &dyn Any {
         self
     }
 }
-
 struct ProcDirectory {
-    fs_id: u64,
-    files: Vec<(&'static str, Arc<ProcFile>)>,
+    stat: Stat,
+    files: Vec<(&'static str, Arc<dyn Inode>)>,
 }
-
 impl Inode for ProcDirectory {
     fn stat(&self) -> Stat {
-        Stat {
-            ino: 1,
-            fs_id: self.fs_id,
-            kind: InodeKind::Directory,
-            size: 0,
-            nlink: 2,
-            mtime_ns: 0,
-            permissions: crate::fs::credentials::Permissions::root(0o755),
-        }
+        self.stat
     }
-
-    fn kind(&self) -> InodeKind {
-        InodeKind::Directory
-    }
-
     fn lookup(&self, name: &str) -> FsResult<Arc<dyn Inode>> {
         self.files
             .iter()
-            .find(|(file_name, _)| *file_name == name)
-            .map(|(_, file)| file.clone() as Arc<dyn Inode>)
+            .find(|(n, _)| *n == name)
+            .map(|(_, f)| f.clone())
             .ok_or(Errno::ENOENT)
     }
-
-    fn create(
-        &self,
-        _name: &str,
-        _kind: InodeKind,
-        _permissions: super::credentials::Permissions,
-    ) -> FsResult<Arc<dyn Inode>> {
+    fn create(&self, _: &str, _: InodeKind, _: Permissions) -> FsResult<Arc<dyn Inode>> {
         Err(Errno::EROFS)
     }
-
-    fn unlink(&self, _name: &str) -> FsResult<()> {
+    fn unlink(&self, _: &str) -> FsResult<()> {
         Err(Errno::EROFS)
     }
-
-    fn rmdir(&self, _name: &str) -> FsResult<()> {
+    fn rmdir(&self, _: &str) -> FsResult<()> {
         Err(Errno::EROFS)
     }
-
-    fn rename(&self, _old: &str, _new_dir: &Arc<dyn Inode>, _new: &str) -> FsResult<()> {
+    fn rename(&self, _: &str, _: &Arc<dyn Inode>, _: &str) -> FsResult<()> {
         Err(Errno::EROFS)
     }
-
     fn entries(&self) -> FsResult<Vec<DirEntry>> {
         Ok(self
             .files
             .iter()
             .map(|(name, file)| DirEntry {
                 name: name.to_string(),
-                ino: file.ino,
-                kind: InodeKind::File,
+                ino: file.stat().ino,
+                kind: file.kind(),
             })
             .collect())
     }
-
     fn as_any(&self) -> &dyn Any {
         self
     }
 }
-
 pub struct ProcFs {
-    root: Arc<ProcDirectory>,
+    root: Arc<dyn Inode>,
 }
-
 impl ProcFs {
-    /// A procfs with the given files, listed in this order.
     pub fn new(files: Vec<(&'static str, Generator)>) -> Arc<Self> {
-        let fs_id = new_fs_id();
-        let files = files
-            .into_iter()
-            .zip(2u64..)
-            .map(|((name, generate), ino)| {
-                (
-                    name,
-                    Arc::new(ProcFile {
-                        ino,
-                        fs_id,
-                        generate,
-                    }),
-                )
+        Self::with_entries(
+            files
+                .into_iter()
+                .map(|(name, read)| (name, Entry::File(read)))
+                .collect(),
+        )
+    }
+    pub fn with_entries(entries: Vec<(&'static str, Entry)>) -> Arc<Self> {
+        fn node(entry: Entry, fs_id: u64, next: &mut u64) -> Arc<dyn Inode> {
+            let ino = *next;
+            *next += 1;
+            let directory = matches!(&entry, Entry::Directory(_));
+            let writable = matches!(&entry, Entry::Setting { .. });
+            let stat = Stat {
+                ino,
+                fs_id,
+                kind: if directory {
+                    InodeKind::Directory
+                } else {
+                    InodeKind::File
+                },
+                size: 0,
+                nlink: if directory { 2 } else { 1 },
+                mtime_ns: 0,
+                permissions: Permissions::root(if directory {
+                    0o755
+                } else if writable {
+                    0o644
+                } else {
+                    0o444
+                }),
+            };
+            if let Entry::Directory(children) = entry {
+                return Arc::new(ProcDirectory {
+                    stat,
+                    files: children
+                        .into_iter()
+                        .map(|(n, e)| (n, node(e, fs_id, next)))
+                        .collect(),
+                });
+            }
+            let (generate, setter, snapshot_on_open) = match entry {
+                Entry::File(read) => (read, None, false),
+                Entry::Snapshot(read) => (read, None, true),
+                Entry::Setting { read, write } => (read, Some(write), true),
+                _ => unreachable!(),
+            };
+            Arc::new(ProcFile {
+                stat,
+                generate,
+                setter,
+                snapshot_on_open,
+                snapshot: None,
             })
-            .collect();
+        }
         Arc::new(Self {
-            root: Arc::new(ProcDirectory { fs_id, files }),
+            root: node(Entry::Directory(entries), new_fs_id(), &mut 1),
         })
     }
 }
-
 impl FileSystem for ProcFs {
     fn root(&self) -> Arc<dyn Inode> {
         self.root.clone()
     }
-
     fn name(&self) -> &'static str {
         "proc"
     }
