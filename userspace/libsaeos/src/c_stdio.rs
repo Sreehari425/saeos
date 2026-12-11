@@ -6,9 +6,10 @@ use crate::c::{c_bytes, close, free, malloc, open_mode, read, write};
 use crate::c_fs::lseek;
 use crate::c_types::{_IOFBF, _IOLBF, _IONBF, BUFSIZ, EOF, off_t};
 use crate::errno::{Errno, errno, set_errno};
-use crate::sync::Mutex;
+use crate::sync::{Mutex, MutexGuard, RawMutex};
 use alloc::vec::Vec;
 use core::ffi::{c_char, c_int, c_long, c_void};
+use core::sync::atomic::{AtomicU32, Ordering};
 use core::{ptr, slice};
 use saeos_c_api_macros::c_api;
 
@@ -26,6 +27,7 @@ enum Direction {
 
 struct Buffer {
     fd: c_int,
+    child: c_int,
     readable: bool,
     writable: bool,
     eof: bool,
@@ -45,6 +47,7 @@ impl Buffer {
     const fn new(fd: c_int, readable: bool, writable: bool, mode: c_int) -> Self {
         Self {
             fd,
+            child: 0,
             readable,
             writable,
             eof: false,
@@ -240,11 +243,77 @@ impl Buffer {
 }
 
 #[c_api(header = "stdio.h", name = "FILE", opaque, struct_tag = "__saeos_file")]
-pub struct File(Mutex<Buffer>);
+pub struct File {
+    buffer: Mutex<Buffer>,
+    gate: RawMutex,
+    owner: AtomicU32,
+    depth: AtomicU32,
+}
 
-static STDIN: File = File(Mutex::new(Buffer::new(0, true, false, FULL)));
-static STDOUT: File = File(Mutex::new(Buffer::new(1, false, true, LINE)));
-static STDERR: File = File(Mutex::new(Buffer::new(2, false, true, NONE)));
+impl File {
+    const fn new(buffer: Buffer) -> Self {
+        Self {
+            buffer: Mutex::new(buffer),
+            gate: RawMutex::new(),
+            owner: AtomicU32::new(0),
+            depth: AtomicU32::new(0),
+        }
+    }
+
+    fn acquire(&self) {
+        let tid = crate::raw::gettid() as u32;
+        if self.owner.load(Ordering::Relaxed) != tid {
+            self.gate.lock();
+            self.owner.store(tid, Ordering::Relaxed);
+        }
+        self.depth.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn release(&self) {
+        if self.depth.fetch_sub(1, Ordering::Relaxed) == 1 {
+            self.owner.store(0, Ordering::Relaxed);
+            self.gate.unlock();
+        }
+    }
+
+    fn lock(&self) -> StreamGuard<'_> {
+        self.acquire();
+        StreamGuard {
+            buffer: Some(self.buffer.lock()),
+            file: self,
+        }
+    }
+}
+
+struct StreamGuard<'a> {
+    buffer: Option<MutexGuard<'a, Buffer>>,
+    file: &'a File,
+}
+
+impl core::ops::Deref for StreamGuard<'_> {
+    type Target = Buffer;
+
+    fn deref(&self) -> &Buffer {
+        self.buffer.as_deref().unwrap()
+    }
+}
+
+impl core::ops::DerefMut for StreamGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Buffer {
+        self.buffer.as_deref_mut().unwrap()
+    }
+}
+
+impl Drop for StreamGuard<'_> {
+    fn drop(&mut self) {
+        drop(self.buffer.take());
+        self.file.release();
+    }
+}
+
+static STDIN: File = File::new(Buffer::new(0, true, false, FULL));
+static STDOUT: File = File::new(Buffer::new(1, false, true, LINE));
+static STDERR: File = File::new(Buffer::new(2, false, true, NONE));
 
 #[c_api(header = "stdio.h")]
 pub static mut stdin: *mut File = (&raw const STDIN).cast_mut();
@@ -284,12 +353,12 @@ fn new_stream(fd: c_int, flags: c_int) -> *mut File {
     let pointer = malloc(size_of::<File>()).cast::<File>();
     if !pointer.is_null() {
         unsafe {
-            pointer.write(File(Mutex::new(Buffer::new(
+            pointer.write(File::new(Buffer::new(
                 fd,
                 flags & 3 != 1,
                 flags & 3 != 0,
                 FULL,
-            ))));
+            )));
         }
         list.push(pointer.addr());
         // The registry reconstructs a raw pointer when flushing at exit.
@@ -338,7 +407,7 @@ pub unsafe extern "C" fn fdopen(fd: c_int, mode: *const c_char) -> *mut File {
 #[c_api(header = "stdio.h")]
 pub unsafe extern "C" fn fflush(stream: *mut File) -> c_int {
     if !stream.is_null() {
-        return if unsafe { &*stream }.0.lock().flush() {
+        return if unsafe { &*stream }.lock().flush() {
             0
         } else {
             EOF
@@ -351,7 +420,7 @@ pub unsafe extern "C" fn fflush(stream: *mut File) -> c_int {
             .iter()
             .map(|&address| unsafe { &*ptr::with_exposed_provenance::<File>(address) }),
     ) {
-        let mut buffer = pointer.0.lock();
+        let mut buffer = pointer.buffer.lock();
         if buffer.direction == Direction::Write {
             ok &= buffer.flush();
         }
@@ -361,8 +430,8 @@ pub unsafe extern "C" fn fflush(stream: *mut File) -> c_int {
 
 #[c_api(header = "stdio.h")]
 pub unsafe extern "C" fn fclose(stream: *mut File) -> c_int {
+    let mut buffer = unsafe { &*stream }.lock();
     let mut streams = STREAMS.lock();
-    let mut buffer = unsafe { &*stream }.0.lock();
     let flushed = buffer.direction != Direction::Write || buffer.flush();
     let saved_error = errno();
     let closed = close(buffer.fd) == 0;
@@ -380,22 +449,22 @@ pub unsafe extern "C" fn fclose(stream: *mut File) -> c_int {
 
 #[c_api(header = "stdio.h")]
 pub unsafe extern "C" fn fileno(stream: *mut File) -> c_int {
-    unsafe { &*stream }.0.lock().fd
+    unsafe { &*stream }.lock().fd
 }
 
 #[c_api(header = "stdio.h")]
 pub unsafe extern "C" fn feof(stream: *mut File) -> c_int {
-    unsafe { &*stream }.0.lock().eof.into()
+    unsafe { &*stream }.lock().eof.into()
 }
 
 #[c_api(header = "stdio.h")]
 pub unsafe extern "C" fn ferror(stream: *mut File) -> c_int {
-    unsafe { &*stream }.0.lock().error.into()
+    unsafe { &*stream }.lock().error.into()
 }
 
 #[c_api(header = "stdio.h")]
 pub unsafe extern "C" fn clearerr(stream: *mut File) {
-    let mut buffer = unsafe { &*stream }.0.lock();
+    let mut buffer = unsafe { &*stream }.lock();
     buffer.eof = false;
     buffer.error = false;
 }
@@ -411,14 +480,14 @@ pub unsafe extern "C" fn fread(
         .checked_mul(count)
         .filter(|&length| length <= isize::MAX as usize)
     else {
-        unsafe { &*stream }.0.lock().error = true;
+        unsafe { &*stream }.lock().error = true;
         set_errno(Errno::EINVAL);
         return 0;
     };
     if bytes == 0 {
         return 0;
     }
-    let mut buffer = unsafe { &*stream }.0.lock();
+    let mut buffer = unsafe { &*stream }.lock();
     // C input buffers may be uninitialized. Read through initialized chunks.
     let mut chunk = [0; BUFFER_SIZE];
     let mut filled = 0;
@@ -445,7 +514,7 @@ pub unsafe extern "C" fn fwrite(
         .checked_mul(count)
         .filter(|&length| length <= isize::MAX as usize)
     else {
-        unsafe { &*stream }.0.lock().error = true;
+        unsafe { &*stream }.lock().error = true;
         set_errno(Errno::EINVAL);
         return 0;
     };
@@ -453,7 +522,6 @@ pub unsafe extern "C" fn fwrite(
         return 0;
     }
     unsafe { &*stream }
-        .0
         .lock()
         .write(unsafe { slice::from_raw_parts(input.cast(), bytes) })
         / size
@@ -461,7 +529,7 @@ pub unsafe extern "C" fn fwrite(
 
 #[c_api(header = "stdio.h")]
 pub unsafe extern "C" fn fseeko(stream: *mut File, offset: off_t, whence: c_int) -> c_int {
-    let mut buffer = unsafe { &*stream }.0.lock();
+    let mut buffer = unsafe { &*stream }.lock();
     if !buffer.flush() || lseek(buffer.fd, offset, whence) < 0 {
         return -1;
     }
@@ -476,7 +544,7 @@ pub unsafe extern "C" fn fseek(stream: *mut File, offset: c_long, whence: c_int)
 
 #[c_api(header = "stdio.h")]
 pub unsafe extern "C" fn ftello(stream: *mut File) -> off_t {
-    unsafe { &*stream }.0.lock().tell()
+    unsafe { &*stream }.lock().tell()
 }
 
 #[c_api(header = "stdio.h")]
@@ -493,7 +561,7 @@ pub unsafe extern "C" fn rewind(stream: *mut File) {
 #[c_api(header = "stdio.h")]
 pub unsafe extern "C" fn fgetc(stream: *mut File) -> c_int {
     let mut byte = [0];
-    if unsafe { &*stream }.0.lock().read(&mut byte) == 1 {
+    if unsafe { &*stream }.lock().read(&mut byte) == 1 {
         byte[0].into()
     } else {
         EOF
@@ -512,7 +580,7 @@ pub extern "C" fn getchar() -> c_int {
 
 #[c_api(header = "stdio.h")]
 pub unsafe extern "C" fn ungetc(byte: c_int, stream: *mut File) -> c_int {
-    let mut buffer = unsafe { &*stream }.0.lock();
+    let mut buffer = unsafe { &*stream }.lock();
     if byte == EOF || buffer.pushed.is_some() || !buffer.change_direction(Direction::Read) {
         return EOF;
     }
@@ -526,7 +594,7 @@ pub unsafe extern "C" fn fgets(output: *mut c_char, size: c_int, stream: *mut Fi
     if size <= 0 {
         return ptr::null_mut();
     }
-    let mut buffer = unsafe { &*stream }.0.lock();
+    let mut buffer = unsafe { &*stream }.lock();
     let mut count = 0;
     for index in 0..size as usize - 1 {
         let mut byte = [0];
@@ -548,7 +616,7 @@ pub unsafe extern "C" fn fgets(output: *mut c_char, size: c_int, stream: *mut Fi
 
 #[c_api(header = "stdio.h")]
 pub unsafe extern "C" fn fputc(byte: c_int, stream: *mut File) -> c_int {
-    if unsafe { &*stream }.0.lock().write(&[byte as u8]) == 1 {
+    if unsafe { &*stream }.lock().write(&[byte as u8]) == 1 {
         c_int::from(byte as u8)
     } else {
         EOF
@@ -568,7 +636,7 @@ pub extern "C" fn putchar(byte: c_int) -> c_int {
 #[c_api(header = "stdio.h")]
 pub unsafe extern "C" fn fputs(string: *const c_char, stream: *mut File) -> c_int {
     let bytes = unsafe { c_bytes(string) };
-    if unsafe { &*stream }.0.lock().write(bytes) == bytes.len() {
+    if unsafe { &*stream }.lock().write(bytes) == bytes.len() {
         0
     } else {
         EOF
@@ -576,7 +644,7 @@ pub unsafe extern "C" fn fputs(string: *const c_char, stream: *mut File) -> c_in
 }
 
 pub(crate) unsafe fn puts(string: *const c_char) -> c_int {
-    let mut buffer = unsafe { &*stdout }.0.lock();
+    let mut buffer = unsafe { &*stdout }.lock();
     let bytes = unsafe { c_bytes(string) };
     if buffer.write(bytes) == bytes.len() && buffer.write(b"\n") == 1 {
         0
@@ -596,7 +664,7 @@ pub unsafe extern "C" fn setvbuf(
         set_errno(Errno::EINVAL);
         return EOF;
     }
-    let mut buffer = unsafe { &*stream }.0.lock();
+    let mut buffer = unsafe { &*stream }.lock();
     if !buffer.flush() {
         return EOF;
     }
@@ -617,7 +685,7 @@ pub unsafe extern "C" fn setbuf(stream: *mut File, storage: *mut c_char) {
 }
 
 pub(crate) unsafe fn write_formatted(stream: *mut File, output: &[u8]) -> bool {
-    unsafe { &*stream }.0.lock().write(output) == output.len()
+    unsafe { &*stream }.lock().write(output) == output.len()
 }
 
 #[c_api(header = "stdio.h")]
@@ -652,4 +720,158 @@ pub extern "C" fn tmpfile() -> *mut File {
         close(fd);
     }
     file
+}
+
+#[c_api(header = "stdio.h")]
+pub unsafe extern "C" fn flockfile(stream: *mut File) {
+    unsafe { &*stream }.acquire();
+}
+
+#[c_api(header = "stdio.h")]
+pub unsafe extern "C" fn funlockfile(stream: *mut File) {
+    unsafe { &*stream }.release();
+}
+
+#[c_api(header = "stdio.h")]
+pub unsafe extern "C" fn getc_unlocked(stream: *mut File) -> c_int {
+    // The caller owns the stream lock or guarantees exclusive access.
+    let mut byte = [0];
+    if unsafe { &*stream }.buffer.lock().read(&mut byte) == 0 {
+        EOF
+    } else {
+        byte[0].into()
+    }
+}
+
+#[c_api(header = "stdio.h")]
+pub unsafe extern "C" fn freopen(
+    path: *const c_char,
+    mode: *const c_char,
+    stream: *mut File,
+) -> *mut File {
+    let Some(flags) = mode_flags(unsafe { c_bytes(mode) }) else {
+        set_errno(Errno::EINVAL);
+        return ptr::null_mut();
+    };
+    if path.is_null() {
+        set_errno(Errno::ENOTSUP);
+        return ptr::null_mut();
+    }
+    let mut buffer = unsafe { &*stream }.lock();
+    if buffer.direction == Direction::Write {
+        let _ = buffer.flush();
+    }
+    let previous = buffer.fd;
+    let next = unsafe { open_mode(path, flags, 0o666) };
+    let saved = errno();
+    if next < 0 {
+        if previous >= 0 {
+            close(previous);
+        }
+        buffer.fd = -1;
+        set_errno(saved);
+        return ptr::null_mut();
+    }
+    let fd = if previous >= 0 && next != previous {
+        let result = crate::c_process::dup2(next, previous);
+        let saved = errno();
+        close(next);
+        if result < 0 {
+            close(previous);
+            buffer.fd = -1;
+            set_errno(saved);
+            return ptr::null_mut();
+        }
+        if flags & crate::c_types::O_CLOEXEC != 0 {
+            unsafe { crate::c_process::fcntl(result, crate::c_types::F_SETFD, 1 as c_int) };
+        }
+        result
+    } else {
+        next
+    };
+    let buffering = buffer.mode;
+    *buffer = Buffer::new(fd, flags & 3 != 1, flags & 3 != 0, buffering);
+    stream
+}
+
+#[c_api(header = "stdio.h")]
+pub unsafe extern "C" fn popen(command: *const c_char, mode: *const c_char) -> *mut File {
+    use crate::c_process::{dup2, fork, run_shell, wait_for_command};
+    use crate::raw::{nr, syscall3};
+    let reading = match unsafe { c_bytes(mode) } {
+        b"r" => true,
+        b"w" => false,
+        _ => {
+            set_errno(Errno::EINVAL);
+            return ptr::null_mut();
+        }
+    };
+    let mut ends = [0; 2];
+    let result = unsafe {
+        syscall3(
+            nr::PIPE2,
+            ends.as_mut_ptr() as u64,
+            crate::c_types::O_CLOEXEC as u64,
+            0,
+        )
+    };
+    if crate::c::c_result(result) < 0 {
+        return ptr::null_mut();
+    }
+    let [read, write] = ends;
+    let (parent, child, standard, flags) = if reading {
+        (read, write, 1, 0)
+    } else {
+        (write, read, 0, 1)
+    };
+    let pid = fork();
+    if pid == 0 {
+        close(parent);
+        if child == standard {
+            if unsafe { crate::c_process::fcntl(child, crate::c_types::F_SETFD, 0 as c_int) } < 0 {
+                crate::c::_exit(127);
+            }
+        } else {
+            if dup2(child, standard) < 0 {
+                crate::c::_exit(127);
+            }
+            close(child);
+        }
+        unsafe { run_shell(command) };
+    }
+    let saved = errno();
+    close(child);
+    if pid < 0 {
+        close(parent);
+        set_errno(saved);
+        return ptr::null_mut();
+    }
+    let stream = new_stream(parent, flags);
+    if stream.is_null() {
+        let saved = errno();
+        close(parent);
+        crate::c_process::kill(pid, 9);
+        wait_for_command(pid);
+        set_errno(saved);
+    } else {
+        unsafe { &*stream }.lock().child = pid;
+    }
+    stream
+}
+
+#[c_api(header = "stdio.h")]
+pub unsafe extern "C" fn pclose(stream: *mut File) -> c_int {
+    let pid = unsafe { &*stream }.lock().child;
+    if pid <= 0 {
+        set_errno(Errno::EINVAL);
+        return -1;
+    }
+    let closed = unsafe { fclose(stream) };
+    let saved = errno();
+    let status = crate::c_process::wait_for_command(pid);
+    if closed != 0 {
+        set_errno(saved);
+        return -1;
+    }
+    status
 }

@@ -25,6 +25,11 @@ pub mod c;
 #[cfg(feature = "c-runtime")]
 mod c_fs;
 #[cfg(feature = "c-runtime")]
+mod c_extra;
+mod c_jump;
+#[cfg(feature = "c-runtime")]
+mod c_math;
+#[cfg(feature = "c-runtime")]
 mod c_net;
 #[cfg(feature = "c-runtime")]
 mod c_printf;
@@ -37,6 +42,8 @@ mod c_std;
 #[cfg(feature = "c-runtime")]
 mod c_stdio;
 pub mod c_types;
+#[cfg(feature = "c-runtime")]
+mod c_wide;
 pub mod descriptor;
 pub mod display;
 pub mod env;

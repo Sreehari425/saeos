@@ -1,0 +1,350 @@
+//! Small POSIX/C additions needed by the native LLVM toolchain.
+
+#![allow(clippy::missing_safety_doc)]
+
+use crate::c_process::{Passwd, getpwnam};
+use core::ffi::{c_char, c_int, c_void};
+use core::ptr;
+use core::sync::atomic::{AtomicU32, Ordering};
+use saeos_c_api_macros::c_api;
+
+static RAND_STATE: AtomicU32 = AtomicU32::new(1);
+
+#[c_api(header = "stdlib.h")]
+pub extern "C" fn srand(seed: core::ffi::c_uint) {
+    RAND_STATE.store(seed as u32, Ordering::Relaxed);
+}
+
+#[c_api(header = "stdlib.h")]
+pub extern "C" fn rand() -> c_int {
+    let next = RAND_STATE
+        .load(Ordering::Relaxed)
+        .wrapping_mul(1_103_515_245)
+        .wrapping_add(12345);
+    RAND_STATE.store(next, Ordering::Relaxed);
+    ((next >> 16) & 0x7fff) as c_int
+}
+
+#[c_api(header = "stdlib.h")]
+pub extern "C" fn _Exit(code: c_int) -> ! {
+    crate::raw::exit_now(code)
+}
+
+#[c_api(header = "string.h")]
+pub unsafe extern "C" fn strtok_r(
+    text: *mut c_char,
+    delimiters: *const c_char,
+    save: *mut *mut c_char,
+) -> *mut c_char {
+    let mut cursor = if text.is_null() { unsafe { *save } } else { text };
+    if cursor.is_null() {
+        return ptr::null_mut();
+    }
+    let is_delimiter = |byte: c_char| {
+        let mut index = 0;
+        loop {
+            let candidate = unsafe { *delimiters.add(index) };
+            if candidate == 0 {
+                return false;
+            }
+            if candidate == byte {
+                return true;
+            }
+            index += 1;
+        }
+    };
+    while unsafe { *cursor } != 0 && is_delimiter(unsafe { *cursor }) {
+        cursor = unsafe { cursor.add(1) };
+    }
+    if unsafe { *cursor } == 0 {
+        unsafe { *save = ptr::null_mut() };
+        return ptr::null_mut();
+    }
+    let start = cursor;
+    while unsafe { *cursor } != 0 && !is_delimiter(unsafe { *cursor }) {
+        cursor = unsafe { cursor.add(1) };
+    }
+    if unsafe { *cursor } == 0 {
+        unsafe { *save = ptr::null_mut() };
+    } else {
+        unsafe {
+            *cursor = 0;
+            *save = cursor.add(1);
+        }
+    }
+    start
+}
+
+static STRTOK_SAVE: core::sync::atomic::AtomicPtr<c_char> =
+    core::sync::atomic::AtomicPtr::new(ptr::null_mut());
+
+#[c_api(header = "string.h")]
+pub unsafe extern "C" fn strtok(text: *mut c_char, delimiters: *const c_char) -> *mut c_char {
+    let mut save = STRTOK_SAVE.load(Ordering::Relaxed);
+    let token = unsafe { strtok_r(text, delimiters, &mut save) };
+    STRTOK_SAVE.store(save, Ordering::Relaxed);
+    token
+}
+
+#[c_api(header = "pwd.h")]
+pub unsafe extern "C" fn getpwnam_r(
+    name: *const c_char,
+    record: *mut Passwd,
+    _buffer: *mut c_char,
+    _size: usize,
+    result: *mut *mut Passwd,
+) -> c_int {
+    let found = unsafe { getpwnam(name) };
+    if found.is_null() {
+        unsafe { *result = ptr::null_mut() };
+        return 0;
+    }
+    unsafe {
+        record.write(found.read());
+        *result = record;
+    }
+    0
+}
+
+#[c_api(header = "sys/mman.h")]
+pub unsafe extern "C" fn msync(_address: *mut c_void, _length: usize, _flags: c_int) -> c_int {
+    0
+}
+
+#[c_api(header = "sys/mman.h")]
+pub unsafe extern "C" fn madvise(_address: *mut c_void, _length: usize, _advice: c_int) -> c_int {
+    0
+}
+
+#[c_api(header = "unistd.h")]
+pub extern "C" fn usleep(microseconds: core::ffi::c_uint) -> c_int {
+    let request = crate::c_types::Timespec {
+        tv_sec: i64::from(microseconds / 1_000_000),
+        tv_nsec: i64::from(microseconds % 1_000_000) * 1000,
+    };
+    unsafe { crate::c_fs::nanosleep(&request, ptr::null_mut()) }
+}
+
+#[c_api(header = "unistd.h")]
+pub extern "C" fn fchown(_fd: c_int, _owner: crate::c_types::uid_t, _group: crate::c_types::gid_t) -> c_int {
+    // Ownership changes are accepted but ignored on descriptors.
+    0
+}
+
+#[c_api(header = "pwd.h")]
+pub unsafe extern "C" fn getpwuid_r(
+    uid: crate::c_types::uid_t,
+    record: *mut Passwd,
+    _buffer: *mut c_char,
+    _size: usize,
+    result: *mut *mut Passwd,
+) -> c_int {
+    let found = crate::c_process::getpwuid(uid);
+    if found.is_null() {
+        unsafe { *result = ptr::null_mut() };
+        return 0;
+    }
+    unsafe {
+        record.write(found.read());
+        *result = record;
+    }
+    0
+}
+
+#[c_api(header = "sys/utsname.h")]
+pub unsafe extern "C" fn uname(info: *mut c_void) -> c_int {
+    const FIELD: usize = 65;
+    let values: [&[u8]; 5] = [b"SaeOS", b"saeos", b"0.1", b"saeos", b"x86_64"];
+    let base = info.cast::<u8>();
+    for (index, value) in values.iter().enumerate() {
+        let field = unsafe { base.add(index * FIELD) };
+        unsafe {
+            ptr::write_bytes(field, 0, FIELD);
+            ptr::copy_nonoverlapping(value.as_ptr(), field, value.len());
+        }
+    }
+    0
+}
+
+// Exceptions are disabled in the native toolchain, but compiler-rt's
+// `__gcc_personality_v0` still references these unwinder entry points.
+#[unsafe(no_mangle)]
+extern "C" fn _Unwind_GetIP(_context: *mut c_void) -> usize {
+    0
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn _Unwind_SetIP(_context: *mut c_void, _value: usize) {}
+
+#[unsafe(no_mangle)]
+extern "C" fn _Unwind_SetGR(_context: *mut c_void, _index: c_int, _value: usize) {}
+
+#[unsafe(no_mangle)]
+extern "C" fn _Unwind_GetRegionStart(_context: *mut c_void) -> usize {
+    0
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn _Unwind_GetLanguageSpecificData(_context: *mut c_void) -> *mut c_void {
+    ptr::null_mut()
+}
+
+// Thread-local destructors run with the process exit handlers.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn __cxa_thread_atexit(
+    handler: unsafe extern "C" fn(*mut c_void),
+    argument: *mut c_void,
+    dso: *mut c_void,
+) -> c_int {
+    unsafe extern "C" {
+        fn __cxa_atexit(
+            handler: unsafe extern "C" fn(*mut c_void),
+            argument: *mut c_void,
+            dso: *mut c_void,
+        ) -> c_int;
+    }
+    unsafe { __cxa_atexit(handler, argument, dso) }
+}
+
+const AT_FDCWD: c_int = -100;
+const AT_REMOVEDIR: c_int = 0x200;
+
+fn is_abs_path(path: *const c_char) -> bool {
+    !path.is_null() && unsafe { *path as u8 } == b'/'
+}
+
+#[c_api(header = "fcntl.h")]
+pub unsafe extern "C" fn openat(
+    dirfd: c_int,
+    path: *const c_char,
+    flags: c_int,
+    mut args: ...
+) -> c_int {
+    let mode: crate::c_types::mode_t = if (flags & crate::c_types::O_CREAT) != 0 {
+        unsafe { args.next_arg::<crate::c_types::mode_t>() }
+    } else {
+        0
+    };
+    if dirfd == AT_FDCWD || is_abs_path(path) {
+        return unsafe { crate::c::open(path, flags, mode) };
+    }
+    crate::errno::set_errno(crate::errno::Errno::ENOSYS);
+    -1
+}
+
+#[c_api(header = "unistd.h")]
+pub unsafe extern "C" fn unlinkat(dirfd: c_int, path: *const c_char, flags: c_int) -> c_int {
+    if dirfd == AT_FDCWD || is_abs_path(path) {
+        return if (flags & AT_REMOVEDIR) != 0 {
+            unsafe { crate::c_fs::rmdir(path) }
+        } else {
+            unsafe { crate::c_fs::unlink(path) }
+        };
+    }
+    crate::errno::set_errno(crate::errno::Errno::ENOSYS);
+    -1
+}
+
+#[c_api(header = "sys/stat.h")]
+pub unsafe extern "C" fn fchmodat(
+    dirfd: c_int,
+    path: *const c_char,
+    mode: crate::c_types::mode_t,
+    _flags: c_int,
+) -> c_int {
+    if dirfd == AT_FDCWD || is_abs_path(path) {
+        return unsafe { crate::c_fs::chmod(path, mode) };
+    }
+    crate::errno::set_errno(crate::errno::Errno::ENOSYS);
+    -1
+}
+
+#[c_api(header = "unistd.h")]
+pub unsafe extern "C" fn symlink(_target: *const c_char, _linkpath: *const c_char) -> c_int {
+    crate::errno::set_errno(crate::errno::Errno::ENOSYS);
+    -1
+}
+
+#[c_api(header = "unistd.h")]
+pub unsafe extern "C" fn link(_oldpath: *const c_char, _newpath: *const c_char) -> c_int {
+    crate::errno::set_errno(crate::errno::Errno::ENOSYS);
+    -1
+}
+
+#[c_api(header = "unistd.h")]
+pub unsafe extern "C" fn pathconf(_path: *const c_char, name: c_int) -> core::ffi::c_long {
+    match name {
+        0 => 1,    // _PC_LINK_MAX
+        3 => 255,  // _PC_NAME_MAX
+        4 => 4096, // _PC_PATH_MAX
+        _ => {
+            crate::errno::set_errno(crate::errno::Errno::EINVAL);
+            -1
+        }
+    }
+}
+
+#[c_api(header = "sys/statvfs.h")]
+pub unsafe extern "C" fn statvfs(_path: *const c_char, _buf: *mut c_void) -> c_int {
+    crate::errno::set_errno(crate::errno::Errno::ENOSYS);
+    -1
+}
+
+#[c_api(header = "unistd.h")]
+pub unsafe extern "C" fn truncate(path: *const c_char, length: crate::c_types::off_t) -> c_int {
+    let fd = unsafe { crate::c::open(path, crate::c_types::O_WRONLY) };
+    if fd < 0 {
+        return -1;
+    }
+    let result = crate::c_fs::ftruncate(fd, length);
+    crate::c::close(fd);
+    result
+}
+
+#[c_api(header = "sys/time.h")]
+pub unsafe extern "C" fn utimes(
+    _path: *const c_char,
+    _times: *const crate::c_fs::Timeval,
+) -> c_int {
+    crate::errno::set_errno(crate::errno::Errno::ENOSYS);
+    -1
+}
+
+#[c_api(header = "dirent.h")]
+pub extern "C" fn fdopendir(_fd: c_int) -> *mut crate::c_fs::Directory {
+    crate::errno::set_errno(crate::errno::Errno::ENOSYS);
+    ptr::null_mut()
+}
+
+#[c_api(header = "unistd.h")]
+pub extern "C" fn alarm(_seconds: core::ffi::c_uint) -> core::ffi::c_uint {
+    0
+}
+
+#[c_api(header = "sys/resource.h")]
+pub unsafe extern "C" fn getrlimit(resource: c_int, rlim: *mut c_void) -> c_int {
+    if rlim.is_null() {
+        crate::errno::set_errno(crate::errno::Errno::EFAULT);
+        return -1;
+    }
+    let out = rlim.cast::<u64>();
+    match resource {
+        3 => {
+            // RLIMIT_STACK: 8 MiB default user stack
+            unsafe {
+                out.write(8 * 1024 * 1024);
+                out.add(1).write(u64::MAX);
+            }
+            0
+        }
+        _ => {
+            crate::errno::set_errno(crate::errno::Errno::EINVAL);
+            -1
+        }
+    }
+}
+
+#[c_api(header = "sys/resource.h")]
+pub unsafe extern "C" fn setrlimit(_resource: c_int, _rlim: *const c_void) -> c_int {
+    0
+}

@@ -90,6 +90,64 @@ unsafe extern "C" fn start(stack: *const u64) -> ! {
 }
 
 #[cfg(feature = "c-sdk")]
+type InitFn = unsafe extern "C" fn();
+
+#[cfg(feature = "c-sdk")]
+unsafe fn run_initializers() {
+    unsafe extern "C" {
+        static __preinit_array_start: InitFn;
+        static __preinit_array_end: InitFn;
+        static __init_array_start: InitFn;
+        static __init_array_end: InitFn;
+        static __fini_array_start: InitFn;
+        static __fini_array_end: InitFn;
+    }
+
+    // Linker symbols can have exactly the same address (empty arrays).
+    // Hide their values from Rust's distinct-static pointer assumptions.
+    macro_rules! address {
+        ($symbol:ident) => {{
+            let address: usize;
+            unsafe {
+                core::arch::asm!(
+                    "lea {address}, [rip + {symbol}]",
+                    address = out(reg) address,
+                    symbol = sym $symbol,
+                    options(pure, nomem, nostack, preserves_flags),
+                );
+            }
+            address
+        }};
+    }
+
+    let step = size_of::<InitFn>();
+    extern "C" fn finalize() {
+        let start = address!(__fini_array_start);
+        let mut next = address!(__fini_array_end);
+        while next > start {
+            next -= size_of::<InitFn>();
+            unsafe { core::ptr::with_exposed_provenance::<InitFn>(next).read()() };
+        }
+    }
+
+    if crate::c_std::atexit(finalize) != 0 {
+        crate::c_std::abort();
+    }
+    for (mut next, end) in [
+        (
+            address!(__preinit_array_start),
+            address!(__preinit_array_end),
+        ),
+        (address!(__init_array_start), address!(__init_array_end)),
+    ] {
+        while next < end {
+            unsafe { core::ptr::with_exposed_provenance::<InitFn>(next).read()() };
+            next += step;
+        }
+    }
+}
+
+#[cfg(feature = "c-sdk")]
 #[unsafe(no_mangle)]
 unsafe extern "C" fn __saeos_start_c(stack: *const u64) -> ! {
     use core::ffi::{c_char, c_int};
@@ -99,6 +157,7 @@ unsafe extern "C" fn __saeos_start_c(stack: *const u64) -> ! {
     }
 
     let info = unsafe { init(stack) };
+    unsafe { run_initializers() };
     let envp = info.envp.cast_mut().cast();
     let status = unsafe { main(info.argc as c_int, info.argv.cast_mut().cast(), envp) };
     crate::c::exit(status)

@@ -157,10 +157,23 @@ pub extern "C" fn isatty(fd: c_int) -> c_int {
         .into()
 }
 
+#[c_api(header = "signal.h", name = "siginfo_t", typedef)]
+#[repr(C)]
+pub struct Siginfo {
+    pub si_signo: c_int,
+    pub si_errno: c_int,
+    pub si_code: c_int,
+    pub si_pid: pid_t,
+    pub si_uid: uid_t,
+    pub si_status: c_int,
+    pub si_addr: *mut core::ffi::c_void,
+}
+
 #[c_api(header = "signal.h", name = "sigaction")]
 #[repr(C)]
 pub struct Sigaction {
     pub sa_handler: SigHandler,
+    pub sa_sigaction: Option<extern "C" fn(c_int, *mut Siginfo, *mut core::ffi::c_void)>,
     pub sa_mask: sigset_t,
     pub sa_flags: c_int,
 }
@@ -172,12 +185,18 @@ pub unsafe extern "C" fn sigaction(
     previous: *mut Sigaction,
 ) -> c_int {
     const SA_RESTORER: u64 = 0x0400_0000;
+    const SA_SIGINFO_FLAG: c_int = 4;
     let kernel_action = if desired.is_null() {
         [0; 4]
     } else {
         let desired = unsafe { &*desired };
+        let handler = if (desired.sa_flags & SA_SIGINFO_FLAG) != 0 {
+            desired.sa_sigaction.map_or(desired.sa_handler as u64, |f| f as usize as u64)
+        } else {
+            desired.sa_handler as u64
+        };
         [
-            desired.sa_handler as u64,
+            handler,
             desired.sa_flags as u32 as u64 | SA_RESTORER,
             crate::signal::saeos_sigreturn as *const () as u64,
             desired.sa_mask,
@@ -201,6 +220,7 @@ pub unsafe extern "C" fn sigaction(
         unsafe {
             previous.write(Sigaction {
                 sa_handler: old[0] as SigHandler,
+                sa_sigaction: None,
                 sa_flags: (old[1] & !SA_RESTORER) as c_int,
                 sa_mask: old[3],
             });
@@ -274,11 +294,13 @@ pub unsafe extern "C" fn sigismember(set: *const sigset_t, signal: c_int) -> c_i
 pub extern "C" fn signal(signal: c_int, handler: SigHandler) -> SigHandler {
     let desired = Sigaction {
         sa_handler: handler,
+        sa_sigaction: None,
         sa_flags: SA_RESTART,
         sa_mask: 0,
     };
     let mut previous = Sigaction {
         sa_handler: 0,
+        sa_sigaction: None,
         sa_flags: 0,
         sa_mask: 0,
     };
@@ -444,4 +466,93 @@ pub extern "C" fn getlogin() -> *mut c_char {
     } else {
         unsafe { (*account).pw_name }
     }
+}
+
+pub(crate) unsafe fn run_shell(command: *const c_char) -> ! {
+    let args = [
+        c"sh".as_ptr().cast_mut(),
+        c"-c".as_ptr().cast_mut(),
+        command.cast_mut(),
+        ptr::null_mut(),
+    ];
+    unsafe { execv(c"/bin/sh".as_ptr(), args.as_ptr()) };
+    crate::c::_exit(127);
+}
+
+pub(crate) fn wait_for_command(pid: pid_t) -> c_int {
+    let mut status = 0;
+    loop {
+        if unsafe { waitpid(pid, &mut status, 0) } >= 0 {
+            return status;
+        }
+        if errno() != Errno::EINTR {
+            return -1;
+        }
+    }
+}
+
+#[c_api(header = "stdlib.h")]
+pub unsafe extern "C" fn system(command: *const c_char) -> c_int {
+    if command.is_null() {
+        return (unsafe { crate::c_fs::access(c"/bin/sh".as_ptr(), 1) } == 0).into();
+    }
+    let pid = fork();
+    match pid {
+        -1 => -1,
+        0 => unsafe { run_shell(command) },
+        _ => wait_for_command(pid),
+    }
+}
+
+#[c_api(header = "unistd.h")]
+pub const _SC_PAGESIZE: c_int = 30;
+#[c_api(header = "unistd.h")]
+pub const _SC_PAGE_SIZE: c_int = _SC_PAGESIZE;
+#[c_api(header = "unistd.h")]
+pub const _SC_ARG_MAX: c_int = 0;
+#[c_api(header = "unistd.h")]
+pub const _SC_GETPW_R_SIZE_MAX: c_int = 70;
+
+#[c_api(header = "unistd.h")]
+pub extern "C" fn sysconf(query: c_int) -> core::ffi::c_long {
+    match query {
+        _SC_PAGESIZE => 4096,
+        _SC_ARG_MAX => 32768,
+        _SC_GETPW_R_SIZE_MAX => 4096,
+        _ => {
+            set_errno(Errno::EINVAL);
+            -1
+        }
+    }
+}
+
+#[c_api(header = "sched.h")]
+pub extern "C" fn sched_yield() -> c_int {
+    c_result(raw::sched_yield()) as c_int
+}
+
+#[c_api(header = "signal.h")]
+pub extern "C" fn raise(signal: c_int) -> c_int {
+    c_result(raw::tgkill(i64::from(getpid()), raw::gettid(), signal)) as c_int
+}
+
+#[c_api(header = "unistd.h")]
+pub extern "C" fn setsid() -> pid_t {
+    c_result(unsafe { raw::syscall3(nr::SETSID, 0, 0, 0) }) as pid_t
+}
+
+#[c_api(header = "unistd.h")]
+pub extern "C" fn getsid(pid: pid_t) -> pid_t {
+    c_result(unsafe { raw::syscall3(nr::GETSID, pid as u64, 0, 0) }) as pid_t
+}
+
+#[c_api(header = "unistd.h")]
+pub unsafe extern "C" fn gethostname(output: *mut c_char, size: usize) -> c_int {
+    let name = b"saeos\0";
+    if size < name.len() {
+        set_errno(Errno::ENAMETOOLONG);
+        return -1;
+    }
+    unsafe { ptr::copy_nonoverlapping(name.as_ptr().cast(), output, name.len()) };
+    0
 }

@@ -4,12 +4,13 @@ version = "0.1.0"
 edition.workspace = true
 
 [dependencies]
+libm = { version = "0.2.16", optional = true, default-features = false }
 saeos-c-api-macros = { path = "../../tools/c-api-macros" }
 
 [features]
 # C library exports may also be used by Rust executables. Only c-sdk selects
 # the C startup object/main ABI.
-c-runtime = []
+c-runtime = ["dep:libm"]
 # Never enabled by normal SDK or OpenSSL builds.
 runtime-test-hooks = []
 c-sdk = ["c-runtime"]

@@ -1,0 +1,512 @@
+--- a/libcxx/src/chrono.cpp
++++ b/libcxx/src/chrono.cpp
+@@ -37,7 +37,7 @@
+ // OpenBSD and GPU do not have a fully conformant suite of POSIX timers, but
+ // it does have clock_gettime and CLOCK_MONOTONIC which is all we need.
+ #if defined(__APPLE__) || defined(__gnu_hurd__) || defined(__OpenBSD__) || defined(__AMDGPU__) ||                      \
+-    defined(__NVPTX__) || (defined(_POSIX_TIMERS) && _POSIX_TIMERS > 0)
++    defined(__NVPTX__) || defined(__saeos__) || (defined(_POSIX_TIMERS) && _POSIX_TIMERS > 0)
+ #  define _LIBCPP_HAS_CLOCK_GETTIME
+ #endif
+ 
+--- a/llvm/include/llvm/ADT/bit.h
++++ b/llvm/include/llvm/ADT/bit.h
+@@ -32,6 +32,10 @@
+     defined(__Fuchsia__) || defined(__EMSCRIPTEN__) || defined(__NetBSD__) ||  \
+     defined(__OpenBSD__) || defined(__DragonFly__) || defined(__managarm__)
+ #include <endian.h>
++#elif defined(__saeos__)
++#define BYTE_ORDER __BYTE_ORDER__
++#define BIG_ENDIAN __ORDER_BIG_ENDIAN__
++#define LITTLE_ENDIAN __ORDER_LITTLE_ENDIAN__
+ #elif defined(_AIX)
+ #include <sys/machine.h>
+ #elif defined(__sun)
+--- a/llvm/lib/Support/Unix/Path.inc
++++ b/llvm/lib/Support/Unix/Path.inc
+@@ -71,6 +71,7 @@
+ #endif
+ 
+ #include <sys/types.h>
++#ifndef __saeos__
+ #if !defined(__APPLE__) && !defined(__OpenBSD__) && !defined(__FreeBSD__) &&   \
+     !defined(__linux__) && !defined(__FreeBSD_kernel__) && !defined(_AIX) &&   \
+     !defined(__managarm__)
+@@ -117,6 +118,8 @@
+ #define STATVFS_F_FLAG(vfs) (vfs).f_flags
+ #endif
+ 
++#endif
++
+ using namespace llvm;
+ 
+ namespace llvm {
+@@ -125,7 +128,7 @@
+ 
+ const file_t kInvalidFile = -1;
+ 
+-#if defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__) ||     \
++#if defined(__saeos__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__) ||     \
+     defined(__FreeBSD_kernel__) || defined(__linux__) ||                       \
+     defined(__CYGWIN__) || defined(__DragonFly__) || defined(_AIX) ||          \
+     defined(__GNU__) ||                                                        \
+@@ -287,7 +290,7 @@
+   // Fall back to the classical detection.
+   if (getprogpath(exe_path, argv0))
+     return exe_path;
+-#elif defined(__OpenBSD__) || defined(__HAIKU__)
++#elif defined(__saeos__) || defined(__OpenBSD__) || defined(__HAIKU__)
+   char exe_path[PATH_MAX];
+   // argv[0] only
+   if (getprogpath(exe_path, argv0) != NULL)
+@@ -359,6 +362,9 @@
+ uint32_t file_status::getLinkCount() const { return fs_st_nlinks; }
+ 
+ ErrorOr<space_info> disk_space(const Twine &Path) {
++#ifdef __saeos__
++  return errc::function_not_supported;
++#else
+   struct STATVFS Vfs;
+   if (::STATVFS(const_cast<char *>(Path.str().c_str()), &Vfs))
+     return errnoAsErrorCode();
+@@ -368,6 +374,7 @@
+   SpaceInfo.free = static_cast<uint64_t>(Vfs.f_bfree) * FrSize;
+   SpaceInfo.available = static_cast<uint64_t>(Vfs.f_bavail) * FrSize;
+   return SpaceInfo;
++#endif
+ }
+ 
+ std::error_code current_path(SmallVectorImpl<char> &result) {
+@@ -431,6 +438,9 @@
+ }
+ 
+ std::error_code create_symlink(const Twine &to, const Twine &from) {
++#ifdef __saeos__
++  return make_error_code(errc::function_not_supported);
++#else
+   // Get arguments.
+   SmallString<128> from_storage;
+   SmallString<128> to_storage;
+@@ -441,6 +451,7 @@
+     return errnoAsErrorCode();
+ 
+   return std::error_code();
++#endif
+ }
+ 
+ std::error_code create_link(const Twine &to, const Twine &from) {
+@@ -451,6 +462,9 @@
+ }
+ 
+ std::error_code create_hard_link(const Twine &to, const Twine &from) {
++#ifdef __saeos__
++  return make_error_code(errc::function_not_supported);
++#else
+   // Get arguments.
+   SmallString<128> from_storage;
+   SmallString<128> to_storage;
+@@ -461,6 +475,7 @@
+     return errnoAsErrorCode();
+ 
+   return std::error_code();
++#endif
+ }
+ 
+ std::error_code remove(const Twine &path, bool IgnoreNonExisting) {
+@@ -490,6 +505,23 @@
+   return std::error_code();
+ }
+ 
++#ifdef __saeos__
++std::error_code is_local(const Twine &Path, bool &Result) {
++  file_status Status;
++  if (auto EC = status(Path, Status))
++    return EC;
++  Result = true;
++  return {};
++}
++
++std::error_code is_local(int FD, bool &Result) {
++  file_status Status;
++  if (auto EC = status(FD, Status))
++    return EC;
++  Result = true;
++  return {};
++}
++#else
+ static bool is_local_impl(struct STATVFS &Vfs) {
+ #if defined(__linux__) || defined(__GNU__) || defined(__managarm__)
+ #ifndef NFS_SUPER_MAGIC
+@@ -595,6 +627,8 @@
+   Result = is_local_impl(Vfs);
+   return std::error_code();
+ }
++
++#endif
+ 
+ std::error_code rename(const Twine &from, const Twine &to) {
+   // Get arguments.
+--- a/llvm/lib/Support/Unix/Program.inc
++++ b/llvm/lib/Support/Unix/Program.inc
+@@ -29,7 +29,9 @@
+ #include "llvm/Support/raw_ostream.h"
+ #include <fcntl.h>
+ #include <signal.h>
++#ifndef __saeos__
+ #include <sys/resource.h>
++#endif
+ #include <sys/stat.h>
+ #if HAVE_UNISTD_H
+ #include <unistd.h>
+@@ -134,6 +136,7 @@
+ }
+ #endif
+ 
++#ifndef __saeos__
+ static void TimeOutHandler(int Sig) {}
+ 
+ static void SetMemoryLimits(unsigned size) {
+@@ -151,6 +154,8 @@
+   setrlimit(RLIMIT_RSS, &r);
+ #endif
+ }
++
++#endif
+ 
+ static std::vector<const char *>
+ toNullTerminatedCStringArray(ArrayRef<StringRef> Strings, StringSaver &Saver) {
+@@ -255,6 +260,11 @@
+     return true;
+   }
+ #endif // HAVE_POSIX_SPAWN
++
++#ifdef __saeos__
++  if (MemoryLimit != 0)
++    return !MakeErrMsg(ErrMsg, "Child memory limits are unavailable", ENOTSUP);
++#endif
+ 
+   // Create a child process.
+   int child = fork();
+@@ -299,11 +309,13 @@
+       }
+     }
+ 
++#ifndef __saeos__
+     // Set memory limits
+     if (MemoryLimit != 0) {
+       SetMemoryLimits(MemoryLimit);
+     }
+ 
++#endif
+     // Execute!
+     std::string PathStr = std::string(Program);
+     if (Envp != nullptr)
+@@ -336,7 +348,7 @@
+ 
+ #if defined(_AIX)
+ static pid_t(wait4)(pid_t pid, int *status, int options, struct rusage *usage);
+-#elif !defined(__Fuchsia__)
++#elif !defined(__Fuchsia__) && !defined(__saeos__)
+ using ::wait4;
+ #endif
+ 
+@@ -382,7 +394,9 @@
+                             std::string *ErrMsg,
+                             std::optional<ProcessStatistics> *ProcStat,
+                             bool Polling) {
++#ifndef __saeos__
+   struct sigaction Act, Old;
++#endif
+   assert(PI.Pid && "invalid pid to wait on, process not started?");
+ 
+   int WaitPidOptions = 0;
+@@ -394,6 +408,14 @@
+     if (*SecondsToWait == 0)
+       WaitPidOptions = WNOHANG;
+ 
++#ifdef __saeos__
++    if (*SecondsToWait != 0) {
++      MakeErrMsg(ErrMsg, "Timed child waits are unavailable", ENOTSUP);
++      ProcessInfo Unavailable;
++      Unavailable.ReturnCode = -1;
++      return Unavailable;
++    }
++#else
+     // Install a timeout handler.  The handler itself does nothing, but the
+     // simple fact of having a handler at all causes the wait below to return
+     // with EINTR, unlike if we used SIG_IGN.
+@@ -403,12 +425,19 @@
+     sigaction(SIGALRM, &Act, &Old);
+     // FIXME The alarm signal may be delivered to another thread.
+     alarm(*SecondsToWait);
++#endif
+   }
+ 
+   // Parent process: Wait for the child process to terminate.
+   int status = 0;
+   ProcessInfo WaitResult;
+-#ifndef __Fuchsia__
++#if defined(__saeos__)
++  if (ProcStat)
++    ProcStat->reset();
++  do {
++    WaitResult.Pid = ::waitpid(ChildPid, &status, WaitPidOptions);
++  } while (WaitUntilTerminates && WaitResult.Pid == -1 && errno == EINTR);
++#elif !defined(__Fuchsia__)
+   rusage Info;
+   if (ProcStat)
+     ProcStat->reset();
+@@ -427,9 +456,11 @@
+         // Kill the child.
+         kill(PI.Pid, SIGKILL);
+ 
++#ifndef __saeos__
+         // Turn off the alarm and restore the signal handler
+         alarm(0);
+         sigaction(SIGALRM, &Old, nullptr);
++#endif
+ 
+         // Wait for child to die
+         // FIXME This could grab some other child process out from another
+@@ -449,6 +480,7 @@
+     }
+   }
+ 
++#ifndef __saeos__
+   // We exited normally without timeout, so turn off the timer.
+   if (SecondsToWait && !WaitUntilTerminates) {
+     alarm(0);
+@@ -467,6 +499,7 @@
+   }
+ #endif
+ 
++#endif
+   // Return the proper exit status. Detect error conditions
+   // so we can return -1 for them and set ErrMsg informatively.
+   int result = 0;
+--- a/llvm/lib/Support/Unix/Process.inc
++++ b/llvm/lib/Support/Unix/Process.inc
+@@ -19,7 +19,9 @@
+ #include <optional>
+ #include <fcntl.h>
+ #include <sys/time.h>
++#ifndef __saeos__
+ #include <sys/resource.h>
++#endif
+ #include <sys/stat.h>
+ #include <signal.h>
+ #if defined(HAVE_MALLINFO) || defined(HAVE_MALLINFO2)
+@@ -48,7 +50,14 @@
+ 
+ static std::pair<std::chrono::microseconds, std::chrono::microseconds>
+ getRUsageTimes() {
+-#if defined(HAVE_GETRUSAGE)
++#if defined(__saeos__)
++  // SaeOS reports combined CPU time, without a user/system split.
++  timespec Time{};
++  if (clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &Time) == 0)
++    return {std::chrono::seconds(Time.tv_sec) + std::chrono::microseconds(Time.tv_nsec / 1000),
++            std::chrono::microseconds::zero()};
++  return {};
++#elif defined(HAVE_GETRUSAGE)
+   struct rusage RU;
+   ::getrusage(RUSAGE_SELF, &RU);
+   return {toDuration(RU.ru_utime), toDuration(RU.ru_stime)};
+@@ -136,6 +145,7 @@
+ // their operation. To prevent the disk from filling up, this function does
+ // what's necessary to prevent their generation.
+ void Process::PreventCoreFiles() {
++#ifndef __saeos__
+   struct rlimit rlim;
+   getrlimit(RLIMIT_CORE, &rlim);
+ #ifdef __linux__
+@@ -158,6 +168,7 @@
+   rlim.rlim_cur = 0;
+ #endif
+   setrlimit(RLIMIT_CORE, &rlim);
++#endif
+ 
+ #if defined(HAVE_MACH_MACH_H) && !defined(__GNU__)
+   // Disable crash reporting on Mac OS X 10.0-10.4
+--- a/libcxx/src/string.cpp
++++ b/libcxx/src/string.cpp
+@@ -155,33 +155,65 @@
+ 
+ #if _LIBCPP_HAS_WIDE_CHARACTERS
+ // wstring
++#ifdef __saeos__
++string narrow_c_locale(const wstring& text) {
++  string result;
++  for (wchar_t ch : text) {
++    if (ch < 0 || ch > 127)
++      break;
++    result.push_back(static_cast<char>(ch));
++  }
++  return result;
++}
++#endif
++
+ template <>
+ inline int as_integer(const string& func, const wstring& s, size_t* idx, int base) {
++#ifdef __saeos__
++  return as_integer<int>(func, narrow_c_locale(s), idx, base);
++#else
+   // Use long as no Stantard string to integer exists.
+   long r = as_integer_helper<long>(func, s, idx, base, wcstol);
+   if (r < numeric_limits<int>::min() || numeric_limits<int>::max() < r)
+     throw_from_string_out_of_range(func);
+   return static_cast<int>(r);
++#endif
+ }
+ 
+ template <>
+ inline long as_integer(const string& func, const wstring& s, size_t* idx, int base) {
++#ifdef __saeos__
++  return as_integer<long>(func, narrow_c_locale(s), idx, base);
++#else
+   return as_integer_helper<long>(func, s, idx, base, wcstol);
++#endif
+ }
+ 
+ template <>
+ inline unsigned long as_integer(const string& func, const wstring& s, size_t* idx, int base) {
++#ifdef __saeos__
++  return as_integer<unsigned long>(func, narrow_c_locale(s), idx, base);
++#else
+   return as_integer_helper<unsigned long>(func, s, idx, base, wcstoul);
++#endif
+ }
+ 
+ template <>
+ inline long long as_integer(const string& func, const wstring& s, size_t* idx, int base) {
++#ifdef __saeos__
++  return as_integer<long long>(func, narrow_c_locale(s), idx, base);
++#else
+   return as_integer_helper<long long>(func, s, idx, base, wcstoll);
++#endif
+ }
+ 
+ template <>
+ inline unsigned long long as_integer(const string& func, const wstring& s, size_t* idx, int base) {
++#ifdef __saeos__
++  return as_integer<unsigned long long>(func, narrow_c_locale(s), idx, base);
++#else
+   return as_integer_helper<unsigned long long>(func, s, idx, base, wcstoull);
++#endif
+ }
+ #endif // _LIBCPP_HAS_WIDE_CHARACTERS
+ 
+@@ -225,17 +257,29 @@
+ #if _LIBCPP_HAS_WIDE_CHARACTERS
+ template <>
+ inline float as_float(const string& func, const wstring& s, size_t* idx) {
++#ifdef __saeos__
++  return as_float<float>(func, narrow_c_locale(s), idx);
++#else
+   return as_float_helper<float>(func, s, idx, wcstof);
++#endif
+ }
+ 
+ template <>
+ inline double as_float(const string& func, const wstring& s, size_t* idx) {
++#ifdef __saeos__
++  return as_float<double>(func, narrow_c_locale(s), idx);
++#else
+   return as_float_helper<double>(func, s, idx, wcstod);
++#endif
+ }
+ 
+ template <>
+ inline long double as_float(const string& func, const wstring& s, size_t* idx) {
++#ifdef __saeos__
++  return as_float<long double>(func, narrow_c_locale(s), idx);
++#else
+   return as_float_helper<long double>(func, s, idx, wcstold);
++#endif
+ }
+ #endif // _LIBCPP_HAS_WIDE_CHARACTERS
+ 
+@@ -321,7 +365,7 @@
+   }
+ };
+ 
+-#if _LIBCPP_HAS_WIDE_CHARACTERS
++#if _LIBCPP_HAS_WIDE_CHARACTERS && !defined(__saeos__)
+ template <>
+ struct initial_string<wstring> {
+   wstring operator()() const {
+@@ -377,10 +421,28 @@
+ string to_string(long double val) { return as_string(snprintf, initial_string< string>()(), "%Lf", val); }
+ 
+ #if _LIBCPP_HAS_WIDE_CHARACTERS
++#ifdef __saeos__
++template <class T>
++static wstring widen_number(T value) {
++  char buffer[512];
++  auto result = to_chars(buffer, buffer + sizeof(buffer), value, chars_format::fixed, 6);
++  if (result.ec == errc::value_too_large) {
++    // x87 long double can have more than 4,900 decimal integer digits.
++    string text(5000, '\0');
++    result = to_chars(text.data(), text.data() + text.size(), value, chars_format::fixed, 6);
++    return wstring(text.data(), result.ptr);
++  }
++  return wstring(buffer, result.ptr);
++}
++wstring to_wstring(float val) { return widen_number(val); }
++wstring to_wstring(double val) { return widen_number(val); }
++wstring to_wstring(long double val) { return widen_number(val); }
++#else
+ wstring to_wstring(float val) { return as_string(get_swprintf(), initial_string<wstring>()(), L"%f", val); }
+ wstring to_wstring(double val) { return as_string(get_swprintf(), initial_string<wstring>()(), L"%f", val); }
+ wstring to_wstring(long double val) { return as_string(get_swprintf(), initial_string<wstring>()(), L"%Lf", val); }
+ #endif
++#endif
+ 
+ _LIBCPP_END_EXPLICIT_ABI_ANNOTATIONS
+ _LIBCPP_END_NAMESPACE_STD
+--- a/libcxx/include/__locale_dir/locale_base_api.h
++++ b/libcxx/include/__locale_dir/locale_base_api.h
+@@ -118,6 +118,43 @@
+ #    include <__locale_dir/support/openbsd.h>
+ #  elif defined(_LIBCPP_MSVCRT_LIKE)
+ #    include <__locale_dir/support/windows.h>
++#  elif defined(__saeos__)
++#    include <clocale>
++#    include <cerrno>
++#    include <cstring>
++_LIBCPP_BEGIN_NAMESPACE_STD
++namespace __locale {
++#    define _LIBCPP_COLLATE_MASK (1 << LC_COLLATE)
++#    define _LIBCPP_CTYPE_MASK (1 << LC_CTYPE)
++#    define _LIBCPP_MONETARY_MASK (1 << LC_MONETARY)
++#    define _LIBCPP_NUMERIC_MASK (1 << LC_NUMERIC)
++#    define _LIBCPP_TIME_MASK (1 << LC_TIME)
++#    define _LIBCPP_MESSAGES_MASK (1 << LC_MESSAGES)
++#    define _LIBCPP_ALL_MASK 63
++#    define _LIBCPP_LC_ALL LC_ALL
++using __locale_t = const void*;
++#    if defined(_LIBCPP_BUILDING_LIBRARY)
++using __lconv_t = lconv;
++inline __locale_t __newlocale(int, const char* __name, __locale_t) {
++  static const char __c_locale = 0;
++  if (!*__name || strcmp(__name, "C") == 0 || strcmp(__name, "POSIX") == 0)
++    return &__c_locale;
++  errno = ENOENT;
++  return nullptr;
++}
++inline void __freelocale(__locale_t) {}
++inline char* __setlocale(int __category, const char* __name) {
++  return ::setlocale(__category, __name);
++}
++inline __lconv_t* __localeconv(__locale_t&) { return ::localeconv(); }
++inline const char* __get_locale_encoding(__locale_t) { return "US-ASCII"; }
++#    endif
++}
++_LIBCPP_END_NAMESPACE_STD
++#    include <__locale_dir/support/no_locale/characters.h>
++#    include <__locale_dir/support/no_locale/conversions.h>
++#    include <__locale_dir/support/no_locale/formatting.h>
++#    include <__locale_dir/support/no_locale/strtonum.h>
+ #  elif defined(__Fuchsia__)
+ #    include <__locale_dir/support/fuchsia.h>
+ #  elif _LIBCPP_LIBC_LLVM_LIBC

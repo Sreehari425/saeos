@@ -10,9 +10,61 @@ use crate::raw::{self, nr};
 use core::ffi::{c_char, c_int, c_uchar, c_ushort, c_void};
 use saeos_c_api_macros::c_api;
 
+#[c_api(header = "time.h")]
+pub extern "C" fn clock() -> crate::c_types::clock_t {
+    let mut time = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    if unsafe { clock_gettime(crate::c_types::CLOCK_PROCESS_CPUTIME_ID, &mut time) } != 0 {
+        return -1;
+    }
+    time.tv_sec * crate::c_types::CLOCKS_PER_SEC + time.tv_nsec / 1000
+}
+
+#[c_api(header = "time.h")]
+pub unsafe extern "C" fn mktime(input: *mut CalendarTime) -> time_t {
+    unsafe { timegm(input) }
+}
+
+#[c_api(header = "time.h")]
+pub extern "C" fn difftime(end: time_t, start: time_t) -> f64 {
+    (i128::from(end) - i128::from(start)) as f64
+}
+
 #[c_api(header = "unistd.h")]
 pub extern "C" fn lseek(fd: c_int, offset: off_t, whence: c_int) -> off_t {
     c_result(raw::lseek(fd as u32, offset, whence as u32)) as off_t
+}
+
+#[c_api(header = "unistd.h")]
+pub unsafe extern "C" fn pread(
+    fd: c_int,
+    buffer: *mut core::ffi::c_void,
+    count: usize,
+    offset: off_t,
+) -> crate::c_types::ssize_t {
+    c_result(unsafe {
+        raw::syscall6(
+            nr::PREAD64,
+            [fd as u64, buffer as u64, count as u64, offset as u64, 0, 0],
+        )
+    }) as _
+}
+
+#[c_api(header = "unistd.h")]
+pub unsafe extern "C" fn pwrite(
+    fd: c_int,
+    buffer: *const core::ffi::c_void,
+    count: usize,
+    offset: off_t,
+) -> crate::c_types::ssize_t {
+    c_result(unsafe {
+        raw::syscall6(
+            nr::PWRITE64,
+            [fd as u64, buffer as u64, count as u64, offset as u64, 0, 0],
+        )
+    }) as _
 }
 
 #[c_api(header = "sys/stat.h")]
@@ -69,6 +121,11 @@ pub unsafe extern "C" fn mkdir(path: *const c_char, mode: mode_t) -> c_int {
 #[c_api(header = "sys/stat.h")]
 pub unsafe extern "C" fn chmod(path: *const c_char, mode: mode_t) -> c_int {
     c_result(unsafe { raw::syscall3(nr::CHMOD, path as u64, mode.into(), 0) }) as c_int
+}
+
+#[c_api(header = "sys/stat.h")]
+pub extern "C" fn fchmod(fd: c_int, mode: mode_t) -> c_int {
+    c_result(unsafe { raw::syscall3(nr::FCHMOD, fd as u64, u64::from(mode), 0) }) as c_int
 }
 
 #[c_api(header = "unistd.h")]
@@ -361,6 +418,44 @@ pub unsafe extern "C" fn strftime(
 ) -> usize {
     use alloc::format;
     let date = unsafe { &*date };
+    const WEEKDAY: [&str; 7] = [
+        "Sunday",
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+    ];
+    const MONTH: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    let weekday = WEEKDAY.get(date.tm_wday as usize).copied().unwrap_or("???");
+    let month = MONTH.get(date.tm_mon as usize).copied().unwrap_or("???");
+    let year = i64::from(date.tm_year) + 1900;
+    let hour12 = (date.tm_hour + 11).rem_euclid(12) + 1;
+    let am_pm = if date.tm_hour < 12 { "AM" } else { "PM" };
+    let iso_weekday = (date.tm_wday + 6).rem_euclid(7) + 1;
+    let thursday = date.tm_yday + 4 - iso_weekday;
+    let year_days = |y: i64| 365 + i32::from(y % 4 == 0 && (y % 100 != 0 || y % 400 == 0));
+    let (iso_year, iso_week) = if thursday < 0 {
+        (year - 1, (thursday + year_days(year - 1)).div_euclid(7) + 1)
+    } else if thursday >= year_days(year) {
+        (year + 1, 1)
+    } else {
+        (year, thursday / 7 + 1)
+    };
     let mut format = unsafe { crate::c::c_bytes(format) }.iter().copied();
     let mut offset = 0;
     let mut emit = |bytes: &[u8]| {
@@ -384,7 +479,44 @@ pub unsafe extern "C" fn strftime(
             }
             continue;
         }
-        let text = match format.next() {
+        let mut conversion = format.next();
+        if matches!(conversion, Some(b'E' | b'O')) {
+            conversion = format.next();
+        }
+        let text = match conversion {
+            Some(b'a') => format!("{}", &weekday[..3]),
+            Some(b'A') => format!("{weekday}"),
+            Some(b'b' | b'h') => format!("{}", &month[..3]),
+            Some(b'B') => format!("{month}"),
+            Some(b'C') => format!("{:02}", year.div_euclid(100)),
+            Some(b'D' | b'x') => format!(
+                "{:02}/{:02}/{:02}",
+                date.tm_mon + 1,
+                date.tm_mday,
+                year.rem_euclid(100)
+            ),
+            Some(b'e') => format!("{:2}", date.tm_mday),
+            Some(b'G') => format!("{iso_year:04}"),
+            Some(b'g') => format!("{:02}", iso_year.rem_euclid(100)),
+            Some(b'I') => format!("{hour12:02}"),
+            Some(b'n') => format!("\n"),
+            Some(b'p') => format!("{am_pm}"),
+            Some(b'R') => format!("{:02}:{:02}", date.tm_hour, date.tm_min),
+            Some(b'r') => format!("{hour12:02}:{:02}:{:02} {am_pm}", date.tm_min, date.tm_sec),
+            Some(b't') => format!("\t"),
+            Some(b'u') => format!("{iso_weekday}"),
+            Some(b'U') => format!("{:02}", (date.tm_yday + 7 - date.tm_wday) / 7),
+            Some(b'W') => format!("{:02}", (date.tm_yday + 8 - iso_weekday) / 7),
+            Some(b'V') => format!("{iso_week:02}"),
+            Some(b'c') => format!(
+                "{} {} {:2} {:02}:{:02}:{:02} {year:04}",
+                &weekday[..3],
+                &month[..3],
+                date.tm_mday,
+                date.tm_hour,
+                date.tm_min,
+                date.tm_sec
+            ),
             Some(b'%') => {
                 if !emit(b"%") {
                     return 0;
@@ -406,7 +538,9 @@ pub unsafe extern "C" fn strftime(
                 date.tm_mon + 1,
                 date.tm_mday
             ),
-            Some(b'T') => format!("{:02}:{:02}:{:02}", date.tm_hour, date.tm_min, date.tm_sec),
+            Some(b'T' | b'X') => {
+                format!("{:02}:{:02}:{:02}", date.tm_hour, date.tm_min, date.tm_sec)
+            }
             Some(b'z') => {
                 if !emit(b"+0000") {
                     return 0;
@@ -491,4 +625,132 @@ pub unsafe extern "C" fn ctime(epoch: *const time_t) -> *mut c_char {
     let output = (&raw mut CTIME_TEXT).cast::<u8>();
     unsafe { core::ptr::copy_nonoverlapping(text.as_ptr(), output, text.len()) };
     output.cast()
+}
+
+#[c_api(header = "sys/mman.h")]
+pub unsafe extern "C" fn mmap(
+    hint: *mut core::ffi::c_void,
+    length: usize,
+    protection: c_int,
+    flags: c_int,
+    fd: c_int,
+    offset: off_t,
+) -> *mut core::ffi::c_void {
+    let address = c_result(unsafe {
+        raw::syscall6(
+            nr::MMAP,
+            [
+                hint as u64,
+                length as u64,
+                protection as u64,
+                flags as u64,
+                fd as u64,
+                offset as u64,
+            ],
+        )
+    });
+    core::ptr::with_exposed_provenance_mut(address as usize)
+}
+
+#[c_api(header = "sys/mman.h")]
+pub unsafe extern "C" fn munmap(address: *mut core::ffi::c_void, length: usize) -> c_int {
+    c_result(raw::munmap(address as u64, length as u64)) as c_int
+}
+
+#[c_api(header = "sys/mman.h")]
+pub unsafe extern "C" fn mprotect(
+    address: *mut core::ffi::c_void,
+    length: usize,
+    protection: c_int,
+) -> c_int {
+    c_result(raw::mprotect(
+        address as u64,
+        length as u64,
+        protection as u64,
+    )) as c_int
+}
+
+#[c_api(header = "stdlib.h")]
+pub unsafe extern "C" fn realpath(path: *const c_char, output: *mut c_char) -> *mut c_char {
+    use alloc::string::String;
+    use core::mem::MaybeUninit;
+    use core::ptr;
+    if path.is_null() {
+        set_errno(Errno::EINVAL);
+        return ptr::null_mut();
+    }
+    let bytes = unsafe { crate::c::c_bytes(path) };
+    if bytes.is_empty() {
+        set_errno(Errno::ENOENT);
+        return ptr::null_mut();
+    }
+    let Ok(path_text) = core::str::from_utf8(bytes) else {
+        set_errno(Errno::EINVAL);
+        return ptr::null_mut();
+    };
+    let mut metadata = MaybeUninit::uninit();
+    if unsafe { stat(path, metadata.as_mut_ptr()) } < 0 {
+        return ptr::null_mut();
+    }
+    // The kernel already walked the path. SaeOS has no symbolic links, so
+    // the absolute spelling only needs to fold dot components.
+    let mut canonical = if bytes[0] == b'/' {
+        String::new()
+    } else {
+        match crate::process::current_dir() {
+            Ok(directory) => directory,
+            Err(error) => {
+                set_errno(error);
+                return ptr::null_mut();
+            }
+        }
+    };
+    for component in path_text.split('/') {
+        match component {
+            "" | "." => {}
+            ".." => {
+                if let Some(index) = canonical.rfind('/') {
+                    canonical.truncate(index);
+                }
+            }
+            _ => {
+                if !canonical.ends_with('/') {
+                    canonical.push('/');
+                }
+                canonical.push_str(component);
+            }
+        }
+    }
+    if canonical.is_empty() {
+        canonical.push('/');
+    }
+    if canonical.len() >= 4096 {
+        set_errno(Errno::ENAMETOOLONG);
+        return ptr::null_mut();
+    }
+    let output: *mut c_char = if output.is_null() {
+        malloc(canonical.len() + 1).cast()
+    } else {
+        output
+    };
+    if !output.is_null() {
+        unsafe {
+            ptr::copy_nonoverlapping(canonical.as_ptr().cast(), output, canonical.len());
+            output.add(canonical.len()).write(0);
+        }
+    }
+    output
+}
+
+#[c_api(header = "unistd.h")]
+pub unsafe extern "C" fn readlink(
+    path: *const c_char,
+    _buffer: *mut c_char,
+    _length: usize,
+) -> crate::c_types::ssize_t {
+    let mut metadata = core::mem::MaybeUninit::uninit();
+    if unsafe { lstat(path, metadata.as_mut_ptr()) } == 0 {
+        set_errno(Errno::EINVAL);
+    }
+    -1
 }

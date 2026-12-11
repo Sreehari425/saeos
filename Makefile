@@ -832,7 +832,7 @@ SAEOS_NM ?= llvm-nm
 MKHEADERS := cargo run --quiet -p mkheaders --
 
 .PHONY: c-sdk c-sdk-test nasm-port make-port nasm-port-test make-port-test c-port-fixture
-.PHONY: initramfs-dev run-dev
+.PHONY: initramfs-dev run-dev run-dev-uefi native-toolchain dev-tools
 headers_install:
 	$(MKHEADERS) --output $(C_SDK)/include
 
@@ -847,7 +847,10 @@ c-sdk: headers_install
 	install -m 755 $(C_SDK_SRC)/saeos-cc $(C_SDK)/saeos-cc
 	cp userspace/user.ld $(C_SDK)/lib/user.ld
 	SAEOS_CLANG=$(SAEOS_CLANG) $(C_SDK)/saeos-cc -c $(C_SDK_SRC)/crt1.S -o $(C_SDK)/lib/crt1.o
+	SAEOS_CLANG=$(SAEOS_CLANG) $(C_SDK)/saeos-cc -O2 -c $(C_SDK_SRC)/strtold.c -o $(C_SDK)/lib/strtold.o
 	cp target/c-sdk-rust/x86_64-saeos/release/liblibsaeos.a $(C_SDK)/lib/libc.a
+	$(SAEOS_AR) r $(C_SDK)/lib/libc.a $(C_SDK)/lib/strtold.o
+	for lib in m pthread dl rt util; do $(SAEOS_AR) crs $(C_SDK)/lib/lib$$lib.a; done
 	$(MKHEADERS) --verify-archive $(C_SDK)/lib/libc.a --nm $(SAEOS_NM)
 
 # Keep the mixed Rust/C build separate from normal userspace artifacts.
@@ -863,13 +866,30 @@ c-runtime-test:
 	INITRAMFS=target/c-runtime-rust/initramfs.cpio CMDLINE='init=/test/runtime -- c-runtime' QEMU_TEST_EXPECT="$$(printf 'usertest: allocation failure rollback PASS\nusertest: C runtime PASS\nusertest: C exit handlers PASS')" \
 		./scripts/run-qemu-test.sh $(UEFI_TEST_IMAGE) -m 1G -smp 4
 
-initramfs-dev: userspace c-sdk
-	$(MKINITRAMFS) build initramfs.toml --add-manifest $(C_SDK_GUEST) -o $(DEV_INITRAMFS_IMAGE)
+native-toolchain: c-sdk
+	SAEOS_CLANG=$(SAEOS_CLANG) SAEOS_AR=$(SAEOS_AR) bash $(C_SDK_SRC)/llvm/build.sh $(C_SDK) $(C_PORTS)/distfiles target/native-toolchain
+
+dev-tools:
+	CARGO_TARGET_DIR=target/dev-tools $(USER_BUILD) -p coreutils --features native-dev --bin cc --bin tar --bin sha256sum
+	@for tool in cc tar sha256sum; do ./scripts/check-user-elf.sh target/dev-tools/x86_64-saeos/release/$$tool || exit; done
+
+initramfs-dev: userspace native-toolchain dev-tools make-port openssl-userspace openssl-ca
+	python3 scripts/openssl-image.py --dev
+	$(MKINITRAMFS) build target/dev-image.toml -o $(DEV_INITRAMFS_IMAGE)
+
+DEV_RUN_MEM = $(if $(filter file,$(origin RUN_MEM)),4G,$(RUN_MEM))
+DEV_NET ?= -nic user,model=e1000
+DEV_RNG ?= -object rng-random,id=devrng,filename=/dev/urandom -device virtio-rng-pci,rng=devrng,disable-legacy=on
 
 run-dev: olddefconfig initramfs-dev
-	cargo build -p $(KERNEL) --target $(BIOS_TARGET) $(FEATURE_ARGS)
+	cargo build -p $(KERNEL) --target $(BIOS_TARGET) $(FEATURE_ARGS) --features e1000,rtc,virtio-rng
 	INITRAMFS=$(DEV_INITRAMFS_IMAGE) CMDLINE='$(CMDLINE)' ./scripts/runner-bios-x86_64.sh \
-		target/$(BIOS_TARGET)/debug/$(KERNEL) -m $(RUN_MEM) $(ACCEL_ARGS) $(QEMU_ARGS)
+		target/$(BIOS_TARGET)/debug/$(KERNEL) -m $(DEV_RUN_MEM) $(ACCEL_ARGS) $(DEV_NET) $(DEV_RNG) $(QEMU_ARGS)
+
+run-dev-uefi: olddefconfig initramfs-dev
+	cargo build -p $(KERNEL) --target $(UEFI_TARGET) $(FEATURE_ARGS) --features e1000,rtc,virtio-rng
+	INITRAMFS=$(DEV_INITRAMFS_IMAGE) CMDLINE='$(CMDLINE)' ./scripts/runner-uefi-x86_64.sh \
+		target/$(UEFI_TARGET)/debug/$(KERNEL).efi -m $(DEV_RUN_MEM) $(ACCEL_ARGS) $(DEV_NET) $(DEV_RNG) $(QEMU_ARGS)
 
 c-sdk-test: c-sdk headers_check
 	mkdir -p $(C_SDK)/tests
@@ -1099,3 +1119,20 @@ openssl-clock-test: initramfs-openssl openssl-test-bin
 .PHONY: openssl-build-test
 openssl-build-test: openssl-port openssl-ca
 	python3 scripts/openssl-build-test.py
+
+LUA_DISTFILE := $(C_PORTS)/distfiles/lua-5.4.9.tar.gz
+
+$(LUA_DISTFILE):
+	mkdir -p $(dir $@)
+	@set -eu; tmp=$$(mktemp "$@.XXXXXX"); trap 'rm -f "$$tmp"' EXIT; \
+		curl --fail --show-error --silent --location https://www.lua.org/ftp/$(notdir $@) -o "$$tmp"; \
+		sha=$$(cut -d' ' -f1 $(C_SDK_SRC)/llvm/lua.sha256); \
+		printf '%s  %s\n' "$$sha" "$$tmp" | sha256sum -c -; mv "$$tmp" "$@"
+
+.PHONY: native-lua-test
+native-lua-test: initramfs-dev $(LUA_DISTFILE)
+	$(C_SDK)/saeos-cc -O2 -Wall -Wextra -Werror $(C_SDK_SRC)/llvm/native-test.c -o target/native-toolchain/native-test
+	cargo build -p $(KERNEL) --target $(BIOS_TARGET) --features $(BIOS_TEST_FEATURES),e1000,rtc,user-test
+	python3 scripts/native-lua-test.py ./scripts/runner-bios-x86_64.sh target/$(BIOS_TARGET)/debug/$(KERNEL) $(LUA_DISTFILE) $(if $(filter true,$(KVM)),--kvm)
+	cargo build -p $(KERNEL) --target $(UEFI_TARGET) --features $(UEFI_TEST_FEATURES),e1000,rtc,user-test
+	python3 scripts/native-lua-test.py ./scripts/runner-uefi-x86_64.sh target/$(UEFI_TARGET)/debug/$(KERNEL).efi $(LUA_DISTFILE) $(if $(filter true,$(KVM)),--kvm)

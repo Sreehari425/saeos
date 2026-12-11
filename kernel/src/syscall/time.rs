@@ -15,6 +15,7 @@ use crate::fs::Errno;
 
 pub const CLOCK_REALTIME: u64 = 0;
 pub const CLOCK_MONOTONIC: u64 = 1;
+pub const CLOCK_PROCESS_CPUTIME_ID: u64 = 2;
 pub const CLOCK_BOOTTIME: u64 = 7;
 /// `clock_nanosleep` flag: `request` is an absolute time on the clock.
 pub const TIMER_ABSTIME: u64 = 1;
@@ -62,7 +63,11 @@ pub fn clock_gettime<M: UserMemory>(
     clock: u64,
     address: u64,
 ) -> Result<u64, Errno> {
-    let time = now(context.process, clock)?;
+    let time = if clock == CLOCK_PROCESS_CPUTIME_ID {
+        context.process.process_cpu_ns().ok_or(Errno::EINVAL)?
+    } else {
+        now(context.process, clock)?
+    };
     context.memory.write(address, &encode_timespec(time))?;
     Ok(0)
 }

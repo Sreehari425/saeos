@@ -195,8 +195,8 @@ the headers and compiles every header under Clang `-std=c11 -Wall -Wextra -Werro
 
 `make initramfs-dev` builds `target/initramfs-dev.cpio` with the SDK headers
 under `/usr/include`, `libc.a` and `crt1.o` under `/usr/lib`, and the linker
-script at `/usr/lib/saeos/user.ld`. Boot the developer image with `make run-dev`
-and run `cat /usr/include/stdio.h` at the SaeOS prompt.
+script at `/usr/lib/saeos/user.ld`. See [Native C development and Lua](native-builds.md)
+for the complete developer image and its in-guest tools.
 
 `make nasm-port make-port` builds the two guest tools in
 `target/saeos-ports/bin`. `make c-sdk-test` boots the C startup, file, and

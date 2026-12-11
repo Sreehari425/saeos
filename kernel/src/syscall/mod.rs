@@ -115,6 +115,9 @@ pub trait ProcessOps {
     fn monotonic_ns(&self) -> u64;
     /// Nanoseconds since the Unix epoch, if the wall-clock time is known.
     fn realtime_ns(&self) -> Option<u64>;
+    fn process_cpu_ns(&self) -> Option<u64> {
+        None
+    }
     /// Sleep until `monotonic_ns()` reaches `deadline` (at least that long).
     fn sleep_until_ns(&self, deadline: u64);
     /// The calling thread's unique ID.
@@ -187,6 +190,7 @@ pub fn dispatch<M: UserMemory>(context: &Context<M>, number: u64, args: [u64; 6]
     let value = match number {
         READ => read(context, a0, a1, a2),
         WRITE => write(context, a0, a1, a2),
+        PREAD64 | PWRITE64 => positioned_io(context, a0, a1, a2, a3, number == PWRITE64),
         OPEN => open(context, a0, a1, a2 as u16),
         CLOSE => fd(a0).and_then(|fd| context.vfs.close(context.files, fd).map(|()| 0)),
         CLOSE_RANGE if a2 == 0 => context.files.close_range(a0 as u32, a1 as u32).map(|()| 0),
@@ -373,6 +377,12 @@ pub fn dispatch<M: UserMemory>(context: &Context<M>, number: u64, args: [u64; 6]
             context
                 .vfs
                 .chmod(&path, a1 as u16, &context.process.credentials())
+                .map(|()| 0)
+        }),
+        FCHMOD => fd(a0).and_then(|fd| {
+            context
+                .vfs
+                .fchmod(context.files, fd, a1 as u16, &context.process.credentials())
                 .map(|()| 0)
         }),
         CHOWN => path(context, a0).and_then(|path| {
@@ -830,6 +840,38 @@ fn write<M: UserMemory>(
     Ok(context
         .vfs
         .write_as(context.files, fd, &data, &context.process.credentials())? as u64)
+}
+
+fn positioned_io<M: UserMemory>(
+    context: &Context<M>,
+    fd_value: u64,
+    address: u64,
+    count: u64,
+    offset: u64,
+    write: bool,
+) -> Result<u64, Errno> {
+    if (offset as i64) < 0 {
+        return Err(Errno::EINVAL);
+    }
+    let fd = fd(fd_value)?;
+    let count = count.min(MAX_TRANSFER as u64) as usize;
+    check_range(address, count)?;
+    let mut data = alloc::vec![0u8; count];
+    let transferred = if write {
+        context.memory.read(address, &mut data)?;
+        context.vfs.write_at(
+            context.files,
+            fd,
+            offset,
+            &data,
+            &context.process.credentials(),
+        )?
+    } else {
+        let read = context.vfs.read_at(context.files, fd, offset, &mut data)?;
+        context.memory.write(address, &data[..read])?;
+        read
+    };
+    Ok(transferred as u64)
 }
 
 fn open<M: UserMemory>(
@@ -1314,6 +1356,24 @@ mod kernel {
 
         fn realtime_ns(&self) -> Option<u64> {
             crate::time::realtime_ns()
+        }
+
+        fn process_cpu_ns(&self) -> Option<u64> {
+            crate::scheduler::with_scheduler(|scheduler| {
+                let pid = scheduler.task(scheduler.current()?)?.process_id?;
+                let processes = PROCESSES.lock();
+                let process = processes.process(pid)?;
+                let now = crate::time::now_ns();
+                Some(
+                    process
+                        .threads
+                        .iter()
+                        .filter_map(|&id| scheduler.task(id))
+                        .fold(process.retired_cpu_ns, |total, thread| {
+                            total.saturating_add(thread.cpu_time_ns(now))
+                        }),
+                )
+            })
         }
 
         fn sleep_until_ns(&self, deadline: u64) {

@@ -41,7 +41,9 @@ impl Errno {
     pub const ENAMETOOLONG: Self = Self(36);
     pub const ENOSYS: Self = Self(38);
     pub const ENOTEMPTY: Self = Self(39);
+    pub const ENOMSG: Self = Self(42);
     pub const EOVERFLOW: Self = Self(75);
+    pub const EILSEQ: Self = Self(84);
     pub const ENOTSOCK: Self = Self(88);
     pub const EMSGSIZE: Self = Self(90);
     pub const EPROTONOSUPPORT: Self = Self(93);
@@ -92,7 +94,9 @@ impl Errno {
             36 => "ENAMETOOLONG",
             38 => "ENOSYS",
             39 => "ENOTEMPTY",
+            42 => "ENOMSG",
             75 => "EOVERFLOW",
+            84 => "EILSEQ",
             88 => "ENOTSOCK",
             90 => "EMSGSIZE",
             93 => "EPROTONOSUPPORT",

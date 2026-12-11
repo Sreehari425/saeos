@@ -244,6 +244,21 @@ impl Vfs {
 
     pub fn chmod(&self, path: &str, mode: u16, credentials: &Credentials) -> FsResult<()> {
         let (inode, _) = self.walk(path, credentials)?;
+        Self::chmod_inode(&*inode, mode, credentials)
+    }
+
+    pub fn fchmod(
+        &self,
+        files: &FileTable,
+        fd: Fd,
+        mode: u16,
+        credentials: &Credentials,
+    ) -> FsResult<()> {
+        let file = files.get(fd)?;
+        Self::chmod_inode(&*file.inode, mode, credentials)
+    }
+
+    fn chmod_inode(inode: &dyn Inode, mode: u16, credentials: &Credentials) -> FsResult<()> {
         inode.update_permissions(&|permissions| {
             if credentials.uid != 0 && credentials.uid != permissions.uid {
                 return Err(Errno::EPERM);
@@ -412,6 +427,25 @@ impl Vfs {
             InodeKind::Directory => Err(Errno::EISDIR),
             InodeKind::CharDevice | InodeKind::Socket | InodeKind::Pipe => Err(Errno::ESPIPE),
             InodeKind::File => file.inode.read_at(offset, buf),
+        }
+    }
+
+    pub fn write_at(
+        &self,
+        files: &FileTable,
+        fd: Fd,
+        offset: u64,
+        buf: &[u8],
+        credentials: &Credentials,
+    ) -> FsResult<usize> {
+        let file = files.get(fd)?;
+        if !file.flags.contains(OpenFlags::WRITE) {
+            return Err(Errno::EBADF);
+        }
+        match file.inode.kind() {
+            InodeKind::Directory => Err(Errno::EISDIR),
+            InodeKind::CharDevice | InodeKind::Socket | InodeKind::Pipe => Err(Errno::ESPIPE),
+            InodeKind::File => file.inode.write_at_as(offset, buf, credentials),
         }
     }
 

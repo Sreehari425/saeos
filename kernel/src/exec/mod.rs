@@ -29,14 +29,14 @@ const PAGE: u64 = elf::PAGE_SIZE;
 /// Top of the initial user stack. The page above it (just below
 /// `USER_TOP`) stays unmapped.
 pub const USER_STACK_TOP: u64 = USER_TOP - PAGE;
-pub const USER_STACK_PAGES: u64 = 32;
+// Compilers can recurse deeply while parsing; map stack pages on demand.
+pub const USER_STACK_PAGES: u64 = (8 * 1024 * 1024) / PAGE;
 /// Below the stack: one unmapped guard page. Programs load beneath it.
 pub const USER_STACK_GUARD: u64 = USER_STACK_TOP - (USER_STACK_PAGES + 1) * PAGE;
-/// Arguments and environment may use at most a quarter of the stack, as
-/// on Linux.
-const ARGUMENT_LIMIT: usize = (USER_STACK_PAGES * PAGE / 4) as usize;
+/// Bound the combined argument and environment data independently of stack size.
+const ARGUMENT_LIMIT: usize = 32 * 1024;
 /// Largest program file accepted.
-const MAX_PROGRAM_SIZE: u64 = 64 * 1024 * 1024;
+const MAX_PROGRAM_SIZE: u64 = 256 * 1024 * 1024;
 
 pub struct PreparedImage {
     pub space: AddressSpace,
@@ -86,7 +86,10 @@ fn read_program(path: &str, credentials: &Credentials) -> Result<Vec<u8>, Errno>
     if size > MAX_PROGRAM_SIZE {
         return Err(Errno::ENOEXEC);
     }
-    let mut file = alloc::vec![0u8; size as usize];
+    let mut file = Vec::new();
+    file.try_reserve_exact(size as usize)
+        .map_err(|_| Errno::ENOMEM)?;
+    file.resize(size as usize, 0);
     let mut filled = 0;
     while filled < file.len() {
         match inode.read_at(filled as u64, &mut file[filled..])? {

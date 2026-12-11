@@ -2,6 +2,7 @@
 """Generate a separate OpenSSL image manifest without altering the normal one."""
 
 import json
+import argparse
 from pathlib import Path
 import tomllib
 
@@ -9,6 +10,9 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--dev", action="store_true")
+    args = parser.parse_args()
     image = tomllib.loads((ROOT / "initramfs.toml").read_text())
     image["file"] = [f for f in image["file"] if not f.get("test", False)]
     for group in image.values():
@@ -44,6 +48,22 @@ def main():
     file("userspace/c-sdk/openssl/openssl.cnf", "/etc/ssl/openssl.cnf")
     for target in ["/etc/ssl/cert.pem", "/etc/ssl/certs/ca-certificates.crt"]:
         file("target/saeos-ports/distfiles/cacert-2026-12-03.pem", target)
+    if args.dev:
+        image.setdefault("directory", []).append(dict(target="/tmp", mode=0o777))
+        stage = "target/native-toolchain/stage"
+        for name in ["clang", "ld.lld", "ar", "ranlib"]:
+            file(f"{stage}/bin/{name}", f"/bin/{name}", 0o755)
+        file(f"{stage}/bin/ar", "/bin/llvm-ar", 0o755)
+        file(f"{stage}/bin/ranlib", "/bin/llvm-ranlib", 0o755)
+        for name in ["cc", "tar", "sha256sum"]:
+            file(f"target/dev-tools/x86_64-saeos/release/{name}", f"/bin/{name}", 0o755)
+        file("target/saeos-ports/bin/make", "/bin/make", 0o755)
+        file("target/saeos-sdk/lib/libm.a", "/usr/lib/libm.a")
+        file(f"{stage}/lib/saeos/libclang_rt.builtins.a", "/usr/lib/saeos/libclang_rt.builtins.a")
+        tree(f"{stage}/lib/clang", "/usr/lib/clang")
+        tree(f"{stage}/share/licenses/llvm", "/usr/share/licenses/llvm")
+        file("userspace/c-sdk/llvm/lua.sha256", "/usr/share/saeos-dev/lua.sha256")
+        file("docs/native-builds.md", "/usr/share/saeos-dev/README")
     lines = []
     for kind, items in image.items():
         for item in items:
@@ -51,7 +71,8 @@ def main():
             for key, value in item.items():
                 lines.append(f"{key} = {json.dumps(value)}")
             lines.append("")
-    (ROOT / "target/openssl-image.toml").write_text("\n".join(lines))
+    name = "dev-image.toml" if args.dev else "openssl-image.toml"
+    (ROOT / "target" / name).write_text("\n".join(lines))
 
 
 if __name__ == "__main__":

@@ -374,11 +374,36 @@ pub unsafe extern "C" fn perror(prefix: *const c_char) {
     unsafe { crate::c_stdio::fputc(b'\n'.into(), stream) };
 }
 
-type ExitHandler = extern "C" fn();
+#[c_api(header = "string.h")]
+pub unsafe extern "C" fn strerror_r(error: c_int, output: *mut c_char, size: usize) -> c_int {
+    let message = unsafe { c_bytes(strerror(error)) };
+    if size == 0 {
+        return Errno::ERANGE.0;
+    }
+    let length = message.len().min(size - 1);
+    unsafe {
+        ptr::copy_nonoverlapping(message.as_ptr().cast(), output, length);
+        output.add(length).write(0);
+    }
+    if length == message.len() {
+        0
+    } else {
+        Errno::ERANGE.0
+    }
+}
+
+enum ExitHandler {
+    Plain(extern "C" fn()),
+    WithArgument(unsafe extern "C" fn(*mut c_void), usize),
+}
 static EXIT_HANDLERS: Mutex<Vec<ExitHandler>> = Mutex::new(Vec::new());
 
 #[c_api(header = "stdlib.h")]
 pub extern "C" fn atexit(handler: extern "C" fn()) -> c_int {
+    register_exit_handler(ExitHandler::Plain(handler))
+}
+
+fn register_exit_handler(handler: ExitHandler) -> c_int {
     let mut list = EXIT_HANDLERS.lock();
     if list.try_reserve(1).is_err() {
         return -1;
@@ -387,11 +412,26 @@ pub extern "C" fn atexit(handler: extern "C" fn()) -> c_int {
     0
 }
 
+#[unsafe(no_mangle)]
+extern "C" fn __cxa_atexit(
+    handler: unsafe extern "C" fn(*mut c_void),
+    argument: *mut c_void,
+    _dso: *mut c_void,
+) -> c_int {
+    register_exit_handler(ExitHandler::WithArgument(
+        handler,
+        argument.expose_provenance(),
+    ))
+}
+
 pub(crate) fn run_exit_handlers() {
     loop {
         let handler = EXIT_HANDLERS.lock().pop();
         match handler {
-            Some(handler) => handler(),
+            Some(ExitHandler::Plain(handler)) => handler(),
+            Some(ExitHandler::WithArgument(handler, argument)) => unsafe {
+                handler(ptr::with_exposed_provenance_mut(argument))
+            },
             None => return,
         }
     }
@@ -420,15 +460,141 @@ pub unsafe extern "C" fn strtoumax(
     unsafe { strtoull(text, end, base) as uintmax_t }
 }
 
-#[c_api(header = "stdlib.h")]
-pub unsafe extern "C" fn strtod(text: *const c_char, end: *mut *mut c_char) -> f64 {
-    let bytes = unsafe { c_bytes(text) };
+fn exponent_end(bytes: &[u8], start: usize) -> Option<(usize, i32)> {
+    let negative = bytes.get(start) == Some(&b'-');
+    let mut cursor = start + usize::from(matches!(bytes.get(start), Some(b'-' | b'+')));
+    let digits = cursor;
+    let mut value = 0i32;
+    while let Some(&digit @ b'0'..=b'9') = bytes.get(cursor) {
+        value = value
+            .saturating_mul(10)
+            .saturating_add(i32::from(digit - b'0'));
+        cursor += 1;
+    }
+    (cursor != digits).then_some((cursor, if negative { -value } else { value }))
+}
+
+fn hex_float(mut rest: &[u8]) -> Option<(usize, f64, bool)> {
+    let input = rest;
+    let mut leading = 0u64;
+    let mut bit_count = 0i32;
+    let mut fractional_bits = 0i32;
+    let mut sticky = false;
+    let mut point = false;
+    let mut digits = false;
+    while let Some((&byte, next)) = rest.split_first() {
+        if byte == b'.' && !point {
+            point = true;
+            rest = next;
+            continue;
+        }
+        let Some(digit) = (byte as char).to_digit(16) else {
+            break;
+        };
+        digits = true;
+        rest = next;
+        if point {
+            fractional_bits = fractional_bits.saturating_add(4);
+        }
+        if bit_count == 0 && digit == 0 {
+            continue;
+        }
+        let width = if bit_count == 0 {
+            32 - digit.leading_zeros()
+        } else {
+            4
+        };
+        let keep = width.min(64u32.saturating_sub(bit_count as u32));
+        let discard = width - keep;
+        if keep != 0 {
+            leading = (leading << keep) | u64::from(digit >> discard);
+        }
+        sticky |= digit & ((1 << discard) - 1) != 0;
+        bit_count = bit_count.saturating_add(width as i32);
+    }
+    if !digits {
+        return None;
+    }
+    let mut used = input.len() - rest.len();
+    let mut exponent = 0i32;
+    if matches!(rest.first(), Some(b'p' | b'P'))
+        && let Some((end, value)) = exponent_end(input, used + 1)
+    {
+        used = end;
+        exponent = value;
+    }
+    if bit_count == 0 {
+        return Some((used, 0.0, false));
+    }
+    let highest = exponent
+        .saturating_sub(fractional_bits)
+        .saturating_add(bit_count - 1);
+    if highest > 1023 {
+        return Some((used, f64::INFINITY, true));
+    }
+    if highest < -1075 {
+        return Some((used, 0.0, true));
+    }
+    let kept = (highest + 1075).min(53) as u32;
+    let available = bit_count.min(64) as u32;
+    let mut significand;
+    if available > kept {
+        let discard = available - kept;
+        significand = leading.checked_shr(discard).unwrap_or(0);
+        let half = 1u64 << (discard - 1);
+        let lost = leading & (half | (half - 1));
+        if lost > half || (lost == half && (sticky || significand & 1 != 0)) {
+            significand += 1;
+        }
+    } else {
+        significand = leading << (kept - available);
+    }
+    let number = libm::ldexp(significand as f64, (highest - 52).max(-1074));
+    Some((
+        used,
+        number,
+        number.is_infinite() || number < f64::MIN_POSITIVE,
+    ))
+}
+
+/// Returns the value and the number of consumed bytes, including leading
+/// whitespace when there is a conversion.
+pub(crate) fn parse_double(bytes: &[u8]) -> (f64, usize, bool) {
     let start = bytes
         .iter()
-        .take_while(|&&byte| isspace(byte.into()) != 0)
+        .take_while(|&&b| isspace(b.into()) != 0)
         .count();
-    let mut cursor = start + usize::from(matches!(bytes.get(start), Some(b'-' | b'+')));
-    let whole = cursor;
+    let negative = bytes.get(start) == Some(&b'-');
+    let whole = start + usize::from(matches!(bytes.get(start), Some(b'-' | b'+')));
+    let rest = &bytes[whole..];
+    let starts = |word: &[u8]| {
+        rest.get(..word.len())
+            .is_some_and(|s| s.eq_ignore_ascii_case(word))
+    };
+    let signed = |value: f64| if negative { -value } else { value };
+    if starts(b"inf") {
+        let used = if starts(b"infinity") { 8 } else { 3 };
+        return (signed(f64::INFINITY), whole + used, false);
+    }
+    if starts(b"nan") {
+        let mut used = 3;
+        if rest.get(3) == Some(&b'(') {
+            let end = 4 + rest[4..]
+                .iter()
+                .take_while(|&&b| b.is_ascii_alphanumeric() || b == b'_')
+                .count();
+            if rest.get(end) == Some(&b')') {
+                used = end + 1;
+            }
+        }
+        return (signed(f64::NAN), whole + used, false);
+    }
+    if starts(b"0x")
+        && let Some((used, number, range)) = hex_float(&rest[2..])
+    {
+        return (signed(number), whole + 2 + used, range);
+    }
+    let mut cursor = whole;
     while bytes.get(cursor).is_some_and(u8::is_ascii_digit) {
         cursor += 1;
     }
@@ -442,35 +608,50 @@ pub unsafe extern "C" fn strtod(text: *const c_char, end: *mut *mut c_char) -> f
         digits += cursor - fraction;
     }
     if digits == 0 {
-        if !end.is_null() {
-            unsafe { end.write(text.cast_mut()) };
-        }
-        return 0.0;
+        return (0.0, 0, false);
     }
-    if matches!(bytes.get(cursor), Some(b'e' | b'E')) {
-        let mut exponent = cursor + 1;
-        if matches!(bytes.get(exponent), Some(b'-' | b'+')) {
-            exponent += 1;
-        }
-        let begin = exponent;
-        while bytes.get(exponent).is_some_and(u8::is_ascii_digit) {
-            exponent += 1;
-        }
-        if exponent != begin {
-            cursor = exponent;
-        }
-    }
-    if !end.is_null() {
-        unsafe { end.write(text.add(cursor).cast_mut()) };
+    let nonzero = bytes[whole..cursor]
+        .iter()
+        .any(|b| matches!(*b, b'1'..=b'9'));
+    if matches!(bytes.get(cursor), Some(b'e' | b'E'))
+        && let Some((end, _)) = exponent_end(bytes, cursor + 1)
+    {
+        cursor = end;
     }
     let number = core::str::from_utf8(&bytes[start..cursor])
         .unwrap()
         .parse::<f64>()
         .unwrap();
-    if number.is_infinite() {
+    (
+        number,
+        cursor,
+        number.is_infinite() || (nonzero && number.abs() < f64::MIN_POSITIVE),
+    )
+}
+
+#[c_api(header = "stdlib.h")]
+pub unsafe extern "C" fn strtod(text: *const c_char, end: *mut *mut c_char) -> f64 {
+    let (value, used, range) = parse_double(unsafe { c_bytes(text) });
+    if !end.is_null() {
+        unsafe { end.write(text.add(used).cast_mut()) };
+    }
+    if range {
         set_errno(Errno::ERANGE);
     }
-    number
+    value
+}
+
+#[c_api(header = "stdlib.h")]
+pub unsafe extern "C" fn strtof(text: *const c_char, end: *mut *mut c_char) -> f32 {
+    let value = unsafe { strtod(text, end) };
+    let narrowed = value as f32;
+    if value.is_finite()
+        && value != 0.0
+        && (narrowed.is_infinite() || narrowed.abs() < f32::MIN_POSITIVE)
+    {
+        set_errno(Errno::ERANGE);
+    }
+    narrowed
 }
 
 #[c_api(header = "stdlib.h")]
@@ -697,4 +878,123 @@ pub unsafe extern "C" fn strncat(
         destination.add(offset + count).write(0)
     };
     destination
+}
+
+#[c_api(header = "locale.h", name = "lconv")]
+#[repr(C)]
+pub struct LocaleConvention {
+    pub decimal_point: *mut c_char,
+    pub thousands_sep: *mut c_char,
+    pub grouping: *mut c_char,
+    pub int_curr_symbol: *mut c_char,
+    pub currency_symbol: *mut c_char,
+    pub mon_decimal_point: *mut c_char,
+    pub mon_thousands_sep: *mut c_char,
+    pub mon_grouping: *mut c_char,
+    pub positive_sign: *mut c_char,
+    pub negative_sign: *mut c_char,
+    pub int_frac_digits: c_char,
+    pub frac_digits: c_char,
+    pub p_cs_precedes: c_char,
+    pub p_sep_by_space: c_char,
+    pub n_cs_precedes: c_char,
+    pub n_sep_by_space: c_char,
+    pub p_sign_posn: c_char,
+    pub n_sign_posn: c_char,
+    pub int_p_cs_precedes: c_char,
+    pub int_p_sep_by_space: c_char,
+    pub int_n_cs_precedes: c_char,
+    pub int_n_sep_by_space: c_char,
+    pub int_p_sign_posn: c_char,
+    pub int_n_sign_posn: c_char,
+}
+
+#[thread_local]
+static mut C_LOCALE: LocaleConvention = LocaleConvention {
+    decimal_point: c".".as_ptr().cast_mut(),
+    thousands_sep: c"".as_ptr().cast_mut(),
+    grouping: c"".as_ptr().cast_mut(),
+    int_curr_symbol: c"".as_ptr().cast_mut(),
+    currency_symbol: c"".as_ptr().cast_mut(),
+    mon_decimal_point: c"".as_ptr().cast_mut(),
+    mon_thousands_sep: c"".as_ptr().cast_mut(),
+    mon_grouping: c"".as_ptr().cast_mut(),
+    positive_sign: c"".as_ptr().cast_mut(),
+    negative_sign: c"".as_ptr().cast_mut(),
+    int_frac_digits: c_char::MAX,
+    frac_digits: c_char::MAX,
+    p_cs_precedes: c_char::MAX,
+    p_sep_by_space: c_char::MAX,
+    n_cs_precedes: c_char::MAX,
+    n_sep_by_space: c_char::MAX,
+    p_sign_posn: c_char::MAX,
+    n_sign_posn: c_char::MAX,
+    int_p_cs_precedes: c_char::MAX,
+    int_p_sep_by_space: c_char::MAX,
+    int_n_cs_precedes: c_char::MAX,
+    int_n_sep_by_space: c_char::MAX,
+    int_p_sign_posn: c_char::MAX,
+    int_n_sign_posn: c_char::MAX,
+};
+
+#[c_api(header = "locale.h")]
+pub extern "C" fn localeconv() -> *mut LocaleConvention {
+    &raw mut C_LOCALE
+}
+
+#[c_api(header = "stdlib.h", name = "div_t", typedef)]
+#[repr(C)]
+pub struct DivResult {
+    pub quot: c_int,
+    pub rem: c_int,
+}
+
+#[c_api(header = "stdlib.h")]
+pub extern "C" fn div(a: c_int, b: c_int) -> DivResult {
+    DivResult {
+        quot: a / b,
+        rem: a % b,
+    }
+}
+
+#[c_api(header = "stdlib.h", name = "ldiv_t", typedef)]
+#[repr(C)]
+pub struct LdivResult {
+    pub quot: c_long,
+    pub rem: c_long,
+}
+
+#[c_api(header = "stdlib.h")]
+pub extern "C" fn ldiv(a: c_long, b: c_long) -> LdivResult {
+    LdivResult {
+        quot: a / b,
+        rem: a % b,
+    }
+}
+
+#[c_api(header = "stdlib.h", name = "lldiv_t", typedef)]
+#[repr(C)]
+pub struct LldivResult {
+    pub quot: c_longlong,
+    pub rem: c_longlong,
+}
+
+#[c_api(header = "stdlib.h")]
+pub extern "C" fn lldiv(a: c_longlong, b: c_longlong) -> LldivResult {
+    LldivResult {
+        quot: a / b,
+        rem: a % b,
+    }
+}
+
+#[c_api(header = "stdlib.h")]
+pub const MB_CUR_MAX: usize = 1;
+
+#[c_api(header = "string.h")]
+pub unsafe extern "C" fn strxfrm(output: *mut c_char, input: *const c_char, count: usize) -> usize {
+    let length = unsafe { c_bytes(input) }.len();
+    if length < count {
+        unsafe { ptr::copy_nonoverlapping(input, output, length + 1) };
+    }
+    length
 }

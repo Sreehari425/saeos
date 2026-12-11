@@ -21,6 +21,8 @@ pub mod nr {
     pub const RT_SIGPROCMASK: u64 = 14;
     pub const RT_SIGRETURN: u64 = 15;
     pub const IOCTL: u64 = 16;
+    pub const PREAD64: u64 = 17;
+    pub const PWRITE64: u64 = 18;
     pub const ACCESS: u64 = 21;
     pub const SCHED_YIELD: u64 = 24;
     pub const DUP: u64 = 32;
@@ -56,6 +58,7 @@ pub mod nr {
     pub const RMDIR: u64 = 84;
     pub const UNLINK: u64 = 87;
     pub const CHMOD: u64 = 90;
+    pub const FCHMOD: u64 = 91;
     pub const CHOWN: u64 = 92;
     pub const UMASK: u64 = 95;
     pub const GETUID: u64 = 102;

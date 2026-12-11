@@ -17,3 +17,24 @@ libsaeos-openssl = { path = "../libopenssl", optional = true }
 
 [features]
 openssl-https = ["dep:libsaeos-openssl"]
+native-dev = ["dep:miniz_oxide", "dep:saeos-crypto"]
+
+[dependencies.miniz_oxide]
+version = "0.8.9"
+optional = true
+
+[dependencies.saeos-crypto]
+path = "../../shared/crypto"
+optional = true
+
+[[bin]]
+name = "cc"
+required-features = ["native-dev"]
+
+[[bin]]
+name = "tar"
+required-features = ["native-dev"]
+
+[[bin]]
+name = "sha256sum"
+required-features = ["native-dev"]

@@ -94,6 +94,17 @@ pub struct TaskControlBlock {
 }
 
 impl TaskControlBlock {
+    pub fn cpu_time_ns(&self, now: Nanos) -> Nanos {
+        let running = if self.state == TaskState::Running {
+            now.saturating_sub(self.dispatched_at)
+        } else {
+            0
+        };
+        self.scheduler_entity.exec_runtime.saturating_add(running)
+    }
+}
+
+impl TaskControlBlock {
     pub fn new(task_id: TaskId, kernel_stack: KernelStack, name: &'static str) -> Self {
         Self {
             task_id,

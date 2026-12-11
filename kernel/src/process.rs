@@ -63,6 +63,7 @@ pub struct ProcessControlBlock {
     pub exec_leader: Option<TaskId>,
     /// Threads currently attached to this process (removed when reaped).
     pub threads: Vec<TaskId>,
+    pub retired_cpu_ns: u64,
     /// Live threads that have not yet entered `exit_thread`. Process-wide
     /// teardown (closing files, marking zombie, waking parent) runs when this
     /// transitions `1 -> 0`.
@@ -108,6 +109,7 @@ impl ProcessControlBlock {
             group_exit_status: None,
             exec_leader: None,
             threads: alloc::vec![thread],
+            retired_cpu_ns: 0,
             live_threads: 1,
             child_waiters: Vec::new(),
             references: 0,

@@ -5,7 +5,7 @@
 use crate::c::c_bytes;
 use crate::c_stdio::{File, stdout, write_formatted};
 use crate::errno::{Errno, set_errno};
-use alloc::{format, vec::Vec};
+use alloc::{format, string::String, vec::Vec};
 use core::ffi::{VaList, c_char, c_int, c_void};
 use core::ptr;
 use saeos_c_api_macros::c_api;
@@ -238,6 +238,126 @@ fn integer(
     output.field(spec, prefix, body, zeros, true)
 }
 
+fn hex_digits(value: f64, precision: Option<usize>, alternate: bool) -> String {
+    let bits = value.to_bits();
+    let mut exponent = ((bits >> 52) as i32 - 1023).max(-1022);
+    let mut significand = (bits & ((1 << 52) - 1)) | (u64::from(bits >> 52 != 0) << 52);
+    if value == 0.0 {
+        exponent = 0;
+    }
+    if let Some(digits) = precision.filter(|&p| p < 13) {
+        let discard = 52 - digits * 4;
+        let half = 1u64 << (discard - 1);
+        let removed = significand & ((half << 1) - 1);
+        significand >>= discard;
+        if removed > half || (removed == half && significand & 1 != 0) {
+            significand += 1;
+        }
+        significand <<= discard;
+    }
+    let whole = significand >> 52;
+    let fraction = format!("{:013x}", significand & ((1 << 52) - 1));
+    let digits = precision.unwrap_or_else(|| fraction.trim_end_matches('0').len());
+    let mut text = format!("{whole:x}");
+    if digits != 0 || alternate {
+        text.push('.');
+        text.push_str(&fraction[..digits.min(13)]);
+        text.extend(core::iter::repeat_n('0', digits.saturating_sub(13)));
+    }
+    text.push_str(&format!("p{exponent:+}"));
+    text
+}
+
+fn trim_fraction(text: &str) -> &str {
+    if text.contains('.') {
+        text.trim_end_matches('0').trim_end_matches('.')
+    } else {
+        text
+    }
+}
+
+fn float(output: &mut Output, mut spec: Spec, kind: u8, value: f64) -> Result<(), Errno> {
+    let precision = spec.precision.unwrap_or(6);
+    if precision > 1024 {
+        return Err(Errno::EOVERFLOW);
+    }
+    let lower = kind.to_ascii_lowercase();
+    let number = value.abs();
+    let mut body = if value.is_nan() {
+        String::from("nan")
+    } else if value.is_infinite() {
+        String::from("inf")
+    } else {
+        match lower {
+            b'f' => {
+                let mut text = format!("{number:.precision$}");
+                if precision == 0 && spec.alternate {
+                    text.push('.');
+                }
+                text
+            }
+            b'e' | b'g' => {
+                let significant = if lower == b'e' {
+                    precision + 1
+                } else {
+                    precision.max(1)
+                };
+                let scientific = format!("{:.*e}", significant - 1, number);
+                let (mantissa, exponent) = scientific.split_once('e').unwrap();
+                let exponent: i32 = exponent.parse().unwrap();
+                let trim = lower == b'g' && !spec.alternate;
+                if lower == b'g' && exponent >= -4 && exponent < significant as i32 {
+                    let places = (significant as i32 - 1 - exponent) as usize;
+                    let mut text = format!("{number:.places$}");
+                    if trim {
+                        text.truncate(trim_fraction(&text).len());
+                    } else if places == 0 {
+                        text.push('.');
+                    }
+                    text
+                } else {
+                    let head = if trim {
+                        trim_fraction(mantissa)
+                    } else {
+                        mantissa
+                    };
+                    let point = if spec.alternate && !head.contains('.') {
+                        "."
+                    } else {
+                        ""
+                    };
+                    format!("{head}{point}e{exponent:+03}")
+                }
+            }
+            b'a' => hex_digits(number, spec.precision, spec.alternate),
+            _ => unreachable!(),
+        }
+    };
+    if kind.is_ascii_uppercase() {
+        body.make_ascii_uppercase();
+    }
+    let sign = spec.sign(value.is_sign_negative());
+    let mut prefix = [0; 3];
+    prefix[..sign.len()].copy_from_slice(sign);
+    let mut prefix_len = sign.len();
+    if lower == b'a' && value.is_finite() {
+        prefix[prefix_len..prefix_len + 2].copy_from_slice(if kind == b'a' {
+            b"0x"
+        } else {
+            b"0X"
+        });
+        prefix_len += 2;
+    }
+    spec.precision = None;
+    output.field(
+        &spec,
+        &prefix[..prefix_len],
+        body.as_bytes(),
+        0,
+        value.is_finite(),
+    )
+}
+
 unsafe fn format(
     output: &mut Output,
     mut format: &[u8],
@@ -291,23 +411,11 @@ unsafe fn format(
                     output.field(&spec, b"", bytes, 0, false)?;
                 }
             }
-            b'f' | b'F' if !matches!(spec.length, Length::LongDouble) => {
+            b'a' | b'A' | b'e' | b'E' | b'f' | b'F' | b'g' | b'G'
+                if !matches!(spec.length, Length::LongDouble) =>
+            {
                 let value = unsafe { args.next_arg::<f64>() };
-                let precision = spec.precision.unwrap_or(6);
-                if precision > 1024 {
-                    return Err(Errno::EOVERFLOW);
-                }
-                let mut body = format!("{:.*}", precision, value.abs());
-                if kind == b'F' {
-                    body.make_ascii_uppercase();
-                }
-                if spec.alternate && precision == 0 && value.is_finite() {
-                    body.push('.');
-                }
-                let sign = spec.sign(value.is_sign_negative());
-                let mut spec = spec;
-                spec.precision = None;
-                output.field(&spec, sign, body.as_bytes(), 0, value.is_finite())?;
+                float(output, spec, kind, value)?;
             }
             _ => return Err(Errno::EINVAL),
         }
@@ -501,6 +609,21 @@ pub unsafe extern "C" fn vsscanf(
                 }
                 offset += size;
             }
+            b'a' | b'A' | b'e' | b'E' | b'f' | b'F' | b'g' | b'G' => {
+                let (value, used, _) = crate::c_std::parse_double(field);
+                if used == 0 {
+                    return assignments;
+                }
+                if !discard {
+                    if matches!(length, Length::Wide) {
+                        unsafe { args.next_arg::<*mut f64>().write(value) };
+                    } else {
+                        unsafe { args.next_arg::<*mut f32>().write(value as f32) };
+                    }
+                    assignments += 1;
+                }
+                offset += used;
+            }
             b'd' | b'i' | b'u' | b'o' | b'x' | b'X' | b'n' => {
                 let value = if kind == b'n' {
                     offset as u64
@@ -558,4 +681,38 @@ pub unsafe extern "C" fn vsscanf(
 #[c_api(header = "stdio.h")]
 pub unsafe extern "C" fn sscanf(text: *const c_char, spec: *const c_char, args: ...) -> c_int {
     unsafe { vsscanf(text, spec, args) }
+}
+
+#[c_api(header = "stdio.h")]
+pub unsafe extern "C" fn vasprintf(
+    buffer: *mut *mut c_char,
+    spec: *const c_char,
+    args: VaList<'_>,
+) -> c_int {
+    let mut output = Output { destination: Destination::Stream(Vec::new()), count: 0 };
+    let status = unsafe { format(&mut output, c_bytes(spec), args) };
+    let count = result(status, output.count);
+    if count < 0 {
+        return -1;
+    }
+    let Destination::Stream(bytes) = output.destination else { unreachable!() };
+    let allocated = crate::c::malloc(bytes.len() + 1).cast::<c_char>();
+    if allocated.is_null() {
+        return -1;
+    }
+    unsafe {
+        ptr::copy_nonoverlapping(bytes.as_ptr().cast(), allocated, bytes.len());
+        allocated.add(bytes.len()).write(0);
+        buffer.write(allocated);
+    }
+    count
+}
+
+#[c_api(header = "stdio.h")]
+pub unsafe extern "C" fn asprintf(
+    buffer: *mut *mut c_char,
+    spec: *const c_char,
+    args: ...,
+) -> c_int {
+    unsafe { vasprintf(buffer, spec, args) }
 }

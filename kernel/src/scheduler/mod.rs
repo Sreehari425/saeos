@@ -353,7 +353,17 @@ pub fn reaper_task() -> ! {
             with_scheduler(|scheduler| scheduler.has_exited_tasks())
         });
         let mut reaped_any = false;
-        while let Some(task) = with_scheduler(|scheduler| scheduler.reap_one().ok().flatten()) {
+        while let Some(task) = with_scheduler(|scheduler| {
+            let task = scheduler.reap_one().ok().flatten()?;
+            if let Some(pid) = task.process_id
+                && let Some(process) = PROCESSES.lock().process_mut(pid)
+            {
+                process.retired_cpu_ns = process
+                    .retired_cpu_ns
+                    .saturating_add(task.scheduler_entity.exec_runtime);
+            }
+            Some(task)
+        }) {
             reaped_any = true;
             if let Some(process) = task.process_id {
                 let signaled = {

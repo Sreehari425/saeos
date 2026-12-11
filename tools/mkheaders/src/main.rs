@@ -18,7 +18,20 @@ use syn::{Item, Visibility};
 
 /// Non-header runtime entry symbols in `libsaeos` that are intentionally
 /// exported via Rust or assembly without `#[c_api(...)]`.
-const INTERNAL_EXPORTS: &[&str] = &["_start", "__saeos_start_c", "saeos_main", "saeos_sigreturn"];
+const INTERNAL_EXPORTS: &[&str] = &[
+    "_start",
+    "__saeos_start_c",
+    "saeos_main",
+    "saeos_sigreturn",
+    "__cxa_atexit",
+    "__cxa_thread_atexit",
+    "_Unwind_GetIP",
+    "_Unwind_SetIP",
+    "_Unwind_SetGR",
+    "_Unwind_GetRegionStart",
+    "_Unwind_GetLanguageSpecificData",
+    "strtold",
+];
 
 /// Prototypes emitted statically in `string.h` and provided by
 /// `compiler-builtins` (`compiler-builtins-mem`) rather than `libsaeos`.
@@ -425,6 +438,8 @@ fn render_header_file(header_name: &str, buckets: &HeaderBuckets) -> String {
         }
     }
 
+    out.push_str("\n#ifdef __cplusplus\nextern \"C\" {\n#endif\n");
+
     if !tpl.pre_decls.is_empty() {
         out.push('\n');
         out.push_str(tpl.pre_decls);
@@ -474,10 +489,17 @@ fn render_header_file(header_name: &str, buckets: &HeaderBuckets) -> String {
     if !buckets.functions.is_empty() {
         out.push('\n');
         for func in &buckets.functions {
-            out.push_str(func);
+            if let Some(declaration) = func.strip_prefix("_Noreturn ") {
+                out.push_str("__attribute__((__noreturn__)) ");
+                out.push_str(declaration);
+            } else {
+                out.push_str(func);
+            }
             out.push('\n');
         }
     }
+
+    out.push_str("\n#ifdef __cplusplus\n}\n#endif\n");
 
     if !tpl.post_macros.is_empty() {
         out.push('\n');

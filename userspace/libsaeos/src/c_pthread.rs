@@ -534,3 +534,8 @@ pub unsafe extern "C" fn pthread_attr_setdetachstate(p: *mut pthread_attr_t, v: 
 pub extern "C" fn pthread_exit(value: *mut c_void) -> ! {
     thread::exit_c(value as usize)
 }
+
+#[c_api(header = "pthread.h")]
+pub extern "C" fn pthread_detach(_thread: pthread_t) -> c_int {
+    crate::errno::Errno::ENOTSUP.0
+}

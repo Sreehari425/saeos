@@ -53,6 +53,12 @@ pub type clockid_t = c_int;
 pub const CLOCK_REALTIME: clockid_t = 0;
 #[c_api(header = "time.h")]
 pub const CLOCK_MONOTONIC: clockid_t = 1;
+#[c_api(header = "time.h")]
+pub const CLOCK_PROCESS_CPUTIME_ID: clockid_t = 2;
+#[c_api(header = "time.h")]
+pub type clock_t = c_long;
+#[c_api(header = "time.h")]
+pub const CLOCKS_PER_SEC: clock_t = 1_000_000;
 
 #[c_api(header = "time.h", name = "timespec")]
 #[repr(C)]
@@ -243,6 +249,10 @@ pub const SIGQUIT: c_int = 3;
 #[c_api(header = "signal.h")]
 pub const SIGILL: c_int = 4;
 #[c_api(header = "signal.h")]
+pub const SIGTRAP: c_int = 5;
+#[c_api(header = "signal.h")]
+pub const SIGBUS: c_int = 7;
+#[c_api(header = "signal.h")]
 pub const SIGABRT: c_int = 6;
 #[c_api(header = "signal.h")]
 pub const SIGFPE: c_int = 8;
@@ -260,6 +270,16 @@ pub const SIGTERM: c_int = 15;
 pub const SIGCHLD: c_int = 17;
 #[c_api(header = "signal.h")]
 pub const SIGWINCH: c_int = 28;
+#[c_api(header = "signal.h")]
+pub const SIGUSR2: c_int = 12;
+#[c_api(header = "signal.h")]
+pub const SA_SIGINFO: c_int = 4;
+#[c_api(header = "signal.h")]
+pub const SA_ONSTACK: c_int = 0x0800_0000;
+#[c_api(header = "signal.h")]
+pub const SA_RESETHAND: c_int = 0x8000_0000_u32 as c_int;
+#[c_api(header = "signal.h")]
+pub const SA_NODEFER: c_int = 0x4000_0000;
 #[c_api(header = "signal.h")]
 pub const SA_RESTART: c_int = 0x10000000;
 #[c_api(header = "signal.h")]
@@ -318,3 +338,47 @@ pub const LC_MONETARY: c_int = 4;
 pub const LC_MESSAGES: c_int = 5;
 #[c_api(header = "locale.h")]
 pub const LC_ALL: c_int = 6;
+
+// ---- <sys/mman.h> ----
+
+#[c_api(header = "sys/mman.h")]
+pub const PROT_NONE: c_int = 0;
+#[c_api(header = "sys/mman.h")]
+pub const PROT_READ: c_int = 1;
+#[c_api(header = "sys/mman.h")]
+pub const PROT_WRITE: c_int = 2;
+#[c_api(header = "sys/mman.h")]
+pub const PROT_EXEC: c_int = 4;
+#[c_api(header = "sys/mman.h")]
+pub const MAP_SHARED: c_int = 1;
+#[c_api(header = "sys/mman.h")]
+pub const MAP_PRIVATE: c_int = 2;
+#[c_api(header = "sys/mman.h")]
+pub const MAP_ANONYMOUS: c_int = 0x20;
+#[c_api(header = "sys/mman.h")]
+pub const MAP_ANON: c_int = 0x20;
+
+// ---- <fenv.h> ----
+
+#[c_api(header = "fenv.h")]
+pub const FE_TONEAREST: c_int = 0;
+#[c_api(header = "fenv.h")]
+pub const FE_DOWNWARD: c_int = 0x400;
+#[c_api(header = "fenv.h")]
+pub const FE_UPWARD: c_int = 0x800;
+#[c_api(header = "fenv.h")]
+pub const FE_TOWARDZERO: c_int = 0xc00;
+#[c_api(header = "fenv.h")]
+pub const FE_INVALID: c_int = 0x01;
+#[c_api(header = "fenv.h")]
+pub const FE_DIVBYZERO: c_int = 0x04;
+#[c_api(header = "fenv.h")]
+pub const FE_OVERFLOW: c_int = 0x08;
+#[c_api(header = "fenv.h")]
+pub const FE_UNDERFLOW: c_int = 0x10;
+#[c_api(header = "fenv.h")]
+pub const FE_INEXACT: c_int = 0x20;
+#[c_api(header = "fenv.h")]
+pub const FE_ALL_EXCEPT: c_int = 0x3d;
+#[c_api(header = "fenv.h")]
+pub type fexcept_t = core::ffi::c_uint;

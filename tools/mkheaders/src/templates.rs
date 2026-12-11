@@ -13,6 +13,154 @@ pub struct HeaderTemplate {
 
 pub fn template_for(header: &str) -> HeaderTemplate {
     match header {
+        "sys/un.h" => HeaderTemplate {
+            guard: Some("_SAEOS_SYS_UN_H"),
+            includes: &["<sys/socket.h>"],
+            pre_decls: "struct sockaddr_un { unsigned short sun_family; char sun_path[108]; };",
+            mid_macros: "",
+            post_macros: "",
+        },
+        "sysexits.h" => HeaderTemplate {
+            guard: Some("_SAEOS_SYSEXITS_H"),
+            includes: &[],
+            pre_decls: "",
+            mid_macros: "\
+#define EX_OK 0\n\
+#define EX_USAGE 64\n\
+#define EX_DATAERR 65\n\
+#define EX_NOINPUT 66\n\
+#define EX_NOUSER 67\n\
+#define EX_NOHOST 68\n\
+#define EX_UNAVAILABLE 69\n\
+#define EX_SOFTWARE 70\n\
+#define EX_OSERR 71\n\
+#define EX_OSFILE 72\n\
+#define EX_CANTCREAT 73\n\
+#define EX_IOERR 74\n\
+#define EX_TEMPFAIL 75\n\
+#define EX_PROTOCOL 76\n\
+#define EX_NOPERM 77\n\
+#define EX_CONFIG 78",
+            post_macros: "",
+        },
+        "nl_types.h" => HeaderTemplate {
+            guard: Some("_SAEOS_NL_TYPES_H"),
+            includes: &[],
+            pre_decls: "typedef void *nl_catd;\n#define NL_CAT_LOCALE 1\n#define NL_SETD 1",
+            mid_macros: "\
+static inline nl_catd catopen(const char *name, int flag) { (void)name; (void)flag; return (nl_catd)-1; }\n\
+static inline char *catgets(nl_catd cat, int set, int msg, const char *dflt) { (void)cat; (void)set; (void)msg; return (char *)dflt; }\n\
+static inline int catclose(nl_catd cat) { (void)cat; return -1; }",
+            post_macros: "",
+        },
+        "dlfcn.h" => HeaderTemplate {
+            guard: Some("_SAEOS_DLFCN_H"),
+            includes: &[],
+            pre_decls: "typedef struct { const char *dli_fname; void *dli_fbase; const char *dli_sname; void *dli_saddr; } Dl_info;\n#define RTLD_LAZY 1\n#define RTLD_NOW 2\n#define RTLD_GLOBAL 0x100\n#define RTLD_LOCAL 0",
+            mid_macros: "\
+static inline void *dlopen(const char *path, int flags) { (void)path; (void)flags; return (void *)0; }\n\
+static inline void *dlsym(void *handle, const char *name) { (void)handle; (void)name; return (void *)0; }\n\
+static inline int dlclose(void *handle) { (void)handle; return -1; }\n\
+static inline char *dlerror(void) { return (char *)\"dynamic loading is not supported\"; }\n\
+static inline int dladdr(const void *addr, Dl_info *info) { (void)addr; (void)info; return 0; }",
+            post_macros: "",
+        },
+        "limits.h" => HeaderTemplate {
+            guard: Some("_SAEOS_LIMITS_H"),
+            includes: &[],
+            pre_decls: "",
+            mid_macros: "#define PATH_MAX 4096\n#define NAME_MAX 255\n#define PIPE_BUF 4096\n#define IOV_MAX 1024\n#define ARG_MAX 131072\n#define _POSIX_ARG_MAX 4096\n#if __has_include_next(<limits.h>)\n#include_next <limits.h>\n#endif",
+            post_macros: "",
+        },
+        "sys/utsname.h" => HeaderTemplate {
+            guard: Some("_SAEOS_SYS_UTSNAME_H"),
+            includes: &[],
+            pre_decls: "struct utsname { char sysname[65]; char nodename[65]; char release[65]; char version[65]; char machine[65]; };",
+            mid_macros: "",
+            post_macros: "",
+        },
+        "sys/statvfs.h" => HeaderTemplate {
+            guard: Some("_SAEOS_SYS_STATVFS_H"),
+            includes: &[],
+            pre_decls: "struct statvfs { unsigned long f_bsize; unsigned long f_frsize; unsigned long f_blocks; unsigned long f_bfree; unsigned long f_bavail; unsigned long f_files; unsigned long f_ffree; unsigned long f_favail; unsigned long f_fsid; unsigned long f_flag; unsigned long f_namemax; };",
+            mid_macros: "",
+            post_macros: "",
+        },
+        "sys/resource.h" => HeaderTemplate {
+            guard: Some("_SAEOS_SYS_RESOURCE_H"),
+            includes: &["<sys/time.h>"],
+            pre_decls: "typedef unsigned long rlim_t;\nstruct rlimit { rlim_t rlim_cur; rlim_t rlim_max; };\n#define RLIM_INFINITY (~0UL)\n#define RLIMIT_STACK 3",
+            mid_macros: "",
+            post_macros: "",
+        },
+        "sched.h" => HeaderTemplate {
+            guard: Some("_SAEOS_SCHED_H"),
+            includes: &[],
+            pre_decls: "",
+            mid_macros: "",
+            post_macros: "",
+        },
+        "fenv.h" => HeaderTemplate {
+            guard: Some("_SAEOS_FENV_H"),
+            includes: &[],
+            pre_decls: "",
+            mid_macros: "",
+            post_macros: "",
+        },
+        "wchar.h" => HeaderTemplate {
+            guard: Some("_SAEOS_WCHAR_H"),
+            includes: &["<stdint.h>", "<stddef.h>", "<stdio.h>", "<time.h>"],
+            pre_decls: "",
+            mid_macros: "typedef __WINT_TYPE__ wint_t;\n#define WEOF ((wint_t)-1)",
+            post_macros: "",
+        },
+        "wctype.h" => HeaderTemplate {
+            guard: Some("_SAEOS_WCTYPE_H"),
+            includes: &[],
+            pre_decls: "typedef __WINT_TYPE__ wint_t;\ntypedef unsigned int wctype_t;",
+            mid_macros: "",
+            post_macros: "",
+        },
+        "sys/mman.h" => HeaderTemplate {
+            guard: Some("_SAEOS_SYS_MMAN_H"),
+            includes: &["<stddef.h>", "<sys/types.h>"],
+            pre_decls: "",
+            mid_macros: "#define MAP_FAILED ((void *)-1)\n#define MS_ASYNC 1\n#define MS_INVALIDATE 2\n#define MS_SYNC 4\n#define MADV_NORMAL 0\n#define MADV_RANDOM 1\n#define MADV_SEQUENTIAL 2\n#define MADV_WILLNEED 3\n#define MADV_DONTNEED 4",
+            post_macros: "",
+        },
+        "setjmp.h" => HeaderTemplate {
+            guard: Some("_SAEOS_SETJMP_H"),
+            includes: &[],
+            pre_decls: "typedef unsigned long jmp_buf[9];",
+            mid_macros: "int setjmp(unsigned long *) __attribute__((__returns_twice__));\nint _setjmp(unsigned long *) __attribute__((__returns_twice__));",
+            post_macros: "",
+        },
+        "math.h" => HeaderTemplate {
+            guard: Some("_SAEOS_MATH_H"),
+            includes: &[],
+            pre_decls: "",
+            mid_macros: "\
+#define HUGE_VAL (__builtin_huge_val())\n\
+#define HUGE_VALF (__builtin_huge_valf())\n\
+#define INFINITY (__builtin_inff())\n\
+#define NAN (__builtin_nanf(\"\"))\n\
+#define FP_NAN 0\n\
+#define FP_INFINITE 1\n\
+#define FP_NORMAL 2\n\
+#define FP_SUBNORMAL 3\n\
+#define FP_ZERO 4\n\
+#define FP_ILOGB0 (-__INT_MAX__ - 1)\n\
+#define FP_ILOGBNAN __INT_MAX__\n\
+#ifndef __cplusplus\n\
+#define isnan(x) __builtin_isnan(x)\n\
+#define isinf(x) __builtin_isinf(x)\n\
+#define isfinite(x) __builtin_isfinite(x)\n\
+#define isnormal(x) __builtin_isnormal(x)\n\
+#define signbit(x) __builtin_signbit(x)\n\
+#define fpclassify(x) __builtin_fpclassify(FP_NAN, FP_INFINITE, FP_NORMAL, FP_SUBNORMAL, FP_ZERO, x)\n\
+#endif",
+            post_macros: "",
+        },
         "sys/socket.h" => HeaderTemplate {
             guard: Some("_SAEOS_SYS_SOCKET_H"),
             includes: &["<stddef.h>", "<stdint.h>", "<sys/types.h>"],
@@ -58,7 +206,7 @@ pub fn template_for(header: &str) -> HeaderTemplate {
         "sys/ioctl.h" => HeaderTemplate {
             guard: Some("_SAEOS_SYS_IOCTL_H"),
             includes: &["<stddef.h>"],
-            pre_decls: "",
+            pre_decls: "struct winsize { unsigned short ws_row; unsigned short ws_col; unsigned short ws_xpixel; unsigned short ws_ypixel; };\n#define TIOCGWINSZ 0x5413",
             mid_macros: "",
             post_macros: "",
         },
@@ -136,7 +284,7 @@ struct ar_hdr {
         "fcntl.h" => HeaderTemplate {
             guard: Some("_SAEOS_FCNTL_H"),
             includes: &["<sys/types.h>"],
-            pre_decls: "",
+            pre_decls: "struct flock { short l_type; short l_whence; off_t l_start; off_t l_len; pid_t l_pid; };\n#define F_RDLCK 0\n#define F_WRLCK 1\n#define F_UNLCK 2\n#define F_GETLK 5\n#define F_SETLK 6\n#define F_SETLKW 7\n#define AT_FDCWD (-100)\n#define AT_SYMLINK_NOFOLLOW 0x100\n#define AT_REMOVEDIR 0x200\n#define AT_EACCESS 0x200\n#define O_NOFOLLOW 0400000",
             mid_macros: "",
             post_macros: "",
         },
@@ -256,7 +404,7 @@ struct ar_hdr {
             guard: Some("_SAEOS_STDLIB_H"),
             includes: &["<stddef.h>"],
             pre_decls: "",
-            mid_macros: "",
+            mid_macros: "long double strtold(const char *, char **);",
             post_macros: "",
         },
         "string.h" => HeaderTemplate {
@@ -265,7 +413,7 @@ struct ar_hdr {
             pre_decls: "",
             // Supplied directly by compiler-builtins (`compiler-builtins-mem`).
             mid_macros: "\
-void *memcpy(void *restrict, const void *restrict, size_t);
+void *memcpy(void *__restrict, const void *__restrict, size_t);
 void *memmove(void *, const void *, size_t);
 void *memset(void *, int, size_t);
 int memcmp(const void *, const void *, size_t);",
@@ -345,7 +493,7 @@ int memcmp(const void *, const void *, size_t);",
             guard: Some("_SAEOS_UNISTD_H"),
             includes: &["<sys/types.h>"],
             pre_decls: "",
-            mid_macros: "",
+            mid_macros: "#define _PC_LINK_MAX 0\n#define _PC_NAME_MAX 3\n#define _PC_PATH_MAX 4",
             post_macros: "",
         },
         other => panic!("missing template for allowed header `{other}`"),

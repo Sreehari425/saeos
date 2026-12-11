@@ -80,20 +80,17 @@ pub extern "C" fn _exit(code: c_int) -> ! {
     raw::exit_now(code)
 }
 
-/// `malloc` blocks carry their size just before the returned pointer (C's
-/// `free` does not pass it); 16 bytes keep the 16-byte alignment C expects.
-const HEADER: usize = 16;
+// Store the requested size and actual alignment in the last two machine
+// words before the payload. The allocation has one alignment unit of padding.
+const MALLOC_ALIGN: usize = 16;
 
-fn layout(total: usize) -> Option<Layout> {
-    Layout::from_size_align(total, HEADER).ok()
+fn allocation_layout(size: usize, alignment: usize) -> Option<Layout> {
+    Layout::from_size_align(size.checked_add(alignment)?, alignment).ok()
 }
 
-#[c_api(header = "stdlib.h")]
-pub extern "C" fn malloc(size: usize) -> *mut c_void {
-    let Some((total, layout)) = size
-        .checked_add(HEADER)
-        .and_then(|total| Some((total, layout(total)?)))
-    else {
+fn allocate_aligned(size: usize, alignment: usize) -> *mut c_void {
+    let alignment = alignment.max(MALLOC_ALIGN);
+    let Some(layout) = allocation_layout(size, alignment) else {
         set_errno(Errno::ENOMEM);
         return core::ptr::null_mut();
     };
@@ -102,21 +99,59 @@ pub extern "C" fn malloc(size: usize) -> *mut c_void {
         set_errno(Errno::ENOMEM);
         return base.cast();
     }
+    let payload = unsafe { base.add(alignment).cast::<usize>() };
     unsafe {
-        (base as *mut usize).write(total);
-        base.add(HEADER).cast()
+        payload.sub(2).write(size);
+        payload.sub(1).write(alignment);
     }
+    payload.cast()
+}
+
+#[c_api(header = "stdlib.h")]
+pub extern "C" fn malloc(size: usize) -> *mut c_void {
+    allocate_aligned(size, MALLOC_ALIGN)
+}
+
+#[c_api(header = "stdlib.h")]
+pub extern "C" fn aligned_alloc(alignment: usize, size: usize) -> *mut c_void {
+    if !alignment.is_power_of_two() || !size.is_multiple_of(alignment) {
+        set_errno(Errno::EINVAL);
+        return core::ptr::null_mut();
+    }
+    allocate_aligned(size, alignment)
+}
+
+#[c_api(header = "stdlib.h")]
+pub unsafe extern "C" fn posix_memalign(
+    output: *mut *mut c_void,
+    alignment: usize,
+    size: usize,
+) -> c_int {
+    if !alignment.is_power_of_two() || alignment < size_of::<*mut c_void>() {
+        return Errno::EINVAL.0;
+    }
+    let saved = crate::errno::errno();
+    let result = allocate_aligned(size, alignment);
+    set_errno(saved);
+    if result.is_null() {
+        return Errno::ENOMEM.0;
+    }
+    unsafe { output.write(result) };
+    0
 }
 
 #[c_api(header = "stdlib.h")]
 pub unsafe extern "C" fn free(block: *mut c_void) {
-    if block.is_null() {
-        return;
-    }
-    unsafe {
-        let base = block.cast::<u8>().sub(HEADER);
-        let total = (base as *const usize).read();
-        dealloc(base, layout(total).expect("malloc'd block"));
+    if !block.is_null() {
+        let payload = block.cast::<usize>();
+        unsafe {
+            let size = payload.sub(2).read();
+            let alignment = payload.sub(1).read();
+            dealloc(
+                block.cast::<u8>().sub(alignment),
+                allocation_layout(size, alignment).expect("malloc'd block"),
+            );
+        }
     }
 }
 
@@ -142,20 +177,28 @@ pub unsafe extern "C" fn realloc(block: *mut c_void, size: usize) -> *mut c_void
         unsafe { free(block) };
         return core::ptr::null_mut();
     }
-    let Some(total) = size.checked_add(HEADER) else {
-        set_errno(Errno::ENOMEM);
-        return core::ptr::null_mut();
-    };
     unsafe {
-        let base = block.cast::<u8>().sub(HEADER);
-        let old = (base as *const usize).read();
-        let new = resize(base, layout(old).expect("malloc'd block"), total);
+        let payload = block.cast::<usize>();
+        let old = payload.sub(2).read();
+        let alignment = payload.sub(1).read();
+        let Some(new_layout) = allocation_layout(size, alignment) else {
+            set_errno(Errno::ENOMEM);
+            return core::ptr::null_mut();
+        };
+        let base = block.cast::<u8>().sub(alignment);
+        let new = resize(
+            base,
+            allocation_layout(old, alignment).unwrap(),
+            new_layout.size(),
+        );
         if new.is_null() {
             set_errno(Errno::ENOMEM);
             return new.cast();
         }
-        (new as *mut usize).write(total);
-        new.add(HEADER).cast()
+        let payload = new.add(alignment).cast::<usize>();
+        payload.sub(2).write(size);
+        payload.sub(1).write(alignment);
+        payload.cast()
     }
 }
 
