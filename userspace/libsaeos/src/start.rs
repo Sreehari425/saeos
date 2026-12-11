@@ -72,6 +72,10 @@ unsafe fn init(stack: *const u64) -> StartInfo {
     // Thread-local storage first: errno lives there.
     crate::tls::init(&info);
     crate::env::init(info);
+    #[cfg(feature = "c-runtime")]
+    unsafe {
+        crate::c::environ = info.envp.cast_mut().cast();
+    }
     info
 }
 
@@ -96,7 +100,6 @@ unsafe extern "C" fn __saeos_start_c(stack: *const u64) -> ! {
 
     let info = unsafe { init(stack) };
     let envp = info.envp.cast_mut().cast();
-    unsafe { crate::c::environ = envp };
     let status = unsafe { main(info.argc as c_int, info.argv.cast_mut().cast(), envp) };
     crate::c::exit(status)
 }

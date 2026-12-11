@@ -41,6 +41,8 @@ pub enum MaskHow {
 
 core::arch::global_asm!(
     ".pushsection .text.saeos_sigreturn",
+    ".global saeos_sigreturn",
+    ".hidden saeos_sigreturn",
     "saeos_sigreturn:",
     "mov eax, {syscall}",
     "syscall",

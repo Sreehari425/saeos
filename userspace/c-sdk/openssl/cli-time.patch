@@ -1,0 +1,67 @@
+--- a/apps/lib/apps.c
++++ b/apps/lib/apps.c
+@@ -2863,6 +2863,26 @@
+     return ret;
+ }
+ 
++#elif defined(__saeos__)
++/* SAEOS exposes elapsed time, not per-process CPU accounting. */
++double app_tminterval(int stop, int usertime)
++{
++    static struct timespec started;
++    struct timespec now;
++    static int warned;
++    if (usertime && !warned) {
++        BIO_printf(bio_err, "SAEOS: CPU timing unavailable; reporting elapsed time.\n");
++        warned = 1;
++    }
++    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0)
++        return 0;
++    if (stop == TM_START) {
++        started = now;
++        return 0;
++    }
++    return (now.tv_sec - started.tv_sec) + (now.tv_nsec - started.tv_nsec) * 1e-9;
++}
++
+ #elif defined(_SC_CLK_TCK) /* by means of unistd.h */
+ #include <sys/times.h>
+ 
+--- a/apps/include/log.h
++++ b/apps/include/log.h
+@@ -12,7 +12,7 @@
+ 
+ #include <openssl/bio.h>
+ #if !defined(OPENSSL_SYS_VMS) && !defined(OPENSSL_SYS_WINDOWS) \
+-    && !defined(OPENSSL_NO_SOCK) && !defined(OPENSSL_NO_POSIX_IO)
++    && !defined(OPENSSL_NO_SOCK) && !defined(OPENSSL_NO_POSIX_IO) && !defined(NO_SYSLOG)
+ #include <syslog.h>
+ #else
+ #define LOG_EMERG 0
+--- a/apps/rehash.c
++++ b/apps/rehash.c
+@@ -12,7 +12,7 @@
+ #include "apps.h"
+ #include "progs.h"
+ 
+-#if defined(OPENSSL_SYS_UNIX) || defined(__APPLE__) || (defined(__VMS) && defined(__DECC) && __CRTL_VER >= 80300000)
++#if !defined(__saeos__) && (defined(OPENSSL_SYS_UNIX) || defined(__APPLE__) || (defined(__VMS) && defined(__DECC) && __CRTL_VER >= 80300000))
+ #include <unistd.h>
+ #include <stdio.h>
+ #include <limits.h>
+--- a/apps/build.info
++++ b/apps/build.info
+@@ -16,9 +16,12 @@
+         enc.c errstr.c \
+         genpkey.c kdf.c mac.c nseq.c passwd.c pkcs7.c \
+         pkcs8.c pkey.c pkeyparam.c pkeyutl.c prime.c rand.c req.c \
+-        s_client.c s_server.c s_time.c sess_id.c skeyutl.c smime.c speed.c \
++        s_client.c s_server.c s_time.c sess_id.c skeyutl.c smime.c \
+         spkac.c verify.c version.c x509.c rehash.c storeutl.c \
+         list.c info.c fipsinstall.c pkcs12.c
++IF[{- $config{target} ne 'saeos-x86_64' -}]
++  $OPENSSLSRC=$OPENSSLSRC speed.c
++ENDIF
+ IF[{- !$disabled{'ec'} -}]
+   $OPENSSLSRC=$OPENSSLSRC ec.c ecparam.c
+ ENDIF

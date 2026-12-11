@@ -12,3 +12,8 @@ doctest = false
 
 [dependencies]
 libsaeos = { path = "../libsaeos" }
+
+libsaeos-openssl = { path = "../libopenssl", optional = true }
+
+[features]
+openssl-https = ["dep:libsaeos-openssl"]

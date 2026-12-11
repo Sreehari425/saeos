@@ -1,3 +1,11 @@
+#include <pthread.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <arpa/inet.h>
+#include <netdb.h>
+#include <sys/ioctl.h>
 #include <alloca.h>
 #include <ar.h>
 #include <assert.h>
@@ -47,3 +55,6 @@ _Static_assert(SIGWINCH == 28 && SA_RESTART == 0x10000000 && WNOHANG == 1,
                "signal and wait constants");
 _Static_assert(ABI_VERSION == 1 && FORMAT_BGRX8888 == 1 && FORMAT_RGBX8888 == 2,
                "display ABI constants");
+
+_Static_assert(sizeof(struct sockaddr_in)==16, "IPv4 socket ABI");
+_Static_assert(sizeof(struct pollfd)==8, "poll ABI");

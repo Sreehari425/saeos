@@ -9,9 +9,10 @@ const CNAME: u16 = 5;
 const IN: u16 = 1;
 const MAX_ALIASES: usize = 8;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Name {
-    wire: Vec<u8>,
+    wire: [u8; 255],
+    len: usize,
 }
 
 impl Name {
@@ -20,7 +21,8 @@ impl Name {
         if text.len() > 253 {
             return None;
         }
-        let mut wire = Vec::with_capacity(text.len() + 2);
+        let mut wire = [0; 255];
+        let mut len = 0;
         for label in text.as_bytes().split(|byte| *byte == b'.') {
             if label.is_empty()
                 || label.len() > 63
@@ -30,15 +32,20 @@ impl Name {
             {
                 return None;
             }
-            wire.push(label.len() as u8);
-            wire.extend(label.iter().map(u8::to_ascii_lowercase));
+            wire[len] = label.len() as u8;
+            len += 1;
+            for byte in label {
+                wire[len] = byte.to_ascii_lowercase();
+                len += 1;
+            }
         }
-        wire.push(0);
-        Some(Self { wire })
+        wire[len] = 0;
+        Some(Self { wire, len: len + 1 })
     }
 
     fn decode(message: &[u8], position: &mut usize) -> Option<Self> {
-        let mut wire = Vec::new();
+        let mut wire = [0; 255];
+        let mut len = 0;
         let mut cursor = *position;
         let mut jumps = 0;
         loop {
@@ -56,19 +63,23 @@ impl Name {
                 cursor = target;
                 continue;
             }
-            if length > 63 || wire.len() + 1 + usize::from(length) > 255 {
+            if length > 63 || len + 1 + usize::from(length) > 255 {
                 return None;
             }
-            wire.push(length);
+            wire[len] = length;
+            len += 1;
             cursor += 1;
             if length == 0 {
                 if jumps == 0 {
                     *position = cursor;
                 }
-                return Some(Self { wire });
+                return Some(Self { wire, len });
             }
             let end = cursor + usize::from(length);
-            wire.extend(message.get(cursor..end)?.iter().map(u8::to_ascii_lowercase));
+            for byte in message.get(cursor..end)? {
+                wire[len] = byte.to_ascii_lowercase();
+                len += 1;
+            }
             cursor = end;
         }
     }
@@ -78,14 +89,16 @@ fn word(bytes: &[u8]) -> u16 {
     u16::from_be_bytes([bytes[0], bytes[1]])
 }
 
-pub fn query(name: &Name, id: u16) -> Vec<u8> {
-    let mut request = alloc::vec![0; HEADER];
+pub fn query(name: &Name, id: u16) -> Result<Vec<u8>, alloc::collections::TryReserveError> {
+    let mut request = Vec::new();
+    request.try_reserve_exact(HEADER + name.len + 4)?;
+    request.resize(HEADER, 0);
     request[..2].copy_from_slice(&id.to_be_bytes());
     request[2] = 1; // Recursion desired.
     request[5] = 1;
-    request.extend_from_slice(&name.wire);
+    request.extend_from_slice(&name.wire[..name.len]);
     request.extend_from_slice(&[0, 1, 0, 1]); // A, IN
-    request
+    Ok(request)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -95,6 +108,7 @@ pub enum Answer {
     Negative,
     Truncated,
     Retry,
+    NoMemory,
 }
 
 /// A packet with a mismatched or malformed question cannot answer the request.
@@ -126,6 +140,9 @@ pub fn answer(message: &[u8], id: u16, name: &Name) -> Option<Answer> {
         return None;
     }
     let mut answers = Vec::new();
+    if answers.try_reserve_exact(records).is_err() {
+        return Some(Answer::NoMemory);
+    }
     for _ in 0..records {
         let owner = Name::decode(message, &mut pos)?;
         let record = message.get(pos..pos + 10)?;
@@ -157,12 +174,12 @@ pub fn answer(message: &[u8], id: u16, name: &Name) -> Option<Answer> {
     }
 
     let mut current = name;
-    let mut visited = Vec::new();
-    for _ in 0..=MAX_ALIASES {
-        if visited.contains(&current) {
+    let mut visited = [None; MAX_ALIASES + 1];
+    for step in 0..=MAX_ALIASES {
+        if visited.contains(&Some(current)) {
             return None;
         }
-        visited.push(current);
+        visited[step] = Some(current);
         match answers
             .iter()
             .find(|(owner, _)| owner == current)
@@ -171,7 +188,7 @@ pub fn answer(message: &[u8], id: u16, name: &Name) -> Option<Answer> {
             Some(Answer::Address(address)) => return Some(Answer::Address(*address)),
             Some(Answer::Alias(target)) => current = target,
             None if current == name => return Some(Answer::Negative),
-            None => return Some(Answer::Alias(current.clone())),
+            None => return Some(Answer::Alias(*current)),
             _ => return None,
         }
     }

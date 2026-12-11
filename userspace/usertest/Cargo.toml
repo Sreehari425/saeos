@@ -3,6 +3,9 @@ name = "usertest"
 version = "0.1.0"
 edition.workspace = true
 
+[features]
+c-runtime-test = ["libsaeos/c-runtime", "libsaeos/runtime-test-hooks"]
+
 [[bin]]
 name = "usertest"
 path = "src/main.rs"

@@ -91,6 +91,7 @@ name = "coreutils"
 version = "0.1.0"
 dependencies = [
  "libsaeos",
+ "libsaeos-openssl",
 ]
 
 [[package]]
@@ -358,6 +359,13 @@ version = "0.1.0"
 dependencies = [
  "libsaeos",
  "saeos-crypto",
+]
+
+[[package]]
+name = "libsaeos-openssl"
+version = "0.1.0"
+dependencies = [
+ "libsaeos",
 ]
 
 [[package]]

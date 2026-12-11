@@ -1,0 +1,4 @@
+[[file]]
+source = "../../target/c-runtime-rust/x86_64-saeos/release/usertest"
+target = "/test/runtime"
+mode = 0o755

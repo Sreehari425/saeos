@@ -309,6 +309,30 @@ pub unsafe extern "C" fn gmtime_r(
     output
 }
 
+/// Convert a UTC broken-down time, normalizing fields as gmtime_r does.
+#[c_api(header = "time.h")]
+pub unsafe extern "C" fn timegm(input: *mut CalendarTime) -> time_t {
+    let t = unsafe { &*input };
+    let months = i64::from(t.tm_mon);
+    let year = i64::from(t.tm_year) + 1900 + months.div_euclid(12);
+    let month = months.rem_euclid(12) + 1;
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let ey = y.rem_euclid(400);
+    let m = month + if month > 2 { -3 } else { 9 };
+    let days =
+        era * 146097 + ey * 365 + ey / 4 - ey / 100 + (153 * m + 2) / 5 + i64::from(t.tm_mday)
+            - 1
+            - 719468;
+    let epoch =
+        days * 86400 + i64::from(t.tm_hour) * 3600 + i64::from(t.tm_min) * 60 + i64::from(t.tm_sec);
+    if unsafe { gmtime_r(&epoch, input) }.is_null() {
+        -1
+    } else {
+        epoch
+    }
+}
+
 #[c_api(header = "time.h")]
 pub unsafe extern "C" fn gmtime(epoch: *const time_t) -> *mut CalendarTime {
     unsafe { gmtime_r(epoch, &raw mut CALENDAR_TIME) }

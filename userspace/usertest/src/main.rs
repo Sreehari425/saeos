@@ -10,6 +10,8 @@
 
 extern crate alloc;
 
+#[cfg(feature = "c-runtime-test")]
+mod c_runtime;
 mod compositor;
 mod crypto;
 mod gpu_modeset;
@@ -50,6 +52,8 @@ fn rdtsc() -> u64 {
 
 fn main(args: Args) -> i32 {
     match args.get(1) {
+        #[cfg(feature = "c-runtime-test")]
+        Some(b"c-runtime") => return c_runtime::run(),
         Some(b"crash") => {
             say(b"usertest: dereferencing null\n");
             let value = unsafe { core::ptr::read_volatile(core::ptr::null::<u8>()) };

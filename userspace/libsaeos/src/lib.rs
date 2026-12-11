@@ -15,22 +15,26 @@
 //! `heap`, `lines` and `startinfo` are pure and tested in the host model.
 
 #![no_std]
-#![feature(thread_local)]
+#![feature(thread_local, allocator_api)]
 
 extern crate alloc;
 
 pub mod accounts;
 mod allocator;
 pub mod c;
-#[cfg(feature = "c-sdk")]
+#[cfg(feature = "c-runtime")]
 mod c_fs;
-#[cfg(feature = "c-sdk")]
+#[cfg(feature = "c-runtime")]
+mod c_net;
+#[cfg(feature = "c-runtime")]
 mod c_printf;
-#[cfg(feature = "c-sdk")]
+#[cfg(feature = "c-runtime")]
 mod c_process;
-#[cfg(feature = "c-sdk")]
+#[cfg(feature = "c-runtime")]
+pub(crate) mod c_pthread;
+#[cfg(feature = "c-runtime")]
 mod c_std;
-#[cfg(feature = "c-sdk")]
+#[cfg(feature = "c-runtime")]
 mod c_stdio;
 pub mod c_types;
 pub mod descriptor;
@@ -55,6 +59,8 @@ pub mod startinfo;
 pub mod sync;
 pub mod sysctl;
 pub mod sysctl_parse;
+#[cfg(feature = "runtime-test-hooks")]
+pub mod test_hooks;
 pub mod thread;
 pub mod time;
 mod tls;

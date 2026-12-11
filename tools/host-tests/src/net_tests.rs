@@ -279,7 +279,7 @@ fn socket_port_releases_after_last_file_description_reference() {
 #[test]
 fn dns_matches_question_and_checks_compressed_names() {
     let name = Name::parse("ping.test").unwrap();
-    let mut response = dns_wire::query(&name, 321);
+    let mut response = dns_wire::query(&name, 321).unwrap();
     response[2] = 0x81;
     response[3] = 0x80;
     response[7] = 1;
@@ -308,7 +308,7 @@ fn dns_matches_question_and_checks_compressed_names() {
 fn dns_follows_only_aliases_of_the_requested_name() {
     let name = Name::parse("ping.test").unwrap();
     let target = Name::parse("target.test").unwrap();
-    let mut response = dns_wire::query(&name, 2);
+    let mut response = dns_wire::query(&name, 2).unwrap();
     response[2] = 0x81;
     response[7] = 1;
     response.extend_from_slice(&[0xc0, 12, 0, 5, 0, 1, 0, 0, 0, 30, 0, 9]);
@@ -322,4 +322,37 @@ fn dns_follows_only_aliases_of_the_requested_name() {
     response[idx] = 2;
     response.extend_from_slice(&[0xc0, 12]);
     assert_eq!(dns_wire::answer(&response, 2, &name), None);
+}
+
+#[test]
+fn tcp_c_socket_status_endpoints_and_connection_error() {
+    let mut tcp = crate::net::tcp::Tcp::default();
+    let socket = tcp.open().unwrap();
+    let file = OpenFile::new(socket.clone(), OpenFlags::READ_WRITE | OpenFlags::NONBLOCK);
+    file.set_status_flags(false, false).unwrap();
+    assert!(!file.nonblocking());
+    file.set_status_flags(true, false).unwrap();
+    assert!(file.nonblocking());
+    assert!(!tcp.reuseaddr(&socket, None));
+    assert!(tcp.reuseaddr(&socket, Some(true)));
+    let local = SocketAddrV4::new(HOST, 4242);
+    tcp.bind(&socket, local, HOST, || Ok(1)).unwrap();
+    assert_eq!(tcp.endpoints(&socket).unwrap(), (local, None));
+    let other = tcp.open().unwrap();
+    tcp.reuseaddr(&other, Some(true));
+    assert_eq!(
+        tcp.bind(&other, local, HOST, || Ok(2)),
+        Err(Errno::EADDRINUSE)
+    );
+    let remote = SocketAddrV4::new(ROUTER, 443);
+    assert_eq!(
+        tcp.connect(&socket, remote, HOST, 0, || Ok(3)),
+        Err(Errno::EINPROGRESS)
+    );
+    assert_eq!(tcp.endpoints(&socket).unwrap().1, None);
+    tcp.poll(20_000, |_, _| true);
+    assert_eq!(tcp.endpoints(&socket).unwrap().1, None);
+    assert_eq!(tcp.socket_error(&socket), Errno::ETIMEDOUT as i32);
+    assert_eq!(tcp.socket_error(&socket), 0);
+    assert_eq!(tcp.write(&socket, b"x"), Err(Errno::ETIMEDOUT));
 }

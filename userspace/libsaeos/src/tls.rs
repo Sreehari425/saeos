@@ -93,6 +93,8 @@ pub(crate) fn alloc_block() -> Option<TlsBlock> {
         }
         (thread_pointer as *mut u64).write(thread_pointer);
     }
+    #[cfg(feature = "runtime-test-hooks")]
+    crate::test_hooks::mapping(1);
     Some(TlsBlock {
         base,
         length: layout.total_map_size,
@@ -103,5 +105,7 @@ pub(crate) fn alloc_block() -> Option<TlsBlock> {
 /// Release a TLS block previously returned by [`alloc_block`] after its thread
 /// has exited.
 pub(crate) fn free_block(block: TlsBlock) {
+    #[cfg(feature = "runtime-test-hooks")]
+    crate::test_hooks::mapping(-1);
     let _ = raw::munmap(block.base, block.length);
 }

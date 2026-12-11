@@ -28,7 +28,7 @@ fn before(a: u32, b: u32) -> bool {
     (a.wrapping_sub(b) as i32) < 0
 }
 
-pub struct Socket(u64);
+pub struct Socket(u64, core::sync::atomic::AtomicBool);
 
 impl Inode for Socket {
     fn stat(&self) -> Stat {
@@ -41,6 +41,10 @@ impl Inode for Socket {
             mtime_ns: 0,
             permissions: crate::fs::credentials::Permissions::root(0o666),
         }
+    }
+
+    fn supports_nonblocking(&self) -> bool {
+        true
     }
 
     fn seekable(&self) -> bool {
@@ -89,6 +93,7 @@ struct Connection {
     owner: Option<(u64, Weak<Socket>)>,
     listener: Option<u64>,
     phase: Phase,
+    established: bool,
     una: u32,
     next: u32,
     receive_next: u32,
@@ -103,6 +108,7 @@ struct Connection {
     fin_sent: bool,
     fin_acked: bool,
     peer_fin: bool,
+    error_reported: bool,
     active_close: bool,
     deadline: Option<u64>,
     timer: Option<Timer>,
@@ -120,6 +126,7 @@ impl Connection {
             owner: None,
             listener: None,
             phase: Phase::SynSent,
+            established: false,
             una: isn,
             next: isn,
             receive_next: 0,
@@ -134,6 +141,7 @@ impl Connection {
             fin_sent: false,
             fin_acked: false,
             peer_fin: false,
+            error_reported: false,
             active_close: false,
             deadline: Some(now.saturating_add(HANDSHAKE_MS)),
             timer: None,
@@ -158,6 +166,7 @@ impl Connection {
         self.update_timer(now, ack);
         self.una = ack;
         self.phase = Phase::Open;
+        self.established = true;
         self.deadline = self.listener.map(|_| now.saturating_add(ACCEPT_MS));
     }
 
@@ -648,9 +657,41 @@ impl Tcp {
 
     fn new_handle(&mut self) -> Arc<Socket> {
         self.next_id += 1;
-        Arc::new(Socket(self.next_id))
+        Arc::new(Socket(
+            self.next_id,
+            core::sync::atomic::AtomicBool::new(false),
+        ))
     }
 
+    pub fn endpoints(&mut self, socket: &Socket) -> FsResult<(SocketAddrV4, Option<SocketAddrV4>)> {
+        if let Some(c) = self.connection(socket) {
+            return Ok((
+                c.endpoints.local,
+                c.established.then_some(c.endpoints.remote),
+            ));
+        }
+        Ok((self.handle(socket)?.address, None))
+    }
+    pub fn socket_error(&mut self, socket: &Socket) -> i32 {
+        if let Some(c) = self.connection(socket) {
+            if let Phase::Dead(e) = c.phase
+                && !(e == Errno::ENOTCONN && c.peer_fin)
+            {
+                if !c.error_reported {
+                    c.error_reported = true;
+                    return e as i32;
+                }
+            }
+        }
+        0
+    }
+    pub fn reuseaddr(&self, socket: &Socket, value: Option<bool>) -> bool {
+        use core::sync::atomic::Ordering;
+        if let Some(value) = value {
+            socket.1.store(value, Ordering::Relaxed);
+        }
+        socket.1.load(Ordering::Relaxed)
+    }
     pub fn open(&mut self) -> FsResult<Arc<Socket>> {
         self.handles
             .retain(|handle| handle.socket.strong_count() != 0);
@@ -719,7 +760,14 @@ impl Tcp {
         }
         if address.port() == 0 {
             address.set_port(self.ephemeral(entropy()? as u16)?);
-        } else if self.port_used(address.port(), socket.0) {
+        } else if self.handles.iter().any(|h| {
+            h.id != socket.0 && h.address.port() == address.port() && h.socket.strong_count() != 0
+        }) || self.connections.iter().any(|c| {
+            c.endpoints.local.port() == address.port()
+                && c.listener.is_none()
+                && !matches!(c.phase, Phase::Dead(_))
+                && !(self.reuseaddr(socket, None) && c.phase == Phase::TimeWait)
+        }) {
             return Err(Errno::EADDRINUSE);
         }
         self.handle(socket)?.address = address;

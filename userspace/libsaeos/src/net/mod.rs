@@ -189,7 +189,10 @@ fn dns_query(
     let id = random_u16(random)?;
     let destination = SocketAddrV4::new(server, 53);
     socket
-        .send_to(destination, &dns::query(name, id))
+        .send_to(
+            destination,
+            &dns::query(name, id).map_err(|_| LookupError::Network(Errno::ENOMEM))?,
+        )
         .map_err(LookupError::Network)?;
     let deadline = time::now().saturating_add(1500 * time::NANOS_PER_MILLISECOND);
     let mut buf = [0; 1472];
@@ -226,12 +229,12 @@ pub fn resolve_ipv4(host: &str) -> core::result::Result<Ipv4Addr, LookupError> {
         return Err(LookupError::NoServers);
     }
     let mut random = io::File::open("/dev/urandom").map_err(LookupError::Entropy)?;
-    let mut visited = alloc::vec::Vec::new();
-    for _ in 0..=8 {
-        if visited.contains(&current) {
+    let mut visited = [None; 9];
+    for step in 0..=8 {
+        if visited.contains(&Some(current)) {
             return Err(LookupError::AliasLimit);
         }
-        visited.push(current.clone());
+        visited[step] = Some(current);
         let mut last_error = LookupError::Timeout;
         let mut alias = None;
         for server in servers.clone() {
@@ -244,6 +247,7 @@ pub fn resolve_ipv4(host: &str) -> core::result::Result<Ipv4Addr, LookupError> {
                 Ok(dns::Answer::Negative) => return Err(LookupError::NoAddress),
                 Ok(dns::Answer::Truncated) => last_error = LookupError::Truncated,
                 Ok(dns::Answer::Retry) => last_error = LookupError::NoAddress,
+                Ok(dns::Answer::NoMemory) => return Err(LookupError::Network(Errno::ENOMEM)),
                 Err(error @ LookupError::Entropy(_)) => return Err(error),
                 Err(error) => last_error = error,
             }

@@ -59,7 +59,7 @@ pub unsafe extern "C" fn open(path: *const c_char, flags: c_int, mut args: ...) 
     unsafe { open_mode(path, flags, mode) }
 }
 
-#[cfg(feature = "c-sdk")]
+#[cfg(feature = "c-runtime")]
 #[c_api(header = "unistd.h")]
 pub static mut environ: *mut *mut c_char = core::ptr::null_mut();
 
@@ -71,11 +71,6 @@ pub extern "C" fn close(fd: c_int) -> c_int {
 /// Flush stdout and exit.
 #[c_api(header = "stdlib.h")]
 pub extern "C" fn exit(code: c_int) -> ! {
-    #[cfg(feature = "c-sdk")]
-    unsafe {
-        crate::c_std::run_exit_handlers();
-        crate::c_stdio::fflush(core::ptr::null_mut());
-    }
     crate::process::exit(code)
 }
 
@@ -193,9 +188,9 @@ pub unsafe extern "C" fn strcpy(destination: *mut c_char, source: *const c_char)
 #[c_api(header = "stdlib.h")]
 pub unsafe extern "C" fn getenv(name: *const c_char) -> *mut c_char {
     let name = unsafe { c_bytes(name) };
-    #[cfg(feature = "c-sdk")]
+    #[cfg(feature = "c-runtime")]
     let environment = unsafe { environ }.cast::<*const u8>().cast_const();
-    #[cfg(not(feature = "c-sdk"))]
+    #[cfg(not(feature = "c-runtime"))]
     let environment = crate::env::raw_environment();
     if environment.is_null() {
         return core::ptr::null_mut();
@@ -217,9 +212,9 @@ pub unsafe extern "C" fn getenv(name: *const c_char) -> *mut c_char {
 /// Write `text` and a newline to stdout (after anything buffered).
 #[c_api(header = "stdio.h")]
 pub unsafe extern "C" fn puts(text: *const c_char) -> c_int {
-    #[cfg(feature = "c-sdk")]
+    #[cfg(feature = "c-runtime")]
     return unsafe { crate::c_stdio::puts(text) };
-    #[cfg(not(feature = "c-sdk"))]
+    #[cfg(not(feature = "c-runtime"))]
     {
         crate::io::flush();
         let text = unsafe { c_bytes(text) };

@@ -1,0 +1,13 @@
+[package]
+name = "libsaeos-openssl"
+version = "0.1.0"
+edition.workspace = true
+build = "build.rs"
+
+[dependencies]
+libsaeos = { path = "../libsaeos", features = ["c-runtime"] }
+
+[lib]
+test = false
+bench = false
+doctest = false

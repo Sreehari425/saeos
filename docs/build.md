@@ -174,6 +174,19 @@ the ones declared in the SDK headers. Formatted I/O currently supports the
 integer, string, and character conversions used by the ports, plus fixed-point
 output and pointer formatting.
 
+Rust programs linking C libraries can enable `libsaeos`'s `c-runtime` Cargo
+feature. This exposes the C library while retaining the Rust entry point,
+allocator, and thread-local `errno`. Link the external library archives only;
+do not also link the SDK's `crt1.o` or `libc.a`. The `c-sdk` feature includes
+`c-runtime` and selects the C `main` startup ABI for standalone C programs.
+Both startup paths initialize C environment access, and normal process exit
+runs C exit handlers before flushing C streams. `_exit` still skips cleanup.
+
+`make c-runtime-test KVM=false` verifies mixed Rust/C runtime use and normal
+exit cleanup on BIOS and UEFI with four CPUs, using a separate build directory.
+This is a prerequisite for an OpenSSL-backed Rust client; it does not provide
+the OpenSSL port or HTTPS itself.
+
 `make headers_install` dynamically generates all C SDK headers into
 `target/saeos-sdk/include` from `#[c_api(...)]`-annotated Rust items in
 `userspace/libsaeos` and `shared/graphics/display_public.rs` via `mkheaders`
@@ -194,6 +207,9 @@ pipe jobserver in SaeOS, then checks incremental builds and failure handling.
 The port builds use checksum-verified release archives in
 `target/saeos-ports/distfiles`, downloading them on the first build when
 needed. The guest requires RTC support for build timestamps.
+
+For the opt-in OpenSSL development image and HTTPS client, see
+[OpenSSL and HTTPS](openssl.md).
 
 ## Configuration
 

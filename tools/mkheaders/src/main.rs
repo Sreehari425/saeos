@@ -17,8 +17,8 @@ use std::process::{Command, ExitCode};
 use syn::{Item, Visibility};
 
 /// Non-header runtime entry symbols in `libsaeos` that are intentionally
-/// exported via `#[unsafe(no_mangle)]` without `#[c_api(...)]`.
-const INTERNAL_EXPORTS: &[&str] = &["_start", "__saeos_start_c", "saeos_main"];
+/// exported via Rust or assembly without `#[c_api(...)]`.
+const INTERNAL_EXPORTS: &[&str] = &["_start", "__saeos_start_c", "saeos_main", "saeos_sigreturn"];
 
 /// Prototypes emitted statically in `string.h` and provided by
 /// `compiler-builtins` (`compiler-builtins-mem`) rather than `libsaeos`.
@@ -197,8 +197,10 @@ fn write_headers(
             fs::create_dir_all(parent)
                 .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
         }
-        fs::write(&dest, content)
-            .map_err(|e| format!("failed to write {}: {e}", dest.display()))?;
+        if fs::read_to_string(&dest).ok().as_deref() != Some(content.as_str()) {
+            fs::write(&dest, content)
+                .map_err(|e| format!("failed to write {}: {e}", dest.display()))?;
+        }
         written += 1;
     }
 
@@ -566,6 +568,20 @@ mod tests {
                 name: "qsort".into(),
                 decl: "void qsort(void *, size_t, size_t, int (*)(const void *, const void *));"
                     .into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn renders_nullable_c_callbacks() {
+        assert_eq!(
+            render_snippet(
+                r#"header = "pthread.h""#,
+                r#"pub extern "C" fn callback(d: Option<extern "C" fn(*mut c_void)>) {}"#,
+            ),
+            vec![CDecl::Function {
+                name: "callback".into(),
+                decl: "void callback(void (*)(void *));".into()
             }]
         );
     }

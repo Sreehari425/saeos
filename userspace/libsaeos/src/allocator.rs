@@ -58,14 +58,29 @@ impl Allocator {
 
 unsafe impl GlobalAlloc for Allocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        self.with(|heap| heap.alloc(layout))
+        #[cfg(feature = "runtime-test-hooks")]
+        if crate::test_hooks::fail_allocation() {
+            return core::ptr::null_mut();
+        }
+        let p = self.with(|heap| heap.alloc(layout));
+        #[cfg(feature = "runtime-test-hooks")]
+        if !p.is_null() {
+            crate::test_hooks::allocation(1);
+        }
+        p
     }
 
     unsafe fn dealloc(&self, block: *mut u8, layout: Layout) {
+        #[cfg(feature = "runtime-test-hooks")]
+        crate::test_hooks::allocation(-1);
         self.with(|heap| unsafe { heap.dealloc(block, layout) })
     }
 
     unsafe fn realloc(&self, block: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        #[cfg(feature = "runtime-test-hooks")]
+        if crate::test_hooks::fail_allocation() {
+            return core::ptr::null_mut();
+        }
         self.with(|heap| unsafe { heap.realloc(block, layout, new_size) })
     }
 }

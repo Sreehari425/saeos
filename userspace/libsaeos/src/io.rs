@@ -147,7 +147,10 @@ pub(crate) fn c_path(path: &str) -> Result<Vec<u8>> {
     if path.as_bytes().contains(&0) {
         return Err(Errno::EINVAL);
     }
-    let mut bytes = Vec::with_capacity(path.len() + 1);
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(path.len() + 1)
+        .map_err(|_| Errno::ENOMEM)?;
     bytes.extend_from_slice(path.as_bytes());
     bytes.push(0);
     Ok(bytes)
@@ -213,7 +216,10 @@ impl File {
         loop {
             match self.read(&mut chunk)? {
                 0 => return Ok(out.len() - start),
-                count => out.extend_from_slice(&chunk[..count]),
+                count => {
+                    out.try_reserve(count).map_err(|_| Errno::ENOMEM)?;
+                    out.extend_from_slice(&chunk[..count]);
+                }
             }
         }
     }

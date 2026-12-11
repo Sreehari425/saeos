@@ -13,6 +13,63 @@ pub struct HeaderTemplate {
 
 pub fn template_for(header: &str) -> HeaderTemplate {
     match header {
+        "sys/socket.h" => HeaderTemplate {
+            guard: Some("_SAEOS_SYS_SOCKET_H"),
+            includes: &["<stddef.h>", "<stdint.h>", "<sys/types.h>"],
+            pre_decls: "",
+            mid_macros: "",
+            post_macros: "",
+        },
+        "netinet/in.h" => HeaderTemplate {
+            guard: Some("_SAEOS_NETINET_IN_H"),
+            includes: &["<sys/socket.h>"],
+            pre_decls: "",
+            mid_macros: "",
+            post_macros: "",
+        },
+        "netinet/tcp.h" => HeaderTemplate {
+            guard: Some("_SAEOS_NETINET_TCP_H"),
+            includes: &[],
+            pre_decls: "",
+            mid_macros: "",
+            post_macros: "",
+        },
+        "arpa/inet.h" => HeaderTemplate {
+            guard: Some("_SAEOS_ARPA_INET_H"),
+            includes: &["<netinet/in.h>"],
+            pre_decls: "",
+            mid_macros: "",
+            post_macros: "",
+        },
+        "netdb.h" => HeaderTemplate {
+            guard: Some("_SAEOS_NETDB_H"),
+            includes: &["<sys/socket.h>"],
+            pre_decls: "",
+            mid_macros: "",
+            post_macros: "#define h_errno (*__h_errno_location())",
+        },
+        "poll.h" => HeaderTemplate {
+            guard: Some("_SAEOS_POLL_H"),
+            includes: &["<stddef.h>", "<stdint.h>"],
+            pre_decls: "",
+            mid_macros: "",
+            post_macros: "",
+        },
+        "sys/ioctl.h" => HeaderTemplate {
+            guard: Some("_SAEOS_SYS_IOCTL_H"),
+            includes: &["<stddef.h>"],
+            pre_decls: "",
+            mid_macros: "",
+            post_macros: "",
+        },
+
+        "pthread.h" => HeaderTemplate {
+            guard: Some("_SAEOS_PTHREAD_H"),
+            includes: &["<stddef.h>", "<stdint.h>", "<time.h>"],
+            pre_decls: "",
+            mid_macros: "#define PTHREAD_MUTEX_INITIALIZER 0\n#define PTHREAD_COND_INITIALIZER 0\n#define PTHREAD_RWLOCK_INITIALIZER 0\n#define PTHREAD_ONCE_INIT 0",
+            post_macros: "",
+        },
         "alloca.h" => HeaderTemplate {
             guard: Some("_SAEOS_ALLOCA_H"),
             includes: &[],
@@ -223,7 +280,7 @@ int memcmp(const void *, const void *, size_t);",
         },
         "sys/select.h" => HeaderTemplate {
             guard: Some("_SAEOS_SYS_SELECT_H"),
-            includes: &["<signal.h>", "<time.h>", "<string.h>"],
+            includes: &["<signal.h>", "<time.h>", "<sys/time.h>", "<string.h>"],
             pre_decls: "",
             mid_macros: "\
 #define FD_ZERO(set) ((void)memset((set), 0, sizeof(fd_set)))
@@ -254,7 +311,7 @@ int memcmp(const void *, const void *, size_t);",
             includes: &["<time.h>"],
             pre_decls: "",
             mid_macros: "",
-            post_macros: "",
+            post_macros: "#include <sys/select.h>",
         },
         "sys/types.h" => HeaderTemplate {
             guard: Some("_SAEOS_SYS_TYPES_H"),

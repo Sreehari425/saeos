@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "shared/crypto",
     "userspace/libcrypto",
+    "userspace/libopenssl",
     "kernel",
     "tools/c-api-core",
     "tools/c-api-macros",

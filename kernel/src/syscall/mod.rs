@@ -287,6 +287,9 @@ pub fn dispatch<M: UserMemory>(context: &Context<M>, number: u64, args: [u64; 6]
         SHUTDOWN => net::shutdown(context, a0, a1),
         #[cfg(any(not(feature = "net"), host_model))]
         SOCKET => Err(Errno::EAFNOSUPPORT),
+        #[cfg(all(feature = "net", not(host_model)))]
+        SETSOCKOPT => net::sockopt(context, args, false),
+        #[cfg(any(not(feature = "net"), host_model))]
         SETSOCKOPT => fd(a0)
             .and_then(|fd| context.files.get(fd))
             .and_then(|file| {
@@ -296,6 +299,12 @@ pub fn dispatch<M: UserMemory>(context: &Context<M>, number: u64, args: [u64; 6]
                     Err(Errno::ENOTSOCK)
                 }
             }),
+        #[cfg(all(feature = "net", not(host_model)))]
+        GETSOCKNAME => net::name(context, a0, a1, a2, false),
+        #[cfg(all(feature = "net", not(host_model)))]
+        GETPEERNAME => net::name(context, a0, a1, a2, true),
+        #[cfg(all(feature = "net", not(host_model)))]
+        GETSOCKOPT => net::sockopt(context, args, true),
         GETPID => Ok(context.process.getpid()),
         GETPPID => Ok(context.process.getppid()),
         GETSID => context.process.job(a0 as i32).map(|job| job.session.0),
@@ -814,6 +823,10 @@ fn write<M: UserMemory>(
     check_range(buffer, count)?;
     let mut data = alloc::vec![0u8; count];
     context.memory.read(buffer, &mut data)?;
+    #[cfg(all(feature = "net", not(host_model)))]
+    if let Some(written) = net::write_stream(context, fd, &data)? {
+        return Ok(written);
+    }
     Ok(context
         .vfs
         .write_as(context.files, fd, &data, &context.process.credentials())? as u64)

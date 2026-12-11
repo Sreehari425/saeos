@@ -850,6 +850,19 @@ c-sdk: headers_install
 	cp target/c-sdk-rust/x86_64-saeos/release/liblibsaeos.a $(C_SDK)/lib/libc.a
 	$(MKHEADERS) --verify-archive $(C_SDK)/lib/libc.a --nm $(SAEOS_NM)
 
+# Keep the mixed Rust/C build separate from normal userspace artifacts.
+.PHONY: c-runtime-test
+c-runtime-test:
+	CARGO_TARGET_DIR=target/c-runtime-rust $(USER_BUILD) -p usertest --features c-runtime-test
+	./scripts/check-user-elf.sh target/c-runtime-rust/x86_64-saeos/release/usertest
+	$(MKINITRAMFS) build $(C_SDK_SRC)/runtime-initramfs.toml -o target/c-runtime-rust/initramfs.cpio
+	cargo build -p $(KERNEL) --target $(BIOS_TARGET) --features $(BIOS_TEST_FEATURES),user-test
+	INITRAMFS=target/c-runtime-rust/initramfs.cpio CMDLINE='init=/test/runtime -- c-runtime' QEMU_TEST_EXPECT="$$(printf 'usertest: allocation failure rollback PASS\nusertest: C runtime PASS\nusertest: C exit handlers PASS')" \
+		./scripts/run-qemu-test.sh $(BIOS_TEST_IMAGE) -m 1G -smp 4
+	cargo build -p $(KERNEL) --target $(UEFI_TARGET) --features $(UEFI_TEST_FEATURES),user-test
+	INITRAMFS=target/c-runtime-rust/initramfs.cpio CMDLINE='init=/test/runtime -- c-runtime' QEMU_TEST_EXPECT="$$(printf 'usertest: allocation failure rollback PASS\nusertest: C runtime PASS\nusertest: C exit handlers PASS')" \
+		./scripts/run-qemu-test.sh $(UEFI_TEST_IMAGE) -m 1G -smp 4
+
 initramfs-dev: userspace c-sdk
 	$(MKINITRAMFS) build initramfs.toml --add-manifest $(C_SDK_GUEST) -o $(DEV_INITRAMFS_IMAGE)
 
@@ -916,6 +929,7 @@ authors:
 
 help:
 	@echo "SaeOS build targets:"
+	@echo "  openssl-port initramfs-openssl run-openssl run-openssl-uefi openssl-test (opt-in)"
 	@echo "  all bios uefi asm asm-bios asm-uefi run run-uefi run-debug run-uefi-debug check"
 	@printf '%s\n' '  Launch the debug build in QEMU with SMP and a USB mouse' \
 	    "    make run-debug QEMU_ARGS='-smp 4 -device qemu-xhci,id=xhci -device usb-mouse,bus=xhci.0,usb_version=1'"
@@ -1025,3 +1039,63 @@ aead-miri:
 	cargo miri test -p saeos-crypto --test coverage secret_drop_wipes_owned_storage
 	cargo miri test -p host-tests aead_syscall_all_receive_copy_faults_preserve_cached_output
 	cargo miri test -p host-tests aead_authentication_failure_never_invokes_output_and_consumes_request
+
+# OpenSSL is opt-in: normal userspace/image targets never download its sources.
+.PHONY: openssl-port openssl-ca openssl-userspace initramfs-openssl run-openssl run-openssl-uefi openssl-test
+openssl-port: c-sdk
+	SAEOS_AR=$(SAEOS_AR) bash userspace/c-sdk/openssl/build.sh $(C_SDK) $(C_PORTS)
+	./scripts/check-user-elf.sh $(C_PORTS)/bin/openssl
+
+openssl-ca:
+	bash userspace/c-sdk/openssl/ca.sh $(C_PORTS)
+
+openssl-userspace: openssl-port
+	CARGO_TARGET_DIR=target/openssl-userspace $(USER_BUILD) -p coreutils --features openssl-https
+	./scripts/check-user-elf.sh target/openssl-userspace/x86_64-saeos/release/curl
+
+initramfs-openssl: userspace openssl-userspace openssl-ca
+	python3 scripts/openssl-image.py
+	$(MKINITRAMFS) build target/openssl-image.toml -o target/initramfs-openssl.cpio
+
+OPENSSL_NET ?= -nic user,model=e1000
+
+run-openssl: olddefconfig initramfs-openssl
+	cargo build -p $(KERNEL) --target $(BIOS_TARGET) $(FEATURE_ARGS) --features e1000,rtc
+	INITRAMFS=target/initramfs-openssl.cpio CMDLINE='$(CMDLINE)' ./scripts/runner-bios-x86_64.sh target/$(BIOS_TARGET)/debug/$(KERNEL) -m $(RUN_MEM) $(ACCEL_ARGS) $(OPENSSL_NET) $(QEMU_ARGS)
+
+run-openssl-uefi: olddefconfig initramfs-openssl
+	cargo build -p $(KERNEL) --target $(UEFI_TARGET) $(FEATURE_ARGS) --features e1000,rtc
+	INITRAMFS=target/initramfs-openssl.cpio CMDLINE='$(CMDLINE)' ./scripts/runner-uefi-x86_64.sh target/$(UEFI_TARGET)/debug/$(KERNEL).efi -m $(RUN_MEM) $(ACCEL_ARGS) $(OPENSSL_NET) $(QEMU_ARGS)
+
+openssl-test: initramfs-openssl openssl-test-bin
+	cargo build -p $(KERNEL) --target $(BIOS_TARGET) --features $(BIOS_TEST_FEATURES),rtc,user-test,e1000
+	python3 scripts/openssl-test.py ./scripts/runner-bios-x86_64.sh target/$(BIOS_TARGET)/debug/$(KERNEL) $(if $(filter false,$(KVM)),--no-kvm,)
+	cargo build -p $(KERNEL) --target $(UEFI_TARGET) --features $(UEFI_TEST_FEATURES),rtc,user-test,e1000
+	python3 scripts/openssl-test.py ./scripts/runner-uefi-x86_64.sh target/$(UEFI_TARGET)/debug/$(KERNEL).efi $(if $(filter false,$(KVM)),--no-kvm,)
+	$(MAKE) openssl-clock-test KVM=$(KVM)
+
+.PHONY: openssl-test-bin openssl-clock-test
+openssl-test-bin: openssl-port
+	bash userspace/c-sdk/openssl/upstream-tests.sh $(C_SDK) $(C_PORTS)
+	$(C_SDK)/saeos-cc -std=c11 -O2 -Wall -Wextra -Werror -I$(C_PORTS)/openssl/usr/include \
+		userspace/c-sdk/openssl/test.c $(C_PORTS)/openssl/usr/lib/libssl.a $(C_PORTS)/openssl/usr/lib/libcrypto.a -o $(C_PORTS)/openssl-test
+	./scripts/check-user-elf.sh $(C_PORTS)/openssl-test
+	$(C_SDK)/saeos-cc -std=c11 -O2 -Wall -Wextra -Werror -I$(C_PORTS)/openssl/usr/include \
+		userspace/c-sdk/openssl/entropy-test.c $(C_PORTS)/openssl/usr/lib/libcrypto.a \
+		-Wl,--wrap=open,--wrap=read,--wrap=close -o $(C_PORTS)/entropy-test
+	./scripts/check-user-elf.sh $(C_PORTS)/entropy-test
+	$(C_SDK)/saeos-cc -std=c11 -O2 -Wall -Wextra -Werror userspace/c-sdk/openssl/network-test.c -o $(C_PORTS)/network-test
+	./scripts/check-user-elf.sh $(C_PORTS)/network-test
+	$(C_SDK)/saeos-cc -std=c11 -O2 -Wall -Wextra -Werror -I$(C_PORTS)/openssl/usr/include \
+		userspace/c-sdk/openssl/allocation-test.c $(C_PORTS)/openssl/usr/lib/libssl.a $(C_PORTS)/openssl/usr/lib/libcrypto.a -o $(C_PORTS)/allocation-test
+	./scripts/check-user-elf.sh $(C_PORTS)/allocation-test
+
+openssl-clock-test: initramfs-openssl openssl-test-bin
+	cargo build -p $(KERNEL) --target $(BIOS_TARGET) --features $(BIOS_TEST_FEATURES),user-test,e1000
+	python3 scripts/openssl-test.py ./scripts/runner-bios-x86_64.sh target/$(BIOS_TARGET)/debug/$(KERNEL) --no-clock $(if $(filter false,$(KVM)),--no-kvm,)
+	cargo build -p $(KERNEL) --target $(UEFI_TARGET) --features $(UEFI_TEST_FEATURES),user-test,e1000
+	python3 scripts/openssl-test.py ./scripts/runner-uefi-x86_64.sh target/$(UEFI_TARGET)/debug/$(KERNEL).efi --no-clock $(if $(filter false,$(KVM)),--no-kvm,)
+
+.PHONY: openssl-build-test
+openssl-build-test: openssl-port openssl-ca
+	python3 scripts/openssl-build-test.py

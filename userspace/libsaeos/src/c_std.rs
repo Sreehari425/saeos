@@ -683,3 +683,18 @@ pub unsafe extern "C" fn mkstemp(template: *mut c_char) -> c_int {
     }
     result
 }
+
+#[c_api(header = "string.h")]
+pub unsafe extern "C" fn strncat(
+    destination: *mut c_char,
+    source: *const c_char,
+    limit: usize,
+) -> *mut c_char {
+    let offset = unsafe { crate::c::strlen(destination) };
+    let count = unsafe { strnlen(source, limit) };
+    unsafe {
+        ptr::copy_nonoverlapping(source, destination.add(offset), count);
+        destination.add(offset + count).write(0)
+    };
+    destination
+}

@@ -109,6 +109,12 @@ pub fn try_wait(pid: Option<u64>) -> Result<Option<(u64, ExitStatus)>> {
 
 /// End the program: flush stdout, then exit with `code`.
 pub fn exit(code: i32) -> ! {
+    #[cfg(feature = "c-runtime")]
+    {
+        crate::c_pthread::cleanup();
+        crate::c_std::run_exit_handlers();
+        unsafe { crate::c_stdio::fflush(core::ptr::null_mut()) };
+    }
     crate::io::flush();
     raw::exit_now(code)
 }

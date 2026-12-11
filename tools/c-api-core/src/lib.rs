@@ -24,6 +24,14 @@ pub const ALLOWED_HEADERS: &[&str] = &[
     "inttypes.h",
     "locale.h",
     "pwd.h",
+    "pthread.h",
+    "sys/socket.h",
+    "netinet/in.h",
+    "netinet/tcp.h",
+    "arpa/inet.h",
+    "netdb.h",
+    "poll.h",
+    "sys/ioctl.h",
     "saeos/abi.h",
     "signal.h",
     "stdio.h",
@@ -624,6 +632,15 @@ pub fn render_type_with_decl(ty: &Type, is_const_here: bool, decl: &str) -> Resu
                 .ok_or_else(|| Error::new(type_path.span(), "empty type path"))?;
             let ident = seg.ident.to_string();
 
+            // Nullable extern C function pointers have the same C declaration.
+            if ident == "Option"
+                && let PathArguments::AngleBracketed(args) = &seg.arguments
+                && args.args.len() == 1
+                && let Some(GenericArgument::Type(inner @ Type::BareFn(_))) = args.args.first()
+            {
+                return render_type_with_decl(inner, is_const_here, decl);
+            }
+
             // Only `VaList<'_>` is allowed to carry generic lifetime arguments.
             match &seg.arguments {
                 PathArguments::None => {}
@@ -676,6 +693,27 @@ pub fn render_type_with_decl(ty: &Type, is_const_here: bool, decl: &str) -> Resu
 
 fn map_named_type(ident: &str) -> Option<&'static str> {
     Some(match ident {
+        "pthread_t" => "pthread_t",
+        "pthread_key_t" => "pthread_key_t",
+        "pthread_mutex_t" => "pthread_mutex_t",
+        "pthread_cond_t" => "pthread_cond_t",
+        "pthread_rwlock_t" => "pthread_rwlock_t",
+        "pthread_once_t" => "pthread_once_t",
+        "pthread_attr_t" => "pthread_attr_t",
+        "pthread_mutexattr_t" => "pthread_mutexattr_t",
+        "socklen_t" => "socklen_t",
+        "sa_family_t" => "sa_family_t",
+        "in_port_t" => "in_port_t",
+        "in_addr_t" => "in_addr_t",
+        "nfds_t" => "nfds_t",
+        "Sockaddr" => "struct sockaddr",
+        "SockaddrStorage" => "struct sockaddr_storage",
+        "InAddr" => "struct in_addr",
+        "SockaddrIn" => "struct sockaddr_in",
+        "Pollfd" => "struct pollfd",
+        "Hostent" => "struct hostent",
+        "Servent" => "struct servent",
+        "Addrinfo" => "struct addrinfo",
         // core::ffi primitives
         "c_void" => "void",
         "c_char" => "char",

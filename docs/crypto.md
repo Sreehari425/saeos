@@ -305,3 +305,7 @@ Coverage-guided fuzzing and independent cryptographic review remain useful
 follow-up assurance work; the routine fuzz targets are bounded seeded campaigns.
 TLS, certificates, P-256/RSA, hardware acceleration, and protected-key storage
 remain the subsequent projects agreed in the roadmap.
+
+The opt-in [OpenSSL userspace port](openssl.md) supplies third-party TLS and
+verified HTTPS. It uses OpenSSL cryptography independently of these interfaces;
+a native SAEOS TLS/certificate implementation remains a separate project.
