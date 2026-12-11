@@ -4,7 +4,8 @@
 
 use crate::c::{c_bytes, c_result, environ, getenv};
 use crate::c_types::{
-    F_SETFD, F_SETFL, FdSet, SA_RESTART, SigHandler, Timespec, gid_t, pid_t, sigset_t, uid_t,
+    F_DUPFD, F_SETFD, F_SETFL, FdSet, SA_RESTART, SigHandler, Timespec, gid_t, pid_t, sigset_t,
+    uid_t,
 };
 use crate::errno::{Errno, errno, set_errno};
 use crate::raw::{self, nr};
@@ -122,6 +123,32 @@ pub extern "C" fn getegid() -> gid_t {
 }
 
 #[c_api(header = "unistd.h")]
+pub extern "C" fn setuid(uid: uid_t) -> c_int {
+    c_result(unsafe { raw::syscall3(nr::SETUID, uid as u64, 0, 0) }) as c_int
+}
+
+#[c_api(header = "unistd.h")]
+pub extern "C" fn setgid(gid: gid_t) -> c_int {
+    c_result(unsafe { raw::syscall3(nr::SETGID, gid as u64, 0, 0) }) as c_int
+}
+
+#[c_api(header = "unistd.h")]
+pub extern "C" fn sleep(seconds: core::ffi::c_uint) -> core::ffi::c_uint {
+    let request = Timespec {
+        tv_sec: i64::from(seconds),
+        tv_nsec: 0,
+    };
+    let mut remaining = Timespec {
+        tv_sec: i64::from(seconds),
+        tv_nsec: 0,
+    };
+    if unsafe { crate::c_fs::nanosleep(&request, &mut remaining) } == 0 {
+        return 0;
+    }
+    (remaining.tv_sec + i64::from(remaining.tv_nsec != 0)) as core::ffi::c_uint
+}
+
+#[c_api(header = "unistd.h")]
 pub extern "C" fn dup(fd: c_int) -> c_int {
     c_result(raw::dup(fd as u32)) as c_int
 }
@@ -138,7 +165,7 @@ pub unsafe extern "C" fn pipe(fds: *mut c_int) -> c_int {
 
 #[c_api(header = "fcntl.h")]
 pub unsafe extern "C" fn fcntl(fd: c_int, command: c_int, mut args: ...) -> c_int {
-    let value = if command == F_SETFD || command == F_SETFL {
+    let value = if matches!(command, F_DUPFD | F_SETFD | F_SETFL) {
         unsafe { args.next_arg::<c_int>() }
     } else {
         0
@@ -191,7 +218,9 @@ pub unsafe extern "C" fn sigaction(
     } else {
         let desired = unsafe { &*desired };
         let handler = if (desired.sa_flags & SA_SIGINFO_FLAG) != 0 {
-            desired.sa_sigaction.map_or(desired.sa_handler as u64, |f| f as usize as u64)
+            desired
+                .sa_sigaction
+                .map_or(desired.sa_handler as u64, |f| f as usize as u64)
         } else {
             desired.sa_handler as u64
         };
@@ -555,4 +584,134 @@ pub unsafe extern "C" fn gethostname(output: *mut c_char, size: usize) -> c_int 
     }
     unsafe { ptr::copy_nonoverlapping(name.as_ptr().cast(), output, name.len()) };
     0
+}
+
+#[c_api(header = "termios.h", name = "termios")]
+#[repr(C)]
+pub struct CTermios {
+    pub c_iflag: u32,
+    pub c_oflag: u32,
+    pub c_cflag: u32,
+    pub c_lflag: u32,
+    pub c_line: u8,
+    pub c_cc: [u8; 19],
+}
+
+#[c_api(header = "termios.h")]
+pub unsafe extern "C" fn tcgetattr(fd: c_int, attributes: *mut CTermios) -> c_int {
+    c_result(raw::ioctl(fd as u32, 0x5401, attributes as u64)) as c_int
+}
+
+#[c_api(header = "termios.h")]
+pub unsafe extern "C" fn tcsetattr(fd: c_int, action: c_int, attributes: *const CTermios) -> c_int {
+    let request = match action {
+        0 | 1 => 0x5402,
+        2 => 0x5404,
+        _ => {
+            set_errno(Errno::EINVAL);
+            return -1;
+        }
+    };
+    c_result(raw::ioctl(fd as u32, request, attributes as u64)) as c_int
+}
+
+#[c_api(header = "unistd.h")]
+pub extern "C" fn getdtablesize() -> c_int {
+    256 // Matches the kernel descriptor table limit.
+}
+
+#[c_api(header = "unistd.h")]
+#[cfg_attr(feature = "c-sdk", linkage = "weak")]
+pub static mut optarg: *mut c_char = ptr::null_mut();
+#[c_api(header = "unistd.h")]
+#[cfg_attr(feature = "c-sdk", linkage = "weak")]
+pub static mut optind: c_int = 1;
+#[c_api(header = "unistd.h")]
+#[cfg_attr(feature = "c-sdk", linkage = "weak")]
+pub static mut opterr: c_int = 1;
+#[c_api(header = "unistd.h")]
+#[cfg_attr(feature = "c-sdk", linkage = "weak")]
+pub static mut optopt: c_int = 0;
+
+static mut OPTION_OFFSET: usize = 1;
+
+/// Parse POSIX short options without rearranging the argument vector.
+#[c_api(header = "unistd.h")]
+#[cfg_attr(feature = "c-sdk", linkage = "weak")]
+pub unsafe extern "C" fn getopt(
+    argc: c_int,
+    argv: *const *mut c_char,
+    options: *const c_char,
+) -> c_int {
+    unsafe {
+        optarg = ptr::null_mut();
+        if optind < 1 {
+            optind = 1;
+            OPTION_OFFSET = 1;
+        }
+        if optind >= argc {
+            return -1;
+        }
+        let argument = *argv.add(optind as usize);
+        let bytes = c_bytes(argument);
+        if bytes.len() < 2 || bytes[0] != b'-' {
+            return -1;
+        }
+        if OPTION_OFFSET == 1 && bytes == b"--" {
+            optind += 1;
+            return -1;
+        }
+
+        let index = OPTION_OFFSET.min(bytes.len() - 1);
+        let option = bytes[index];
+        let flags = c_bytes(options);
+        let quiet = flags.first() == Some(&b':');
+        let spec = flags
+            .iter()
+            .position(|&flag| flag == option && flag != b':');
+        let takes_argument = spec.is_some_and(|offset| flags.get(offset + 1) == Some(&b':'));
+
+        if takes_argument {
+            optind += 1;
+            OPTION_OFFSET = 1;
+            if index + 1 < bytes.len() {
+                optarg = argument.add(index + 1);
+            } else if optind < argc {
+                optarg = *argv.add(optind as usize);
+                optind += 1;
+            }
+            if !optarg.is_null() {
+                return c_int::from(option);
+            }
+        } else {
+            OPTION_OFFSET = index + 1;
+            if OPTION_OFFSET == bytes.len() {
+                optind += 1;
+                OPTION_OFFSET = 1;
+            }
+            if spec.is_some() {
+                return c_int::from(option);
+            }
+        }
+
+        optopt = c_int::from(option);
+        if opterr != 0 && !quiet {
+            let message = if takes_argument {
+                c"option requires an argument"
+            } else {
+                c"unknown option"
+            };
+            crate::c_printf::fprintf(
+                crate::c_stdio::stderr,
+                c"%s -- %c\n".as_ptr(),
+                message.as_ptr(),
+                c_int::from(option),
+            );
+        }
+        if takes_argument && quiet {
+            c_int::from(b':')
+        } else {
+            c_int::from(b'?')
+        }
+    }
 }

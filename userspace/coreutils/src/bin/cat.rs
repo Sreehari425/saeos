@@ -21,17 +21,24 @@ fn copy(mut read: impl FnMut(&mut [u8]) -> Result<usize>) -> Result<()> {
     }
 }
 
+fn copy_stdin() -> Result<()> {
+    copy(|buffer| {
+        libsaeos::errno::check(libsaeos::raw::read(0, buffer)).map(|count| count as usize)
+    })
+}
+
 fn main(_args: Args) -> i32 {
     let files = coreutils::arguments();
     if files.is_empty() {
-        let stdin = |buffer: &mut [u8]| {
-            libsaeos::errno::check(libsaeos::raw::read(0, buffer)).map(|count| count as usize)
-        };
-        return if copy(stdin).is_ok() { 0 } else { 1 };
+        return i32::from(copy_stdin().is_err());
     }
     let mut status = 0;
     for path in files {
-        let result = File::open(path).and_then(|mut file| copy(|buffer| file.read(buffer)));
+        let result = if path == "-" {
+            copy_stdin()
+        } else {
+            File::open(path).and_then(|mut file| copy(|buffer| file.read(buffer)))
+        };
         if let Err(error) = result {
             status = coreutils::report("cat", path, error);
         }

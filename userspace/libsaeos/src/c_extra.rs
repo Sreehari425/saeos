@@ -337,6 +337,14 @@ pub unsafe extern "C" fn getrlimit(resource: c_int, rlim: *mut c_void) -> c_int 
             }
             0
         }
+        7 => {
+            let limit = crate::c_process::getdtablesize() as u64;
+            unsafe {
+                out.write(limit);
+                out.add(1).write(limit);
+            }
+            0
+        }
         _ => {
             crate::errno::set_errno(crate::errno::Errno::EINVAL);
             -1

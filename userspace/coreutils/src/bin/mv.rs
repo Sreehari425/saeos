@@ -10,8 +10,8 @@ entry!(main);
 
 fn main(_args: Args) -> i32 {
     let arguments = coreutils::arguments();
-    let [from, to] = arguments[..] else {
-        eprintln!("usage: mv FROM TO");
+    let ([from, to] | ["-f", from, to] | ["--", from, to]) = arguments[..] else {
+        eprintln!("usage: mv [-f] FROM TO");
         return 2;
     };
     match fs::rename(from, to) {

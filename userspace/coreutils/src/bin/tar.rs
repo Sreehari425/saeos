@@ -11,17 +11,30 @@ use libsaeos::{Args, entry, fs, io::File};
 
 entry!(main);
 
-const LIMIT: usize = 32 * 1024 * 1024;
+const LIMIT: usize = 64 * 1024 * 1024;
 const BLOCK: usize = 512;
 type Result<T> = core::result::Result<T, &'static str>;
+
+const CRC32_TABLE: [u32; 256] = {
+    let mut table = [0; 256];
+    let mut byte = 0;
+    while byte < table.len() {
+        let mut entry = byte as u32;
+        let mut bits = 8;
+        while bits != 0 {
+            entry = (entry >> 1) ^ (0xedb8_8320 & 0u32.wrapping_sub(entry & 1));
+            bits -= 1;
+        }
+        table[byte] = entry;
+        byte += 1;
+    }
+    table
+};
 
 fn crc32(bytes: &[u8]) -> u32 {
     let mut crc = !0u32;
     for &byte in bytes {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            crc = (crc >> 1) ^ (0xedb8_8320 & (0u32.wrapping_sub(crc & 1)));
-        }
+        crc = (crc >> 8) ^ CRC32_TABLE[((crc as u8) ^ byte) as usize];
     }
     !crc
 }
@@ -60,7 +73,7 @@ fn gunzip(data: &[u8]) -> Result<Vec<u8>> {
     let compressed = payload.get(position..).ok_or("truncated gzip header")?;
     let length = u32::from_le_bytes(trailer[4..].try_into().unwrap()) as usize;
     if length > LIMIT {
-        return Err("gzip uncompressed size exceeds 32 MiB");
+        return Err("gzip uncompressed size exceeds 64 MiB");
     }
     let mut bytes = alloc::vec![0; length];
     let mut inflater = miniz_oxide::inflate::core::DecompressorOxide::new();
@@ -174,7 +187,7 @@ fn extract(archive: &str, destination: &str) -> Result<()> {
             break;
         }
         if input.len() + count > LIMIT {
-            return Err("gzip archive exceeds 32 MiB");
+            return Err("gzip archive exceeds 64 MiB");
         }
         input.extend_from_slice(&buffer[..count]);
     }

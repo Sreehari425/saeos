@@ -15,6 +15,7 @@ impl Errno {
     pub const ESRCH: Self = Self(3);
     pub const EINTR: Self = Self(4);
     pub const EIO: Self = Self(5);
+    pub const ENXIO: Self = Self(6);
     pub const ENOKEY: Self = Self(126);
     pub const EBADMSG: Self = Self(74);
     pub const E2BIG: Self = Self(7);
@@ -27,6 +28,7 @@ impl Errno {
     pub const EFAULT: Self = Self(14);
     pub const EBUSY: Self = Self(16);
     pub const EEXIST: Self = Self(17);
+    pub const EXDEV: Self = Self(18);
     pub const ENODEV: Self = Self(19);
     pub const ENOTDIR: Self = Self(20);
     pub const EISDIR: Self = Self(21);
@@ -36,11 +38,13 @@ impl Errno {
     pub const ENOSPC: Self = Self(28);
     pub const ESPIPE: Self = Self(29);
     pub const EDEADLK: Self = Self(35);
+    pub const EMLINK: Self = Self(31);
     pub const EPIPE: Self = Self(32);
     pub const ERANGE: Self = Self(34);
     pub const ENAMETOOLONG: Self = Self(36);
     pub const ENOSYS: Self = Self(38);
     pub const ENOTEMPTY: Self = Self(39);
+    pub const ELOOP: Self = Self(40);
     pub const ENOMSG: Self = Self(42);
     pub const EOVERFLOW: Self = Self(75);
     pub const EILSEQ: Self = Self(84);
@@ -69,6 +73,7 @@ impl Errno {
             3 => "ESRCH",
             4 => "EINTR",
             5 => "EIO",
+            6 => "ENXIO",
             126 => "ENOKEY",
             74 => "EBADMSG",
             7 => "E2BIG",
@@ -81,6 +86,7 @@ impl Errno {
             14 => "EFAULT",
             16 => "EBUSY",
             17 => "EEXIST",
+            18 => "EXDEV",
             19 => "ENODEV",
             20 => "ENOTDIR",
             21 => "EISDIR",
@@ -94,6 +100,7 @@ impl Errno {
             36 => "ENAMETOOLONG",
             38 => "ENOSYS",
             39 => "ENOTEMPTY",
+            40 => "ELOOP",
             42 => "ENOMSG",
             75 => "EOVERFLOW",
             84 => "EILSEQ",

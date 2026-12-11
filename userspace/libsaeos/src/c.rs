@@ -228,7 +228,9 @@ pub unsafe extern "C" fn strcpy(destination: *mut c_char, source: *const c_char)
 }
 
 /// The value of environment variable `name`, or NULL.
+/// Static shells can supply their own implementation for shell-local variables.
 #[c_api(header = "stdlib.h")]
+#[cfg_attr(feature = "c-sdk", linkage = "weak")]
 pub unsafe extern "C" fn getenv(name: *const c_char) -> *mut c_char {
     let name = unsafe { c_bytes(name) };
     #[cfg(feature = "c-runtime")]
@@ -268,5 +270,16 @@ pub unsafe extern "C" fn puts(text: *const c_char) -> c_int {
                 -1
             }
         }
+    }
+}
+
+#[c_api(header = "fcntl.h")]
+pub unsafe extern "C" fn creat(path: *const c_char, mode: mode_t) -> c_int {
+    unsafe {
+        open_mode(
+            path,
+            crate::c_types::O_WRONLY | O_CREAT | crate::c_types::O_TRUNC,
+            mode,
+        )
     }
 }

@@ -35,6 +35,13 @@ pub fn args() -> impl Iterator<Item = &'static str> {
     })
 }
 
+#[cfg(feature = "c-runtime")]
+pub(crate) fn raw_program_name() -> *const u8 {
+    info()
+        .filter(|info| info.argc != 0)
+        .map_or(core::ptr::null(), |info| unsafe { entry(info.argv, 0) })
+}
+
 /// Every `NAME=value` in the environment.
 pub fn vars() -> impl Iterator<Item = (&'static str, &'static str)> {
     let environment = raw_environment();

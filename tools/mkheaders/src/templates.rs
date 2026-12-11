@@ -89,7 +89,7 @@ static inline int dladdr(const void *addr, Dl_info *info) { (void)addr; (void)in
         "sys/resource.h" => HeaderTemplate {
             guard: Some("_SAEOS_SYS_RESOURCE_H"),
             includes: &["<sys/time.h>"],
-            pre_decls: "typedef unsigned long rlim_t;\nstruct rlimit { rlim_t rlim_cur; rlim_t rlim_max; };\n#define RLIM_INFINITY (~0UL)\n#define RLIMIT_STACK 3",
+            pre_decls: "typedef unsigned long rlim_t;\nstruct rlimit { rlim_t rlim_cur; rlim_t rlim_max; };\n#define RLIM_INFINITY (~0UL)\n#define RLIMIT_STACK 3\n#define RLIMIT_NOFILE 7",
             mid_macros: "",
             post_macros: "",
         },
@@ -400,6 +400,13 @@ struct ar_hdr {
             mid_macros: "",
             post_macros: "",
         },
+        "stdio_ext.h" => HeaderTemplate {
+            guard: Some("_SAEOS_STDIO_EXT_H"),
+            includes: &["<stdio.h>"],
+            pre_decls: "",
+            mid_macros: "",
+            post_macros: "",
+        },
         "stdlib.h" => HeaderTemplate {
             guard: Some("_SAEOS_STDLIB_H"),
             includes: &["<stddef.h>"],
@@ -477,9 +484,36 @@ int memcmp(const void *, const void *, size_t);",
 #define WTERMSIG(status) ((status) & 127)
 #define WIFEXITED(status) (WTERMSIG(status) == 0)
 #define WIFSIGNALED(status) (WTERMSIG(status) != 0 && WTERMSIG(status) != 127)
+#define WIFCONTINUED(status) ((status) == 0xffff)
 #define WIFSTOPPED(status) (((status) & 255) == 127)
 #define WSTOPSIG(status) WEXITSTATUS(status)
 #define WCOREDUMP(status) ((status) & 128)",
+            post_macros: "",
+        },
+        "termios.h" => HeaderTemplate {
+            guard: Some("_SAEOS_TERMIOS_H"),
+            includes: &["<sys/types.h>"],
+            pre_decls: "",
+            mid_macros: "\
+#define TCSANOW 0
+#define TCSADRAIN 1
+#define TCSAFLUSH 2
+#define ISIG 0000001
+#define ICANON 0000002
+#define ECHO 0000010
+#define ECHOK 0000040
+#define ECHONL 0000100
+#define IEXTEN 0100000
+#define ISTRIP 0000040
+#define INLCR 0000100
+#define ICRNL 0000400
+#define OPOST 0000001
+#define ONLCR 0000004
+#define CS8 0000060
+#define PARENB 0000400
+#define VEOF 4
+#define VTIME 5
+#define VMIN 6",
             post_macros: "",
         },
         "time.h" => HeaderTemplate {

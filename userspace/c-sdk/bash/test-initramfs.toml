@@ -1,0 +1,7 @@
+[[file]]
+source = "native-test.sh"
+target = "/test/bash-native-test.sh"
+
+[[file]]
+source = "smoke.sh"
+target = "/test/bash-smoke.sh"

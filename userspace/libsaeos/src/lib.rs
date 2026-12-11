@@ -16,6 +16,7 @@
 
 #![no_std]
 #![feature(thread_local, allocator_api)]
+#![cfg_attr(feature = "c-sdk", feature(linkage))]
 
 extern crate alloc;
 

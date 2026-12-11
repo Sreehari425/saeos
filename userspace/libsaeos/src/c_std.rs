@@ -782,6 +782,7 @@ unsafe impl Send for EnvPointer {}
 static ENV_ARRAY: Mutex<Vec<EnvPointer>> = Mutex::new(Vec::new());
 
 #[c_api(header = "stdlib.h")]
+#[cfg_attr(feature = "c-sdk", linkage = "weak")]
 pub unsafe extern "C" fn putenv(entry: *mut c_char) -> c_int {
     let bytes = unsafe { c_bytes(entry) };
     let separator = bytes.iter().position(|&b| b == b'=');
@@ -997,4 +998,22 @@ pub unsafe extern "C" fn strxfrm(output: *mut c_char, input: *const c_char, coun
         unsafe { ptr::copy_nonoverlapping(input, output, length + 1) };
     }
     length
+}
+
+#[c_api(header = "stdlib.h")]
+pub extern "C" fn getprogname() -> *const c_char {
+    let name = crate::env::raw_program_name().cast::<c_char>();
+    if name.is_null() {
+        return c"?".as_ptr();
+    }
+    let base = unsafe { crate::c::c_bytes(name) }
+        .iter()
+        .rposition(|&byte| byte == b'/')
+        .map_or(0, |position| position + 1);
+    unsafe { name.add(base) }
+}
+
+#[c_api(header = "strings.h")]
+pub unsafe extern "C" fn bcopy(src: *const c_void, dest: *mut c_void, len: usize) {
+    unsafe { ptr::copy(src.cast::<u8>(), dest.cast::<u8>(), len) };
 }

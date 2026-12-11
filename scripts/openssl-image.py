@@ -58,6 +58,16 @@ def main():
         for name in ["cc", "tar", "sha256sum"]:
             file(f"target/dev-tools/x86_64-saeos/release/{name}", f"/bin/{name}", 0o755)
         file("target/saeos-ports/bin/make", "/bin/make", 0o755)
+        file("target/saeos-ports/bin/bash", "/bin/bash", 0o755)
+        file("target/saeos-ports/bash/COPYING", "/usr/share/licenses/bash/COPYING")
+        for name in ["awk", "chmod", "cmp", "cp", "expr", "grep", "od", "rmdir", "sed", "sort", "test", "tr"]:
+            file(f"target/saeos-ports/bash-tools/{name}", f"/usr/libexec/saeos-bash/{name}", 0o755)
+        for name in ["GNU-COPYING", "mawk-COPYING"]:
+            file(f"target/saeos-ports/bash-tools/{name}", f"/usr/share/licenses/bash-build-tools/{name}")
+        for name in ["bash-source.tar.gz", "bash-source.sha256"]:
+            file(f"target/saeos-ports/bash/{name}", f"/usr/share/saeos-dev/bash/{name}")
+        for name in ["configure-flags.sh", "native-build.sh"]:
+            file(f"userspace/c-sdk/bash/{name}", f"/usr/share/saeos-dev/bash/{name}")
         file("target/saeos-sdk/lib/libm.a", "/usr/lib/libm.a")
         file(f"{stage}/lib/saeos/libclang_rt.builtins.a", "/usr/lib/saeos/libclang_rt.builtins.a")
         tree(f"{stage}/lib/clang", "/usr/lib/clang")

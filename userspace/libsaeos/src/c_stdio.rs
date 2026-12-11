@@ -875,3 +875,30 @@ pub unsafe extern "C" fn pclose(stream: *mut File) -> c_int {
     }
     status
 }
+
+#[c_api(header = "stdio_ext.h")]
+pub unsafe extern "C" fn __fpending(stream: *mut File) -> usize {
+    let buffer = unsafe { &*stream }.lock();
+    if buffer.direction == Direction::Write {
+        buffer.end - buffer.start
+    } else {
+        0
+    }
+}
+
+#[c_api(header = "stdio_ext.h")]
+pub unsafe extern "C" fn __freading(stream: *mut File) -> c_int {
+    let buffer = unsafe { &*stream }.lock();
+    i32::from(!buffer.writable || buffer.direction == Direction::Read)
+}
+
+#[c_api(header = "stdio_ext.h")]
+pub unsafe extern "C" fn __fwriting(stream: *mut File) -> c_int {
+    let buffer = unsafe { &*stream }.lock();
+    i32::from(!buffer.readable || buffer.direction == Direction::Write)
+}
+
+#[c_api(header = "stdio_ext.h")]
+pub unsafe extern "C" fn __fseterr(stream: *mut File) {
+    unsafe { &*stream }.lock().error = true;
+}

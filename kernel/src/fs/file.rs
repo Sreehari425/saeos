@@ -219,16 +219,22 @@ impl FileTable {
     }
 
     fn insert_descriptor(&self, descriptor: Descriptor) -> FsResult<Fd> {
+        self.insert_descriptor_from(descriptor, 0)
+    }
+
+    fn insert_descriptor_from(&self, descriptor: Descriptor, minimum: usize) -> FsResult<Fd> {
+        if minimum >= MAX_FDS {
+            return Err(Errno::EINVAL);
+        }
         let mut slots = self.slots.lock();
-        if let Some(index) = slots.iter().position(Option::is_none) {
-            slots[index] = Some(descriptor);
-            return Ok(index as Fd);
+        let index = (minimum..MAX_FDS)
+            .find(|&index| slots.get(index).is_none_or(Option::is_none))
+            .ok_or(Errno::EMFILE)?;
+        if index >= slots.len() {
+            slots.resize(index + 1, None);
         }
-        if slots.len() >= MAX_FDS {
-            return Err(Errno::EMFILE);
-        }
-        slots.push(Some(descriptor));
-        Ok((slots.len() - 1) as Fd)
+        slots[index] = Some(descriptor);
+        Ok(index as Fd)
     }
 
     /// Count distinct matching inodes and install atomically with the quota check.
@@ -361,11 +367,18 @@ impl FileTable {
     /// `dup`: another descriptor (the lowest free one) for the same open
     /// file, sharing its offset.
     pub fn dup(&self, fd: Fd) -> FsResult<Fd> {
+        self.dup_from(fd, 0)
+    }
+
+    pub(crate) fn dup_from(&self, fd: Fd, minimum: usize) -> FsResult<Fd> {
         let file = self.get(fd)?;
-        self.insert_descriptor(Descriptor {
-            file,
-            close_on_exec: false,
-        })
+        self.insert_descriptor_from(
+            Descriptor {
+                file,
+                close_on_exec: false,
+            },
+            minimum,
+        )
     }
 
     /// `dup2`: make `new` refer to the same open file as `old`, closing

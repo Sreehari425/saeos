@@ -160,10 +160,40 @@ pub unsafe extern "C" fn chdir(path: *const c_char) -> c_int {
 
 #[c_api(header = "unistd.h")]
 pub unsafe extern "C" fn getcwd(output: *mut c_char, size: usize) -> *mut c_char {
-    if c_result(unsafe { raw::syscall3(nr::GETCWD, output as u64, size as u64, 0) }) < 0 {
-        core::ptr::null_mut()
-    } else {
-        output
+    if !output.is_null() {
+        if size == 0 {
+            set_errno(Errno::EINVAL);
+            return core::ptr::null_mut();
+        }
+        let result = unsafe { raw::syscall3(nr::GETCWD, output as u64, size as u64, 0) };
+        return if c_result(result) < 0 {
+            core::ptr::null_mut()
+        } else {
+            output
+        };
+    }
+
+    // GNU getcwd(NULL, 0) grows a malloc-owned buffer until the path fits.
+    let mut capacity = if size == 0 { 256 } else { size };
+    loop {
+        let buffer = malloc(capacity).cast::<c_char>();
+        if buffer.is_null() {
+            return buffer;
+        }
+        let result = unsafe { raw::syscall3(nr::GETCWD, buffer as u64, capacity as u64, 0) };
+        if result >= 0 {
+            return buffer;
+        }
+        unsafe { free(buffer.cast()) };
+        if size != 0 || result != -i64::from(Errno::ERANGE.0) {
+            c_result(result);
+            return core::ptr::null_mut();
+        }
+        let Some(next) = capacity.checked_mul(2) else {
+            set_errno(Errno::ENOMEM);
+            return core::ptr::null_mut();
+        };
+        capacity = next;
     }
 }
 

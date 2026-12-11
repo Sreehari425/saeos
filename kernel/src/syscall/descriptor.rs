@@ -43,6 +43,7 @@ pub(super) fn fcntl<M: UserMemory>(
 ) -> FsResult<u64> {
     let number = fd(number)?;
     match command {
+        0 => ctx.files.dup_from(number, value as usize).map(u64::from),
         1 => ctx.files.close_on_exec(number).map(u64::from),
         2 => ctx
             .files

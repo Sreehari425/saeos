@@ -1,4 +1,4 @@
-//! `ls [-al] [--] [PATH...]`: list directories (sorted), or name files.
+//! `ls [-adil] [--] [PATH...]`: list directories (sorted), or name files.
 
 #![no_std]
 #![no_main]
@@ -93,10 +93,29 @@ fn print_long(name: &str, metadata: Metadata, accounts: Option<&Accounts>) {
     );
 }
 
+fn print_entry(
+    name: &str,
+    metadata: Metadata,
+    accounts: Option<&Accounts>,
+    long: bool,
+    inode: bool,
+) {
+    if inode {
+        print!("{} ", metadata.inode);
+    }
+    if long {
+        print_long(name, metadata, accounts);
+    } else {
+        println!("{name}");
+    }
+}
+
 fn main(_args: Args) -> i32 {
     let mut paths = Vec::new();
     let mut long = false;
     let mut all = false;
+    let mut directory = false;
+    let mut inode = false;
     let mut parse_options = true;
     for arg in coreutils::arguments() {
         if !parse_options || arg == "-" || !arg.starts_with('-') {
@@ -110,10 +129,12 @@ fn main(_args: Args) -> i32 {
         for option in arg[1..].chars() {
             match option {
                 'a' => all = true,
+                'd' => directory = true,
+                'i' => inode = true,
                 'l' => long = true,
                 _ => {
                     eprintln!("ls: invalid option -- '{option}'");
-                    eprintln!("usage: ls [-al] [--] [PATH...]");
+                    eprintln!("usage: ls [-adil] [--] [PATH...]");
                     return 2;
                 }
             }
@@ -127,7 +148,7 @@ fn main(_args: Args) -> i32 {
     let headings = paths.len() > 1;
     for path in paths {
         match fs::metadata(path) {
-            Ok(metadata) if metadata.file_type == FileType::Directory => {
+            Ok(metadata) if metadata.file_type == FileType::Directory && !directory => {
                 let entries = match fs::read_dir(path) {
                     Ok(entries) => entries,
                     Err(error) => {
@@ -148,13 +169,13 @@ fn main(_args: Args) -> i32 {
                     println!("{path}:");
                 }
                 for name in names {
-                    if !long {
+                    if !long && !inode {
                         println!("{name}");
                         continue;
                     }
                     let entry_path = format!("{}/{name}", path.trim_end_matches('/'));
                     match fs::metadata(&entry_path) {
-                        Ok(metadata) => print_long(name, metadata, accounts.as_ref()),
+                        Ok(metadata) => print_entry(name, metadata, accounts.as_ref(), long, inode),
                         Err(error) => {
                             println!(
                                 "?????????? {:>3} {:>8} {:<8} {:>12}  {name}",
@@ -165,8 +186,7 @@ fn main(_args: Args) -> i32 {
                     }
                 }
             }
-            Ok(metadata) if long => print_long(path, metadata, accounts.as_ref()),
-            Ok(_) => println!("{path}"),
+            Ok(metadata) => print_entry(path, metadata, accounts.as_ref(), long, inode),
             Err(error) => status = coreutils::report("ls", path, error),
         }
     }

@@ -22,6 +22,14 @@ pub unsafe extern "C" fn wcslen(input: *const wchar_t) -> usize {
 }
 
 #[c_api(header = "wchar.h")]
+pub unsafe extern "C" fn wcscat(dest: *mut wchar_t, src: *const wchar_t) -> *mut wchar_t {
+    let offset = unsafe { wcslen(dest) };
+    let count = unsafe { wcslen(src) } + 1;
+    unsafe { ptr::copy_nonoverlapping(src, dest.add(offset), count) };
+    dest
+}
+
+#[c_api(header = "wchar.h")]
 pub unsafe extern "C" fn wcschr(input: *const wchar_t, needle: wchar_t) -> *mut wchar_t {
     let text = unsafe { string(input) };
     if needle == 0 {
@@ -224,6 +232,11 @@ use core::ffi::c_char;
 pub struct MbState {
     pub accumulator: u32,
     pub remaining: u32,
+}
+
+#[c_api(header = "wchar.h")]
+pub unsafe extern "C" fn mbsinit(state: *const MbState) -> c_int {
+    i32::from(state.is_null() || unsafe { (*state).remaining == 0 })
 }
 
 #[c_api(header = "wchar.h")]
