@@ -102,6 +102,8 @@ pub fn query(name: &Name, id: u16) -> Result<Vec<u8>, alloc::collections::TryRes
 }
 
 #[derive(Debug, PartialEq, Eq)]
+// Keep bounded names inline so copying an alias cannot abort on heap exhaustion.
+#[allow(clippy::large_enum_variant)]
 pub enum Answer {
     Address(Ipv4Addr),
     Alias(Name),

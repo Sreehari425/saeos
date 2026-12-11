@@ -219,7 +219,16 @@ authorityKeyIdentifier=keyid,issuer
         "mode = 493",
         "",
     ]
-    for name in ["sha_test", "aesgcmtest", "errtest", "x509_time_test", "threadstest", "entropy-test", "network-test", "allocation-test"]:
+    for name in [
+        "sha_test",
+        "aesgcmtest",
+        "errtest",
+        "x509_time_test",
+        "threadstest",
+        "entropy-test",
+        "network-test",
+        "allocation-test",
+    ]:
         lines += [
             "[[file]]",
             f'source = "{ROOT}/target/saeos-ports/{"" if name in ("entropy-test", "network-test", "allocation-test") else "upstream-tests/"}{name}"',
@@ -229,8 +238,20 @@ authorityKeyIdentifier=keyid,issuer
         ]
     source = ROOT / "target/saeos-ports/src/openssl-saeos-3.5.10/test"
     for name in ["rsakey.pem", "store/8489a545.0"]:
-        lines += ["[[file]]", f'source = "{source}/recipes/90-test_threads_data/{name}"', f'target = "/test/threads/{name}"', "mode = 384", ""]
-    lines += ["[[file]]", f'source = "{source}/default.cnf"', 'target = "/test/threads/default.cnf"', "mode = 384", ""]
+        lines += [
+            "[[file]]",
+            f'source = "{source}/recipes/90-test_threads_data/{name}"',
+            f'target = "/test/threads/{name}"',
+            "mode = 384",
+            "",
+        ]
+    lines += [
+        "[[file]]",
+        f'source = "{source}/default.cnf"',
+        'target = "/test/threads/default.cnf"',
+        "mode = 384",
+        "",
+    ]
     (FIXTURE / "manifest.toml").write_text("\n".join(lines))
     subprocess.run(
         [
@@ -339,9 +360,28 @@ class EchoServer:
         self.refused = socket.socket()
         self.refused.bind(("127.0.0.1", 0))
         self.refused_port = self.refused.getsockname()[1]
+        self.blocked = socket.socket()
+        self.blocked.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024)
+        self.blocked.bind(("127.0.0.1", 0))
+        self.blocked.listen()
+        self.blocked.settimeout(0.2)
+        self.blocked_port = self.blocked.getsockname()[1]
         self.stop = threading.Event()
         self.thread = threading.Thread(target=self.run, daemon=True)
+        self.blocked_thread = threading.Thread(target=self.hold, daemon=True)
         self.thread.start()
+        self.blocked_thread.start()
+
+    def hold(self):
+        while not self.stop.is_set():
+            try:
+                conn, _ = self.blocked.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            with conn:
+                self.stop.wait(60)
 
     def run(self):
         while not self.stop.is_set():
@@ -356,7 +396,8 @@ class EchoServer:
                 while not self.stop.is_set():
                     try:
                         data = conn.recv(4096)
-                        if not data: break
+                        if not data:
+                            break
                         conn.sendall(data)
                     except socket.timeout:
                         continue
@@ -367,7 +408,9 @@ class EchoServer:
         self.stop.set()
         self.socket.close()
         self.refused.close()
+        self.blocked.close()
         self.thread.join(timeout=2)
+        self.blocked_thread.join(timeout=2)
 
 
 def run_guest(
@@ -485,7 +528,11 @@ def main():
         return
     echo = EchoServer()
     try:
-        run_guest(args, f"/test/network-test -- {echo.port} {echo.refused_port}", "openssl: network failure paths PASS")
+        run_guest(
+            args,
+            f"/test/network-test -- {echo.port} {echo.refused_port} {echo.blocked_port}",
+            "openssl: network failure paths PASS",
+        )
     finally:
         echo.close()
     for version in [ssl.TLSVersion.TLSv1_2, ssl.TLSVersion.TLSv1_3]:

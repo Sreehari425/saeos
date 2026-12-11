@@ -39,7 +39,7 @@ static int exchange(int fd) {
   return !memcmp(reply, "ping", 4);
 }
 int main(int argc, char **argv) {
-  CHECK(argc == 3);
+  CHECK(argc == 4);
   struct sockaddr_in addr = {0};
   addr.sin_family = AF_INET;
   CHECK(inet_pton(AF_INET, "10.0.2.2", &addr.sin_addr) == 1);
@@ -109,6 +109,32 @@ int main(int argc, char **argv) {
   CHECK(pid > 0);
   CHECK(connect(fd, (struct sockaddr *)&addr, sizeof addr) == -1 && errno == EINTR);
   CHECK(reaped(pid) && signals == 4);
+  close(fd);
+  // Fill a peer that deliberately never reads until POLLOUT stays absent;
+  // the next blocking write must be interrupted without closing the socket.
+  fd = socket(AF_INET, SOCK_STREAM, 0);
+  CHECK(fd >= 0 && inet_pton(AF_INET, "10.0.2.2", &addr.sin_addr) == 1);
+  addr.sin_port = htons((unsigned short)atoi(argv[3]));
+  CHECK(connect(fd, (struct sockaddr *)&addr, sizeof addr) == 0);
+  CHECK(fcntl(fd, F_SETFL, O_NONBLOCK) == 0);
+  static const char payload[16384] = {0};
+  size_t sent = 0;
+  int blocked = 0;
+  while (sent < 32 * 1024 * 1024) {
+    ssize_t n = write(fd, payload, sizeof payload);
+    if (n > 0) { sent += (size_t)n; continue; }
+    CHECK(n == -1 && errno == EAGAIN);
+    pollfd = (struct pollfd){fd, POLLOUT, 0};
+    int ready = poll(&pollfd, 1, 200);
+    CHECK(ready >= 0);
+    if (!ready) { blocked = 1; break; }
+  }
+  CHECK(blocked && fcntl(fd, F_SETFL, 0) == 0);
+  pid = signal_later();
+  CHECK(pid > 0);
+  CHECK(write(fd, payload, 1) == -1 && errno == EINTR);
+  CHECK(reaped(pid) && signals == 5);
+  CHECK(getpeername(fd, (struct sockaddr *)&peer, &len) == 0);
   close(fd);
   puts("openssl: network failure paths PASS");
   return 0;

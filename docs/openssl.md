@@ -96,6 +96,7 @@ measurements do not claim CPU-time accounting.
 
 ```sh
 make openssl-test KVM=false
+make openssl-build-test
 make c-runtime-test c-sdk-test KVM=false
 make headers_check
 cargo test -p host-tests -p saeos-c-api-core -p mkheaders
@@ -122,7 +123,62 @@ added to the normal or distributable OpenSSL image. Tests require host Python
 with TLS 1.3 support, host OpenSSL, and permission to create loopback sockets;
 no public network is involved after the pinned archives are cached.
 
-This gate is an integration suite for the port, not a claim that the entire
-upstream OpenSSL test suite passes. Upstream test binaries are disabled in the
-packaged build. Native compilation inside SAEOS and an independent SAEOS TLS
-implementation remain separate projects.
+Selected unmodified upstream tests run inside SAEOS using the release's own
+C test harness: `sha_test`, `aesgcmtest`, `errtest`, `x509_time_test`, and
+`threadstest`. The thread suite uses upstream's RSA key, certificate-store,
+and default-provider configuration fixtures. FIPS cases report their upstream
+skips because FIPS is disabled. The build recipe uses the packaged library's
+configuration and archives; `USE_TIMEGM` selects the harness's UTC conversion
+path. The packaged build retains `no-tests`; the separate upstream-test recipe
+builds only these verification executables, which never enter the distributable
+image. This does not claim the entire upstream test suite passes.
+
+`make c-runtime-test` enables fault injection only in its dedicated libc build.
+It checks ENOMEM returns for explicit/lazy mutexes, conditions, read/write
+locks, key/value registration, the thread registry, thread launch allocations,
+and resolver results. It repeats stack/guard/TLS/clone failures and checks
+that live allocation and thread-mapping counts return to their baselines, then
+successfully creates and joins another thread. Normal SDK and OpenSSL images
+do not enable these hooks. Resolver names and numeric formatting use bounded
+stack buffers; remaining resolver allocations return errors on exhaustion.
+The mixed-runtime test also checks TSD destructors on Rust-thread return and
+exactly-once destruction of resources captured by failed Rust thread launches.
+
+The OpenSSL gate also fails allocator callbacks at 100 initialization/context
+allocation positions in fresh processes and checks heap and descriptor cleanup.
+Its entropy executable wraps only its own OpenSSL device reads to exercise
+short reads, delayed reads, intermittent EINTR, repeated EINTR, EOF, and hard
+errors, without changing the installed libraries. Networking checks interrupt
+blocking connect/read/write/accept/poll, preserve shared socket state across
+dup/fork/close, and verify asynchronous failure and one-shot SO_ERROR reporting.
+Additional pthread cases cover future timed waits, mutex reacquisition, key
+quotas, deleted keys, and the four-iteration destructor limit.
+
+`make openssl-build-test` builds from scratch with cached, checksum-verified
+inputs and a network-denying curl shim. It checks static ELF output, relinking
+after a libc refresh, and rejection of corrupt OpenSSL and CA archives in a
+disposable output directory. It also checks the normal image's plain curl,
+the opt-in image's public roots and exclusion of test fixtures, and absence of
+fault-injection hooks in production libc.
+
+The implementation scope is static cross-compilation, the documented pthread
+and IPv4 compatibility subset, OpenSSL CLI/libraries, verified HTTPS curl, and
+opt-in packaging. Dynamic linking, native compilation inside SAEOS, full POSIX,
+IPv6, FIPS, detached-thread reclamation/cancellation, OpenSSL's worker pool,
+and an independent SAEOS TLS implementation remain separate projects.
+
+## Plan acceptance map
+
+| Planned deliverable | Verification |
+| --- | --- |
+| Pinned, reproducible static cross-build | `openssl-build-test`: clean/offline build, archive rejection, libc relink; static ELF checks |
+| Shared C runtime with separate startup | `c-runtime-test`, `c-sdk-test`, NASM/Make port tests |
+| Joinable pthread subset and cleanup | Integration pthread cases, upstream `threadstest`, fault-injection resource baselines |
+| IPv4 C networking compatibility | Blocking/nonblocking handshakes, interrupted calls, dup/fork inheritance, endpoints/SO_ERROR, TCP/peer regressions |
+| OpenSSL libraries and useful CLI | Five selected upstream executables, crypto known answers, concurrent contexts/error queues, CLI sign/verify and both TLS directions |
+| Verified HTTPS curl | TLS 1.2/1.3, RSA/ECDSA, chain/date/name/IP checks, CA overrides, SNI, fragmentation/EOF/truncation/deadlines |
+| OS entropy and clock requirements | CPU/VirtIO/unavailable entropy, wrapped short/delayed/interrupted/error reads, no-RTC rejection |
+| Opt-in development environment | Separate image and Cargo output, public-root pin, manifest isolation, production hook exclusion |
+
+The upstream tests, allocator cleanup tests, and HTTPS cases are part of the
+BIOS/UEFI `openssl-test` gate; runtime rollback uses its own BIOS/UEFI image.

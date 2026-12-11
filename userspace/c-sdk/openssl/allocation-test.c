@@ -61,7 +61,7 @@ int main(void) {
     int pid = fork();
     if (pid < 0) return 1;
     if (!pid) exit(exercise(nth));
-    int status;
+    int status = 0;
     if (waitpid(pid, &status, 0) != pid || !WIFEXITED(status) || WEXITSTATUS(status)) {
       printf("OpenSSL allocation case %zu failed status %d\n", nth, status);
       return 2;

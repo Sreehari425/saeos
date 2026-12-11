@@ -29,16 +29,31 @@ unsafe extern "C" {
         out: *mut *mut c_void,
     ) -> c_int;
     fn freeaddrinfo(p: *mut c_void);
-    fn getenv(name: *const c_char) -> *mut c_char;
+    fn getenv(name: *const c_char) -> *const c_char;
     fn putenv(entry: *mut c_char) -> c_int;
-    fn malloc(size: usize) -> *mut c_void;
-    fn free(pointer: *mut c_void);
+    fn malloc(size: usize) -> *mut u8;
+    fn free(pointer: *mut u8);
     fn atexit(callback: extern "C" fn()) -> c_int;
     fn fputs(text: *const c_char, file: *mut c_void) -> c_int;
     static mut stdout: *mut c_void;
 }
 
 static EXITS: AtomicUsize = AtomicUsize::new(0);
+static DESTRUCTORS: AtomicUsize = AtomicUsize::new(0);
+static DROPPED: AtomicUsize = AtomicUsize::new(0);
+
+extern "C" fn thread_destructor(value: *mut c_void) {
+    if value as usize == 42 {
+        DESTRUCTORS.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+struct DropProbe;
+impl Drop for DropProbe {
+    fn drop(&mut self) {
+        DROPPED.fetch_add(1, Ordering::SeqCst);
+    }
+}
 
 extern "C" fn first() {
     if EXITS.load(Ordering::SeqCst) != 1 {
@@ -81,15 +96,22 @@ pub fn run() -> i32 {
             return 95;
         }
     }
-    let child = libsaeos::thread::spawn(|| unsafe {
+    let mut key = 0;
+    if unsafe { pthread_key_create(&mut key, Some(thread_destructor)) } != 0 {
+        return 98;
+    }
+    let child = libsaeos::thread::spawn(move || unsafe {
         let p = malloc(32);
         if p.is_null() {
             return false;
         }
         free(p);
-        true
+        pthread_setspecific(key, 42usize as *const c_void) == 0
     });
-    if !child.is_ok_and(|thread| thread.join()) {
+    if !child.is_ok_and(|thread| thread.join())
+        || DESTRUCTORS.load(Ordering::SeqCst) != 1
+        || unsafe { pthread_key_delete(key) } != 0
+    {
         return 96;
     }
     libsaeos::println!("usertest: C runtime PASS");
@@ -219,6 +241,23 @@ unsafe fn allocation_failures() -> bool {
         let mut value = core::ptr::null_mut();
         check!(pthread_join(tid, &mut value) == 0 && value as usize == 77);
         check!(fault::resources() == before);
+        // Rust closures may own resources even though C launch closures do not.
+        // Every failed launch must drop that ownership exactly once.
+        for failure in 0..3 {
+            let probe = DropProbe;
+            if failure < 2 {
+                fault::fail_allocation_after(failure);
+            } else {
+                fault::fail_thread_stage(4);
+            }
+            let result = libsaeos::thread::spawn(move || {
+                drop(probe);
+                7usize
+            });
+            check!(result.is_err());
+            check!(DROPPED.load(Ordering::SeqCst) == failure + 1);
+            check!(fault::resources() == before);
+        }
     }
     true
 }
