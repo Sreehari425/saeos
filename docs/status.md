@@ -14,6 +14,8 @@ run inside QEMU. The current codebase includes:
 - Buddy physical frame allocator with per-frame reference counts, and paging
 - A kernel heap (small-object classes plus a page-backed heap)
 - Guarded kernel stacks with stack-overflow detection
+- [Demand-paged RAMFS executables and user stacks](native-builds.md#how-executable-loading-works),
+  with immutable file snapshots and a bounded cache of shared executable pages
 - Preemptive multi-CPU EEVDF kernel task scheduler with SMP support up to 64
   CPUs (BIOS + UEFI, xAPIC & x2APIC, per-CPU `GS`/GDT/TSS/IST, synchronous
   cross-CPU TLB shootdowns, reschedule IPIs, `saeos.smp=` / `saeos.smp.maxcpus=`,

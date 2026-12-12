@@ -1,4 +1,4 @@
-#![cfg_attr(feature = "crypto-user-api", feature(allocator_api))]
+#![feature(allocator_api)]
 #![allow(dead_code)]
 
 extern crate alloc;

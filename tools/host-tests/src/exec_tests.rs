@@ -129,6 +129,29 @@ fn a_typical_static_executable_plans_three_segments() {
 }
 
 #[test]
+fn direct_page_copy_handles_unaligned_file_data_and_bss() {
+    let headers = [load(R | X, 0x1234, 0x401234, 0x1000, 0x2100)];
+    let file = write_elf(0x401234, &headers, 0x2234);
+    let plan = elf::plan(&file, USER_TOP).unwrap();
+    let segment = &plan.segments[0];
+    let sentinel = 0x5a;
+    let mut page = [sentinel; 4096];
+
+    assert_eq!(segment.copy_file_bytes(&file, 0x401000, &mut page), 0xdcc);
+    assert_eq!(page[..0x234], [sentinel; 0x234]);
+    assert_eq!(page[0x234..], file[0x1234..0x2000]);
+
+    page.fill(sentinel);
+    assert_eq!(segment.copy_file_bytes(&file, 0x402000, &mut page), 0x234);
+    assert_eq!(page[..0x234], file[0x2000..0x2234]);
+    assert_eq!(page[0x234..], [sentinel; 0xdcc]);
+
+    page.fill(0);
+    assert_eq!(segment.copy_file_bytes(&file, 0x403000, &mut page), 0);
+    assert_eq!(page, [0; 4096]);
+}
+
+#[test]
 fn headers_without_pt_phdr_are_found_in_the_first_segment() {
     let headers = vec![load(R | X, 0, 0x400000, 0x200, 0x200)];
     let file = write_elf(0x400100, &headers, 0x200);

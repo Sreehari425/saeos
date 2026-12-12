@@ -12,7 +12,7 @@
 //! page-table entries until the mapped pages are removed.
 
 use crate::fs::{Errno, inode::DeviceMapping};
-use crate::mm::address_space::{self, OwnedSpace};
+use crate::mm::address_space::{self, OwnedSpace, UserPageAccess};
 use crate::mm::paging::{AddressSpace, MappingOwnership, PageFlags};
 use crate::mm::uaccess::check_range;
 use crate::mm::vma::{BrkChange, PAGE_SIZE, Protection, RegionKind, Span};
@@ -24,7 +24,7 @@ use alloc::vec::Vec;
 /// Maximum pages pinned by a single `pin_user_pages` call (256 MiB).
 pub const MAX_PIN_PAGES: usize = 65_536;
 
-fn page_flags(protection: Protection) -> PageFlags {
+pub(super) fn page_flags(protection: Protection) -> PageFlags {
     if protection.execute {
         PageFlags::USER_READ_EXECUTE
     } else if protection.write {
@@ -266,9 +266,13 @@ pub fn mprotect(
     with_space(id, |owned| {
         let saved = owned.map.clone();
         let changed = owned.map.mprotect(start, length, protection)?;
+        let map = &owned.map;
         let updates = changed.iter().flat_map(|span| {
             let flags = (span.protection != Protection::NONE).then(|| page_flags(span.protection));
-            pages(span).map(move |page| (VirtAddr(page), flags))
+            let may_be_absent = map
+                .region_at(span.start)
+                .is_some_and(|region| address_space::can_fault_in(region.kind));
+            pages(span).map(move |page| (VirtAddr(page), flags, may_be_absent))
         });
         if owned.space.protect_pages(updates).is_err() {
             owned.map = saved;
@@ -328,27 +332,44 @@ pub fn pin_user_pages(
     let mut frames = Vec::new();
     frames.try_reserve_exact(pages).map_err(|_| Errno::ENOMEM)?;
 
-    with_space(id, |owned| {
-        for idx in 0..pages {
-            let page = user_vaddr + (idx as u64) * PAGE_SIZE;
-            let region = owned.map.region_at(page).ok_or(Errno::EFAULT)?;
-            if matches!(region.kind, RegionKind::Device { .. }) {
-                return Err(Errno::EINVAL);
-            }
-            if !region.protection.read {
-                return Err(Errno::EACCES);
-            }
-            if writable && !region.protection.write {
-                return Err(Errno::EACCES);
-            }
+    let addresses = (user_vaddr..user_vaddr + length).step_by(PAGE_SIZE as usize);
+    let may_fault = with_space(id, |owned| {
+        let mut may_fault = false;
+        for page in addresses.clone() {
+            let kind = validate_pin_page(owned, page, writable)?;
+            may_fault |= address_space::can_fault_in(kind);
         }
+        Ok(may_fault)
+    })?;
+    if may_fault {
+        let access = if writable {
+            UserPageAccess::Write
+        } else {
+            UserPageAccess::Read
+        };
+        for page in addresses.clone() {
+            address_space::fault_in_user_page(id, page, access)?;
+        }
+    }
 
+    with_space(id, |owned| {
         let mut pinned = PinnedPages { frames };
-        for idx in 0..pages {
-            let page = user_vaddr + (idx as u64) * PAGE_SIZE;
+        for page in addresses {
+            validate_pin_page(owned, page, writable)?;
             let frame = owned.space.pin_owned_page(VirtAddr(page), writable)?;
             pinned.frames.push(frame);
         }
         Ok(pinned)
     })
+}
+
+fn validate_pin_page(owned: &OwnedSpace, page: u64, writable: bool) -> Result<RegionKind, Errno> {
+    let region = owned.map.region_at(page).ok_or(Errno::EFAULT)?;
+    if matches!(region.kind, RegionKind::Device { .. }) {
+        return Err(Errno::EINVAL);
+    }
+    if !region.protection.read || (writable && !region.protection.write) {
+        return Err(Errno::EACCES);
+    }
+    Ok(region.kind)
 }

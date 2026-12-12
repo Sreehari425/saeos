@@ -152,6 +152,12 @@ mod kernel {
             .map(|(_, fixup)| *fixup as u64)
     }
 
+    /// Only the copy routine can populate lazy pages. The SMAP probe has
+    /// a fixup because it deliberately accesses user memory without STAC.
+    pub fn is_copy_instruction(instruction_pointer: u64) -> bool {
+        (&raw const saeos_copy_user_fault) as u64 == instruction_pointer
+    }
+
     /// Copy `source.len()` bytes to user `destination`; returns the number
     /// of bytes that could NOT be copied (0 on success), like Linux.
     pub fn copy_to_user_partial(destination: u64, source: &[u8]) -> usize {

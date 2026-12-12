@@ -1,4 +1,4 @@
-#![cfg_attr(feature = "crypto-user-api", feature(allocator_api))]
+#![feature(allocator_api)]
 #![no_std]
 #![no_main]
 
@@ -27,6 +27,7 @@ pub mod klog_ring;
 pub mod mm;
 #[cfg(feature = "net")]
 pub mod net;
+pub mod perf;
 pub mod process;
 mod random;
 pub mod scheduler;

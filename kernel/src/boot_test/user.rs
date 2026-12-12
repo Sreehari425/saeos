@@ -527,6 +527,41 @@ fn exec_child() -> ! {
         })
     });
     check(0, pages_ok);
+    // Demand faults install the same permissions as eager loading. A
+    // private writable segment may initially share a read-only COW frame.
+    let root = paging::current_root();
+    check(
+        9,
+        expected.plan.segments.iter().all(|segment| {
+            (segment.start..segment.end)
+                .step_by(PAGE as usize)
+                .all(|page| {
+                    let (entries, levels) = paging::walk_entries(root, VirtAddr(page));
+                    let entry = entries[3];
+                    levels == 4
+                        && entry & paging::PRESENT != 0
+                        && entry & paging::USER != 0
+                        && (entry & (paging::WRITABLE | paging::COPY_ON_WRITE) != 0)
+                            == segment.flags.write
+                        && (entry & paging::NO_EXECUTE == 0) == segment.flags.execute
+                })
+        }),
+    );
+    // Change a file-backed data byte. The next exec must still get the
+    // original byte even when it shares the same cached ELF generation.
+    check(
+        10,
+        expected.plan.segments.iter().any(|segment| {
+            if !segment.flags.write || segment.file_size == 0 {
+                return false;
+            }
+            let replacement = [!expected.file[segment.file_offset as usize]];
+            let mut byte = [0];
+            uaccess::copy_to_user(segment.vaddr, &replacement).is_ok()
+                && uaccess::copy_from_user(&mut byte, segment.vaddr).is_ok()
+                && byte == replacement
+        }),
+    );
     // (1) The stack, as _start sees it.
     let read_word = |address: u64| {
         let mut bytes = [0u8; 8];
@@ -574,6 +609,23 @@ fn exec_child() -> ! {
         phdr.is_some_and(|address| uaccess::copy_from_user(&mut headers, address).is_ok())
             && headers[..] == expected.file[phoff..phoff + 56],
     );
+    // Touch a deep page directly, without populating the intervening stack.
+    let deep = exec::USER_STACK_GUARD + PAGE;
+    let untouched = deep + PAGE;
+    let mut byte = [0xff];
+    check(
+        7,
+        uaccess::copy_from_user(&mut byte, deep + 17).is_ok()
+            && byte == [0]
+            && uaccess::copy_to_user(deep + 17, b"s").is_ok()
+            && uaccess::copy_from_user(&mut byte, deep + 17).is_ok()
+            && byte == *b"s"
+            && !paging::is_mapped_in(root, VirtAddr(untouched)),
+    );
+    check(
+        8,
+        uaccess::copy_to_user(exec::USER_STACK_GUARD + 1, b"x") == Err(crate::fs::Errno::EFAULT),
+    );
     let failures = UACCESS_FAILURES.load(Ordering::Acquire);
     drop(expected);
     scheduler::exit(ExitStatus(failures as i32))
@@ -587,24 +639,36 @@ fn check_mappings(image: &exec::PreparedImage, plan: &elf::LoadPlan) -> bool {
         (levels == 4).then(|| entries[3])
     };
     let segments_ok = plan.segments.iter().all(|segment| {
-        (segment.start..segment.end).step_by(4096).all(|page| {
+        (segment.start..segment.end)
+            .step_by(PAGE as usize)
+            .all(|page| {
+                if exec::eager_requested() {
+                    leaf(page).is_some_and(|entry| {
+                        entry & paging::PRESENT != 0
+                            && entry & paging::USER != 0
+                            && (entry & paging::WRITABLE != 0) == segment.flags.write
+                            && (entry & paging::NO_EXECUTE == 0) == segment.flags.execute
+                    })
+                } else {
+                    !paging::is_mapped_in(root, VirtAddr(page))
+                }
+            })
+    });
+    // The test arguments fit on one page. Four more are available for work.
+    let initial_bottom = exec::USER_STACK_TOP - 5 * PAGE;
+    let stack_ok = (initial_bottom..exec::USER_STACK_TOP)
+        .step_by(PAGE as usize)
+        .all(|page| {
             leaf(page).is_some_and(|entry| {
                 entry & paging::PRESENT != 0
                     && entry & paging::USER != 0
-                    && (entry & paging::WRITABLE != 0) == segment.flags.write
-                    && (entry & paging::NO_EXECUTE == 0) == segment.flags.execute
-            })
-        })
-    });
-    let stack_ok = (exec::USER_STACK_GUARD + 4096..exec::USER_STACK_TOP)
-        .step_by(4096)
-        .all(|page| {
-            leaf(page).is_some_and(|entry| {
-                entry & paging::USER != 0
                     && entry & paging::WRITABLE != 0
                     && entry & paging::NO_EXECUTE != 0
             })
-        });
+        })
+        && (exec::USER_STACK_GUARD + PAGE..initial_bottom)
+            .step_by(PAGE as usize)
+            .all(|page| !paging::is_mapped_in(root, VirtAddr(page)));
     let guards_ok = !paging::is_mapped_in(root, VirtAddr(exec::USER_STACK_GUARD))
         && !paging::is_mapped_in(root, VirtAddr(exec::USER_STACK_TOP))
         && !paging::is_mapped_in(root, VirtAddr(0));
@@ -621,6 +685,10 @@ fn check_mappings(image: &exec::PreparedImage, plan: &elf::LoadPlan) -> bool {
 
 pub fn exec_test() -> bool {
     use crate::fs::Errno;
+    let cache_ok = exec::eager_requested() || crate::mm::image::cache_test();
+    if !cache_ok {
+        serial_println!("boot-test: executable cache eviction or invalidation failed");
+    }
     let prepare = || exec::prepare("/bin/hello", &["hello", "x"], &["A=B"]);
     let file = {
         let inode = crate::fs::VFS.lookup("/bin/hello").ok();
@@ -678,7 +746,13 @@ pub fn exec_test() -> bool {
     if !errors_ok {
         serial_println!("boot-test: exec error cases wrong");
     }
-    warm_ok && warm_status == 0 && mappings_ok && status == 0 && before == after && errors_ok
+    cache_ok
+        && warm_ok
+        && warm_status == 0
+        && mappings_ok
+        && status == 0
+        && before == after
+        && errors_ok
 }
 
 // ---------------------------------------------------------------------------
@@ -732,6 +806,90 @@ fn memory_child() -> ! {
     unreachable!("exit returned");
 }
 
+fn lazy_pin_test() -> bool {
+    use crate::fs::Errno;
+    use crate::mm::address_space;
+    use crate::mm::user_memory::{mprotect, pin_user_pages};
+    use crate::mm::vma::Protection;
+
+    let Ok(prepared) = exec::prepare("/bin/hello", &["hello"], &[]) else {
+        return false;
+    };
+    let id = address_space::register_owned_with_map(prepared.space, prepared.map);
+    let stack = exec::USER_STACK_GUARD + PAGE;
+    let is_mapped = |address| {
+        address_space::with_owned(id, |space| space.query(VirtAddr(address)).is_ok()) == Ok(true)
+    };
+    let stack_ok = (|| -> Result<bool, Errno> {
+        let initially_sparse = !is_mapped(stack);
+        mprotect(id, stack, PAGE, Protection::NONE)?;
+        let blocked =
+            !is_mapped(stack) && matches!(pin_user_pages(id, stack, 1, true), Err(Errno::EACCES));
+        mprotect(id, stack, PAGE, Protection::READ_WRITE)?;
+        let restored_sparse = !is_mapped(stack);
+        let pin = pin_user_pages(id, stack, 1, true)?;
+        let physical = paging::phys_to_virt(crate::mm::PhysAddr(pin.frames()[0].0));
+        let zeroed = unsafe { (physical.0 as *const u8).read_volatile() } == 0;
+        Ok(initially_sparse && blocked && restored_sparse && is_mapped(stack) && zeroed)
+    })();
+    let image_ok = exec::eager_requested() || lazy_image_pin_test(id) == Ok(true);
+    let released = address_space::release(id).is_ok();
+    if stack_ok != Ok(true) || !image_ok || !released {
+        serial_println!(
+            "boot-test: lazy pin stack={:?} image={} released={}",
+            stack_ok,
+            image_ok,
+            released
+        );
+    }
+    stack_ok == Ok(true) && image_ok && released
+}
+
+fn lazy_image_pin_test(id: crate::task::AddressSpaceId) -> Result<bool, crate::fs::Errno> {
+    use crate::fs::{Errno, ramfs::RamFile};
+    use crate::mm::{PhysAddr, address_space, image::Image, user_memory::pin_user_pages};
+
+    let inode = crate::fs::VFS.lookup("/bin/hello")?;
+    let source = inode
+        .as_any()
+        .downcast_ref::<RamFile>()
+        .ok_or(Errno::EINVAL)?
+        .snapshot();
+    let plan = elf::plan(source.bytes(), exec::USER_STACK_GUARD)?;
+    let segment = plan
+        .segments
+        .iter()
+        .find(|segment| segment.flags.write && segment.file_size != 0)
+        .ok_or(Errno::EINVAL)?;
+    let page = segment.vaddr & !(PAGE - 1);
+    let offset = segment.vaddr - page;
+    let original = source.bytes()[segment.file_offset as usize];
+    let image = Image { source, plan };
+    let (shared, cached) = image.page(page)?;
+    let result = (|| {
+        let absent =
+            address_space::with_owned(id, |space| space.query(VirtAddr(page)).is_err()) == Ok(true);
+        let pin = pin_user_pages(id, page, 1, true)?;
+        let private = pin.frames()[0];
+        let direct = |frame: crate::mm::PhysFrame| {
+            (paging::phys_to_virt(PhysAddr(frame.0)).0 + offset) as *mut u8
+        };
+        let ok = cached
+            && absent
+            && private != shared
+            && unsafe { direct(private).read_volatile() } == original;
+        if !ok {
+            return Ok(false);
+        }
+        // Simulate DMA into the pinned frame. The retained cached frame must
+        // keep the original bytes that another exec would see.
+        unsafe { direct(private).write_volatile(!original) };
+        Ok(unsafe { direct(shared).read_volatile() } == original)
+    })();
+    frame::free_frame(shared);
+    result
+}
+
 /// A process maps 64 MiB and grows its heap by 1 MiB, uses both, exits;
 /// every frame comes back.
 pub fn user_memory_test() -> bool {
@@ -750,5 +908,6 @@ pub fn user_memory_test() -> bool {
             after
         );
     }
-    warm == 0 && status == 0 && before == after
+    let lazy_ok = lazy_pin_test();
+    warm == 0 && status == 0 && before == after && lazy_ok
 }

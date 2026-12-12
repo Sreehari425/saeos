@@ -5,7 +5,7 @@ use crate::fs::credentials::{Credentials, Permissions};
 use crate::fs::devfs::{ConsoleFile, DevFs};
 use crate::fs::initramfs::{self, CpioError, EntryKind};
 use crate::fs::procfs::{Generator, ProcFs};
-use crate::fs::ramfs::RamFs;
+use crate::fs::ramfs::{RamFile, RamFs};
 use crate::fs::sysfs::{Entry, SysFs};
 use crate::fs::vfs::Vfs;
 use crate::fs::{Errno, FileSystem, FileTable, InodeKind, OpenFlags, Whence};
@@ -425,6 +425,75 @@ fn space_limit_is_enospc_without_partial_damage() {
     assert_eq!(filesystem.used_bytes(), 1000);
     vfs.ftruncate(&files, fd, 0).unwrap();
     assert_eq!(filesystem.used_bytes(), 0);
+}
+
+#[test]
+fn file_snapshots_keep_generations_and_quota_alive() {
+    let filesystem = RamFs::with_limit(20);
+    let vfs = Vfs::new();
+    vfs.mount("/", filesystem.clone()).unwrap();
+    let files = FileTable::new();
+    write_file(&vfs, &files, "/f", b"abcdef");
+
+    let inode = vfs.lookup("/f").unwrap();
+    let file = inode.as_any().downcast_ref::<RamFile>().unwrap();
+    let original = file.snapshot();
+    let same = file.snapshot();
+    assert!(Arc::ptr_eq(&original, &same));
+    assert_eq!(filesystem.used_bytes(), 6);
+
+    assert_eq!(inode.write_at(8, b"x"), Ok(1));
+    let extended = file.snapshot();
+    assert_ne!(original.id(), extended.id());
+    assert_eq!(original.bytes(), b"abcdef");
+    assert_eq!(extended.bytes(), b"abcdef\0\0x");
+    assert_eq!(filesystem.used_bytes(), 15);
+
+    inode.truncate(3).unwrap();
+    assert_ne!(file.snapshot().id(), extended.id());
+    assert_eq!(file.snapshot().bytes(), b"abc");
+    assert_eq!(extended.bytes(), b"abcdef\0\0x");
+    assert_eq!(filesystem.used_bytes(), 18);
+
+    write_file(&vfs, &files, "/replacement", b"yz");
+    vfs.rename("/replacement", "/f").unwrap();
+    assert_eq!(read_file(&vfs, &files, "/f").unwrap(), b"yz");
+    vfs.unlink("/f").unwrap();
+    drop(inode);
+    assert_eq!(filesystem.used_bytes(), 15);
+    drop(original);
+    assert_eq!(filesystem.used_bytes(), 15);
+    drop(same);
+    assert_eq!(filesystem.used_bytes(), 9);
+    drop(extended);
+    assert_eq!(filesystem.used_bytes(), 0);
+}
+
+#[test]
+fn failed_snapshot_copies_preserve_the_current_generation() {
+    let filesystem = RamFs::with_limit(10);
+    let root = filesystem.root();
+    let inode = root
+        .create("f", InodeKind::File, Permissions::root(0o755))
+        .unwrap();
+    inode.write_at(0, b"abcdef").unwrap();
+    let file = inode.as_any().downcast_ref::<RamFile>().unwrap();
+    let original = file.snapshot();
+    assert_eq!(inode.write_at(0, b"x"), Err(Errno::ENOSPC));
+    assert_eq!(inode.truncate(5), Err(Errno::ENOSPC));
+    assert_eq!(inode.truncate(6), Ok(()));
+    assert!(Arc::ptr_eq(&file.snapshot(), &original));
+    assert_eq!(file.snapshot().bytes(), b"abcdef");
+    assert_eq!(filesystem.used_bytes(), 6);
+
+    inode.truncate(4).unwrap();
+    assert_eq!(file.snapshot().bytes(), b"abcd");
+    assert_eq!(original.bytes(), b"abcdef");
+    assert_eq!(filesystem.used_bytes(), 10);
+    drop(original);
+    assert_eq!(inode.write_at(0, b"wxyz"), Ok(4));
+    assert_eq!(file.snapshot().bytes(), b"wxyz");
+    assert_eq!(filesystem.used_bytes(), 4);
 }
 
 #[test]

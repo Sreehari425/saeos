@@ -440,41 +440,71 @@ pub struct PageFaultFrame {
     pub stack_segment: u64,
 }
 
-/// Called by `saeos_page_fault_entry` with interrupts disabled. A fault in
-/// a user-memory copy routine resumes at its fixup (the copy returns
-/// EFAULT); anything else is a kernel bug and is reported as before.
+/// Called by `saeos_page_fault_entry` with interrupts disabled. Resolve
+/// permitted user faults and resume failed user copies at their fixups.
 #[unsafe(no_mangle)]
 extern "sysv64" fn saeos_page_fault_rust(frame: &mut PageFaultFrame) {
+    use crate::mm::address_space::{self, UserPageAccess};
+    use crate::mm::{paging::CowResolution, uaccess};
+
+    const PRESENT: u64 = 1 << 0;
+    const WRITE: u64 = 1 << 1;
+    const RESERVED: u64 = 1 << 3;
+    const EXECUTE: u64 = 1 << 4;
+
     // The entry stub clears DF (user code may have set it).
     debug_assert!(crate::arch::x86_64::cpu::direction_flag_clear());
     let address = read_cr2();
-    // A write to a present page in the user half may be copy-on-write
-    // (after fork), from user code or from a kernel copy_to_user.
-    const PRESENT_AND_WRITE: u64 = 0b11;
-    if frame.error_code & PRESENT_AND_WRITE == PRESENT_AND_WRITE
-        && address < crate::mm::uaccess::USER_TOP
-    {
-        let from_user = crate::arch::x86_64::syscall::from_user(frame.code_segment);
-        let blocking = from_user
-            || crate::mm::uaccess::fixup_for(frame.instruction_pointer, address).is_some();
-        match crate::mm::address_space::resolve_cow(address, blocking) {
-            crate::mm::paging::CowResolution::Resolved => return,
-            crate::mm::paging::CowResolution::OutOfMemory if from_user => {
-                kill_user(
-                    "OUT OF MEMORY (copy-on-write)",
+    let from_user = crate::arch::x86_64::syscall::from_user(frame.code_segment);
+    let fixup = uaccess::fixup_for(frame.instruction_pointer, address);
+    let from_copy = !from_user && uaccess::is_copy_instruction(frame.instruction_pointer);
+    let code = frame.error_code;
+    crate::perf::FAULTS.add(1);
+
+    if address < uaccess::USER_TOP && code & RESERVED == 0 {
+        if code & PRESENT == 0
+            && (from_user || (from_copy && code & EXECUTE == 0))
+            && let Some(id) = address_space::active()
+        {
+            let access = if code & EXECUTE != 0 {
+                UserPageAccess::Execute
+            } else if code & WRITE != 0 {
+                UserPageAccess::Write
+            } else {
+                UserPageAccess::Read
+            };
+            match address_space::fault_in_user_page(id, address, access) {
+                Ok(()) => return,
+                Err(crate::fs::Errno::ENOMEM) if from_user => kill_user(
+                    "OUT OF MEMORY (page fault)",
                     SIGBUS,
                     frame.instruction_pointer,
                     Some(address),
-                );
+                ),
+                Err(_) => {}
             }
-            _ => {}
+        }
+        // A write to a present user page may need a private copy after fork.
+        if code & (PRESENT | WRITE | EXECUTE) == PRESENT | WRITE && (from_user || from_copy) {
+            match address_space::resolve_write_fault(address) {
+                CowResolution::Resolved => return,
+                CowResolution::OutOfMemory if from_user => {
+                    kill_user(
+                        "OUT OF MEMORY (copy-on-write)",
+                        SIGBUS,
+                        frame.instruction_pointer,
+                        Some(address),
+                    );
+                }
+                _ => {}
+            }
         }
     }
-    if let Some(fixup) = crate::mm::uaccess::fixup_for(frame.instruction_pointer, address) {
+    if let Some(fixup) = fixup {
         frame.instruction_pointer = fixup;
         return;
     }
-    if crate::arch::x86_64::syscall::from_user(frame.code_segment) {
+    if from_user {
         kill_user(
             "PAGE FAULT",
             SIGSEGV,

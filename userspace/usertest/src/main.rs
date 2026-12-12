@@ -16,6 +16,7 @@ mod compositor;
 mod crypto;
 mod gpu_modeset;
 mod modeset;
+mod process_memory;
 mod pty;
 mod smp_stress;
 mod ssh;
@@ -68,6 +69,11 @@ fn main(args: Args) -> i32 {
         }
         Some(b"tty") => tty(),
         Some(b"pty") => return pty::run(),
+        Some(b"exec-snapshot-child") => return process_memory::snapshot_child(),
+        Some(b"process-memory") => {
+            process_memory::run(&args);
+            return 0;
+        }
         Some(b"smp-stress") => return smp_stress::run(),
         Some(b"threads") => {
             threads::run();
@@ -143,6 +149,7 @@ fn main(args: Args) -> i32 {
     floating_point();
     threads::run();
     processes();
+    process_memory::run(&args);
     library();
     say(b"usertest: PASS\n");
     0

@@ -208,6 +208,7 @@ check-std-lock:
 # (tools/host-tests), plus mkinitramfs, saeos-c-api-core, and mkheaders. `mm-test` is the old name.
 host-test:
 	python3 scripts/test_ssh_probe.py
+	python3 -m unittest scripts/test_process_bench.py
 	python3 scripts/crypto-extra-vectors.py --check
 	python3 scripts/crypto-vectors.py --check
 	cargo test -p saeos-crypto
@@ -880,16 +881,41 @@ initramfs-dev: userspace native-toolchain dev-tools make-port openssl-userspace 
 DEV_RUN_MEM = $(if $(filter file,$(origin RUN_MEM)),4G,$(RUN_MEM))
 DEV_NET ?= -nic user,model=e1000
 DEV_RNG ?= -object rng-random,id=devrng,filename=/dev/urandom -device virtio-rng-pci,rng=devrng,disable-legacy=on
+DEV_KERNEL_PROFILE ?= dev-kernel
+DEV_KERNEL_DIR = $(if $(filter dev,$(DEV_KERNEL_PROFILE)),debug,$(DEV_KERNEL_PROFILE))
 
 run-dev: olddefconfig initramfs-dev
-	cargo build -p $(KERNEL) --target $(BIOS_TARGET) $(FEATURE_ARGS) --features e1000,rtc,virtio-rng
+	cargo build -p $(KERNEL) --profile $(DEV_KERNEL_PROFILE) --target $(BIOS_TARGET) $(FEATURE_ARGS) --features e1000,rtc,virtio-rng
 	INITRAMFS=$(DEV_INITRAMFS_IMAGE) CMDLINE='$(CMDLINE)' ./scripts/runner-bios-x86_64.sh \
-		target/$(BIOS_TARGET)/debug/$(KERNEL) -m $(DEV_RUN_MEM) $(ACCEL_ARGS) $(DEV_NET) $(DEV_RNG) $(QEMU_ARGS)
+		target/$(BIOS_TARGET)/$(DEV_KERNEL_DIR)/$(KERNEL) -m $(DEV_RUN_MEM) $(ACCEL_ARGS) $(DEV_NET) $(DEV_RNG) $(QEMU_ARGS)
 
 run-dev-uefi: olddefconfig initramfs-dev
-	cargo build -p $(KERNEL) --target $(UEFI_TARGET) $(FEATURE_ARGS) --features e1000,rtc,virtio-rng
+	cargo build -p $(KERNEL) --profile $(DEV_KERNEL_PROFILE) --target $(UEFI_TARGET) $(FEATURE_ARGS) --features e1000,rtc,virtio-rng
 	INITRAMFS=$(DEV_INITRAMFS_IMAGE) CMDLINE='$(CMDLINE)' ./scripts/runner-uefi-x86_64.sh \
-		target/$(UEFI_TARGET)/debug/$(KERNEL).efi -m $(DEV_RUN_MEM) $(ACCEL_ARGS) $(DEV_NET) $(DEV_RNG) $(QEMU_ARGS)
+		target/$(UEFI_TARGET)/$(DEV_KERNEL_DIR)/$(KERNEL).efi -m $(DEV_RUN_MEM) $(ACCEL_ARGS) $(DEV_NET) $(DEV_RNG) $(QEMU_ARGS)
+
+# Keep the developer image intact. Append a small benchmark archive to a copy.
+PROCESS_BENCH_INITRAMFS ?= $(DEV_INITRAMFS_IMAGE)
+PROCESS_BENCH_MODE ?= full
+PROCESS_BENCH_RUNS ?= 3
+PROCESS_BENCH_SMP ?= 2
+PROCESS_BENCH_DIR := target/process-bench
+.PHONY: process-bench
+process-bench: c-sdk
+ifeq ($(PROCESS_BENCH_INITRAMFS),$(DEV_INITRAMFS_IMAGE))
+	@test -s "$(PROCESS_BENCH_INITRAMFS)" || $(MAKE) initramfs-dev
+endif
+	mkdir -p $(PROCESS_BENCH_DIR)
+	SAEOS_CLANG=$(SAEOS_CLANG) $(C_SDK)/saeos-cc -std=c11 -O2 -Wall -Wextra -Werror \
+		$(C_SDK_SRC)/process-bench.c -o $(PROCESS_BENCH_DIR)/process-bench
+	./scripts/check-user-elf.sh $(PROCESS_BENCH_DIR)/process-bench
+	$(MKINITRAMFS) build $(C_SDK_SRC)/process-bench.toml -o $(PROCESS_BENCH_DIR)/overlay.cpio
+	cargo build -p $(KERNEL) --profile $(DEV_KERNEL_PROFILE) --target $(BIOS_TARGET) --features $(BIOS_TEST_FEATURES),rtc,user-test
+	python3 scripts/process-bench.py --initramfs "$(PROCESS_BENCH_INITRAMFS)" \
+		--overlay $(PROCESS_BENCH_DIR)/overlay.cpio --profile $(DEV_KERNEL_PROFILE) \
+		--mode $(PROCESS_BENCH_MODE) --runs $(PROCESS_BENCH_RUNS) \
+		./scripts/runner-bios-x86_64.sh target/$(BIOS_TARGET)/$(DEV_KERNEL_DIR)/$(KERNEL) \
+		-- -m $(DEV_RUN_MEM) -smp $(PROCESS_BENCH_SMP) $(ACCEL_ARGS) -nic none $(QEMU_ARGS)
 
 c-sdk-test: c-sdk headers_check
 	mkdir -p $(C_SDK)/tests
@@ -985,6 +1011,7 @@ help:
 	@echo "  c-sdk c-sdk-test headers_check nasm-port-test make-port-test"
 	@echo "  bash-port native-bash-test"
 	@echo "  initramfs-dev run-dev (developer image with the C SDK installed in /usr)"
+	@echo "  process-bench (PROCESS_BENCH_MODE=quick reduces counts and skips Bash configure, DEV_KERNEL_PROFILE=dev for debug)"
 	@echo "  badapple-data (convert Bad Apple video into initramfs/badapple/ for /bin/badapple)"
 	@echo "  prep-sshd sets the SaeOS development password; run-sshd starts QEMU with host SSH"
 	@echo "  iso: target/saeos.iso for BIOS and UEFI, CD or USB stick (CMDLINE built in)"

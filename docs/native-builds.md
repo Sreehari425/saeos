@@ -6,6 +6,11 @@ Perl, curl, patch, xz, QEMU, and the project's Rust toolchain. The first host bu
 downloads and builds the pinned tools. Use `SAEOS_LLVM_JOBS` to limit build
 parallelism and `RUN_MEM` to override the default 4 GiB guest memory.
 
+Both development runners default to `DEV_KERNEL_PROFILE=dev-kernel`. This
+builds the kernel at optimization level 2 with debug information, debug
+assertions and overflow checks. Set `DEV_KERNEL_PROFILE=dev` to single-step
+an unoptimized kernel or `DEV_KERNEL_PROFILE=release` for a release build.
+
 From the guest shell:
 
 ```sh
@@ -53,3 +58,102 @@ On the host, `make bash-port` builds and validates the static SaeOS ELF.
 `make native-bash-test` boots the development image in BIOS QEMU, runs the
 smoke script with the cross-built Bash, rebuilds Bash inside the guest,
 and runs the same script with the resulting executable.
+
+The native Bash recipe and the process benchmark use a single LLD worker.
+When replacing an existing output, parallel LLD can call `pthread_detach`,
+which the guest C library does not yet implement. The Bash recipe accepts
+an explicit `LDFLAGS` override.
+
+## Measuring process startup
+
+Run a quick sample before committing to the full configure workload.
+
+```sh
+make process-bench PROCESS_BENCH_MODE=quick
+make process-bench
+```
+
+The target reuses the existing development archive when available. Run
+`make initramfs-dev` first if the guest tools have changed, or select an
+existing archive with `PROCESS_BENCH_INITRAMFS`. The runner appends the test
+files to a temporary copy. It boots three fresh BIOS guests with two CPUs
+each by default. Override these counts with `PROCESS_BENCH_RUNS` and
+`PROCESS_BENCH_SMP`.
+
+Each workload reports its first invocation and the mean of the subsequent
+iterations. The host prints medians across boots. Earlier workloads can
+warm later ones, especially Clang before compilation. The link sample
+includes the compiler driver's startup. Full mode times Bash configure
+once per boot after source verification and extraction. Quick mode skips
+configure and reduces the repetition counts.
+
+Compare runs with the same guest binaries, profile, acceleration, CPU count
+and memory. The guest measures elapsed time with `CLOCK_MONOTONIC`. The
+`saeos.perf` boot flag enables kernel counters for the whole run. A
+`user-test` kernel prints them on the serial console when PID 1 exits.
+
+## How executable loading works
+
+RAMFS gives the ELF loader a reference to a stable generation of a file.
+The loader checks the ELF headers and records the segment layout before
+switching address spaces. A write or truncate while an executable has a
+reader creates a replacement generation. Both versions count against the
+mount quota until the last reader releases the old one. Renaming or
+unlinking the executable leaves the reader's view intact.
+
+The kernel reserves the full 8 MiB user stack and initially backs the
+argument block and four working pages. Stack growth and executable access
+share a fault handler. It checks the region, prepares a frame outside the
+address-space registry lock, then checks the source and permissions again
+before installing it. A concurrent fault can win this race. The losing
+fault releases its unused frame. Kernel copies to and from userspace and
+DMA pinning can also populate these pages.
+
+The executable cache indexes clean frames by file generation and virtual
+page. The ELF validator rejects overlapping load segments, so this pair
+identifies the exact bytes and zero padding. The cache owns a reference
+separate from every process mapping. Writable mappings use copy-on-write,
+and wholly uninitialized pages get private zeroed frames. Fork inherits the
+image and shares populated ordinary pages. Untouched pages remain absent.
+
+Four-way clock replacement limits cache data to the smaller of 128 MiB and
+one eighth of usable RAM, rounded down to a whole set. Frame allocation
+can reclaim cache-only frames. A cache allocation failure leaves demand
+loading available with private frames. Add `saeos.exec.eager` to the kernel
+command line to populate all ELF segments during exec and bypass the
+cache. Stack allocation stays lazy in this mode.
+
+The `exec_ns` counter covers preparation, including unsuccessful attempts.
+It excludes later page faults. `exec_bytes` counts bytes copied into initial
+stack and image frames, including fault-time fills. `exec_frames` tracks
+those initial and demand allocations. Neither measures total memory
+traffic. `resident` counts cache entries at exit. `shootdowns` counts
+cross-CPU invalidation requests, including those outside the loader.
+
+## Reference measurements
+
+These measurements used the same development image and process benchmark
+on QEMU 11.1.4 with KVM, two vCPUs, 4 GiB of RAM and a Ryzen 7 PRO 8840HS.
+The first column uses the saved release kernel from before these changes.
+The middle column includes direct ELF loading, batched heap invalidations
+and lazy stacks. Both columns are single runs. The last column is the
+median of three boots of the final release kernel. Other tests ran on the
+host during parts of the measurements, so treat small differences as noise.
+
+| Workload | Original | Direct loader | Demand paging and cache |
+| --- | ---: | ---: | ---: |
+| Fork, exit and wait | 0.46 ms | 0.19 ms | 0.21 ms |
+| `/bin/true` | 1.46 ms | 0.20 ms | 0.24 ms |
+| `clang --version` | 225.83 ms | 14.19 ms | 2.62 ms |
+| Compile a small C file | 234.67 ms | 19.48 ms | 14.47 ms |
+| Link its object with `cc` | 424.66 ms | 31.14 ms | 12.66 ms |
+| Bash configure | 286.53 s | 19.02 s | 12.29 s |
+
+The first five rows use warm iterations. The last row measures the entire
+configure step. All kernels used the same single-worker linker setting.
+Across the full workload the direct loader copied 93.3 GB into image and
+initial stack frames. Demand paging reduced that to 44.2 MB with about
+3 million cache hits and 9,835 misses. Hot launches still incur faults to
+install translations, and a compile still needs private working memory.
+The fork-only measurement does not justify another process creation API
+for this workload.

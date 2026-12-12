@@ -38,8 +38,8 @@ pub fn init(boot_info: &BootInfo) {
         crate::mm::heap::page_heap_enabled(),
         "fs::init before the page heap (mm::finish_boot)"
     );
-    let usable = crate::mm::frame::stats().usable_frames * 4096;
-    let root = RamFs::with_limit(super::ramfs::root_limit(usable));
+    let usable_frames = crate::mm::frame::stats().usable_frames;
+    let root = RamFs::with_limit(super::ramfs::root_limit(usable_frames * 4096));
     VFS.mount("/", root.clone()).expect("mount ramfs at /");
     let archives: Vec<PhysicalRange> = boot_info.initramfs.iter().flatten().copied().collect();
     if archives.is_empty() {
@@ -82,6 +82,9 @@ pub fn init(boot_info: &BootInfo) {
     let released = held - crate::mm::frame::held_frames();
     if released != 0 {
         crate::kinfo!("fs: released {} KiB of initramfs memory", released * 4);
+    }
+    if !crate::exec::eager_requested() {
+        crate::mm::image::init(usable_frames);
     }
 }
 

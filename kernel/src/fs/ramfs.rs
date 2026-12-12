@@ -1,9 +1,9 @@
 //! An in-memory filesystem: the root filesystem that the initramfs is
 //! unpacked into, and the reference implementation of the `Inode` traits.
 //!
-//! Files are byte vectors and directories are sorted maps, so listings are
-//! deterministic. File bytes count against a per-mount limit; growth uses
-//! `try_reserve`, so running out of space is `ENOSPC` rather than a panic.
+//! Files are refcounted byte vectors and directories are sorted maps, so
+//! listings are deterministic. A snapshot preserves a file's current bytes
+//! across later writes. All retained file bytes count against the mount limit.
 //!
 //! Lock order: a directory's entry map before any of its descendants'. A
 //! rename between two directories holds the per-filesystem rename lock (so
@@ -104,7 +104,7 @@ impl RamFs {
         Arc::new(Self { root, shared })
     }
 
-    /// File bytes currently stored.
+    /// File bytes currently stored, including retained snapshot data.
     pub fn used_bytes(&self) -> u64 {
         self.shared.used.load(Ordering::Acquire)
     }
@@ -120,48 +120,124 @@ impl FileSystem for RamFs {
     }
 }
 
+/// A generation of a regular file. The inode may edit it in place only
+/// while it has the sole reference.
+pub struct FileSnapshot {
+    id: u64,
+    shared: Arc<Shared>,
+    bytes: Vec<u8>,
+    #[cfg(not(host_model))]
+    cached: AtomicBool,
+}
+
+impl Drop for FileSnapshot {
+    fn drop(&mut self) {
+        self.invalidate_cached_pages();
+        self.shared.release(self.bytes.len() as u64);
+    }
+}
+
+impl FileSnapshot {
+    fn next_id() -> u64 {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        NEXT_ID.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn empty(shared: &Arc<Shared>) -> Self {
+        Self {
+            id: Self::next_id(),
+            shared: shared.clone(),
+            bytes: Vec::new(),
+            #[cfg(not(host_model))]
+            cached: AtomicBool::new(false),
+        }
+    }
+
+    /// Identifies this immutable generation across files and mounts.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    #[cfg(not(host_model))]
+    pub(crate) fn mark_cached(&self) {
+        self.cached.store(true, Ordering::Relaxed);
+    }
+
+    fn invalidate_cached_pages(&mut self) {
+        #[cfg(not(host_model))]
+        if core::mem::replace(self.cached.get_mut(), false) {
+            crate::mm::image::invalidate(self.id);
+        }
+    }
+
+    /// Resize to `new_length`, keeping the byte accounting exact.
+    fn resize(&mut self, new_length: usize) -> FsResult<()> {
+        let old_length = self.bytes.len();
+        if new_length > old_length {
+            let grow = new_length - old_length;
+            self.shared.reserve(grow as u64)?;
+            if self.bytes.try_reserve(grow).is_err() {
+                self.shared.release(grow as u64);
+                return Err(Errno::ENOSPC);
+            }
+            self.bytes.resize(new_length, 0);
+        } else if new_length < old_length {
+            self.bytes.truncate(new_length);
+            self.bytes.shrink_to_fit();
+            self.shared.release((old_length - new_length) as u64);
+        }
+        Ok(())
+    }
+
+    fn edit(
+        current: &mut Arc<Self>,
+        new_length: usize,
+        change: impl FnOnce(&mut [u8]),
+    ) -> FsResult<()> {
+        if let Some(generation) = Arc::get_mut(current) {
+            generation.resize(new_length)?;
+            change(&mut generation.bytes);
+            generation.invalidate_cached_pages();
+            generation.id = Self::next_id();
+        } else {
+            // Charge the new bytes separately while snapshots own the old
+            // generation. Dropping the new generation rolls back any charge
+            // if allocation fails.
+            let mut generation = Self::empty(&current.shared);
+            generation.resize(new_length)?;
+            let retained = current.bytes.len().min(new_length);
+            generation.bytes[..retained].copy_from_slice(&current.bytes[..retained]);
+            change(&mut generation.bytes);
+            *current = Arc::try_new(generation).map_err(|_| Errno::ENOSPC)?;
+        }
+        Ok(())
+    }
+}
+
 pub struct RamFile {
     ino: u64,
     shared: Arc<Shared>,
-    data: Mutex<Vec<u8>>,
+    data: Mutex<Arc<FileSnapshot>>,
     // Read and changed with `data` locked.
     mtime_ns: AtomicU64,
     permissions: Mutex<Permissions>,
 }
 
-impl Drop for RamFile {
-    fn drop(&mut self) {
-        // The last reference (directory entry or open file) is gone.
-        let length = self.data.lock().len() as u64;
-        self.shared.release(length);
-    }
-}
-
 impl RamFile {
-    /// Resize to `new_length`, keeping the byte accounting exact.
-    fn resize(&self, data: &mut Vec<u8>, new_length: usize) -> FsResult<()> {
-        let old_length = data.len();
-        if new_length > old_length {
-            let grow = new_length - old_length;
-            self.shared.reserve(grow as u64)?;
-            if data.try_reserve(grow).is_err() {
-                self.shared.release(grow as u64);
-                return Err(Errno::ENOSPC);
-            }
-            data.resize(new_length, 0);
-        } else {
-            data.truncate(new_length);
-            data.shrink_to_fit();
-            self.shared.release((old_length - new_length) as u64);
-        }
-        Ok(())
+    /// Pin the current bytes without copying them or holding the file lock.
+    pub fn snapshot(&self) -> Arc<FileSnapshot> {
+        Arc::clone(&self.data.lock())
     }
 }
 
 impl Inode for RamFile {
     fn stat(&self) -> Stat {
         let data = self.data.lock();
-        let size = data.len() as u64;
+        let size = data.bytes.len() as u64;
         let mtime_ns = self.mtime_ns.load(Ordering::Relaxed);
         drop(data);
         Stat {
@@ -191,7 +267,8 @@ impl Inode for RamFile {
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> FsResult<usize> {
-        let data = self.data.lock();
+        let generation = self.data.lock();
+        let data = generation.bytes();
         let Ok(start) = usize::try_from(offset) else {
             return Ok(0);
         };
@@ -207,13 +284,13 @@ impl Inode for RamFile {
         let start = usize::try_from(offset).map_err(|_| Errno::EINVAL)?;
         let end = start.checked_add(buf.len()).ok_or(Errno::EINVAL)?;
         let mut data = self.data.lock();
-        if end > data.len() {
-            // Bytes between the old end and `start` read back as zeros.
-            self.resize(&mut data, end)?;
-        } else if buf.is_empty() {
+        let old_length = data.bytes.len();
+        if buf.is_empty() && end <= old_length {
             return Ok(0);
         }
-        data[start..end].copy_from_slice(buf);
+        FileSnapshot::edit(&mut data, old_length.max(end), |bytes| {
+            bytes[start..end].copy_from_slice(buf);
+        })?;
         self.mtime_ns
             .store(self.shared.mtime_now(), Ordering::Relaxed);
         Ok(buf.len())
@@ -222,7 +299,9 @@ impl Inode for RamFile {
     fn truncate(&self, size: u64) -> FsResult<()> {
         let size = usize::try_from(size).map_err(|_| Errno::EINVAL)?;
         let mut data = self.data.lock();
-        self.resize(&mut data, size)?;
+        if size != data.bytes.len() {
+            FileSnapshot::edit(&mut data, size, |_| {})?;
+        }
         self.mtime_ns
             .store(self.shared.mtime_now(), Ordering::Relaxed);
         Ok(())
@@ -377,7 +456,9 @@ impl Inode for RamDir {
             InodeKind::File => Arc::new(RamFile {
                 ino: self.shared.allocate_ino(),
                 shared: self.shared.clone(),
-                data: Mutex::new(Vec::new()),
+                data: Mutex::new(
+                    Arc::try_new(FileSnapshot::empty(&self.shared)).map_err(|_| Errno::ENOSPC)?,
+                ),
                 mtime_ns: AtomicU64::new(mtime_ns),
                 permissions: Mutex::new(permissions),
             }),

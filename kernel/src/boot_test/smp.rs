@@ -4,6 +4,7 @@ use crate::arch::x86_64::{percpu, tlb};
 use crate::sync::IrqSpinMutex;
 use crate::task::{ExitStatus, WaitQueue};
 use crate::{cmdline, mm, scheduler, serial_println, time};
+use alloc::alloc::{Layout, alloc, dealloc};
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 const BARRIER_TIMEOUT_MS: u64 = 5_000;
@@ -152,8 +153,7 @@ pub fn smp_test() -> bool {
 
     // 3. Cross-CPU TLB shootdown stress + exact frame reclamation.
     // Let workers exit and get reaped before snapshotting free frames.
-    scheduler::sleep_ms(30);
-    let frames_before = mm::frame::stats().free_frames;
+    let frames_before = super::user::settled_free_frames();
     let shootdowns_before = tlb::shootdown_count();
     for _ in 0..4 {
         let Ok(stack) = mm::kvm::KernelStackAllocation::new() else {
@@ -167,6 +167,7 @@ pub fn smp_test() -> bool {
     let shootdowns_delta = tlb::shootdown_count().saturating_sub(shootdowns_before);
     let frames_after = mm::frame::stats().free_frames;
     let tlb_ok = shootdowns_delta >= 64 && frames_before == frames_after;
+    let heap_tlb_ok = page_heap_shootdowns();
 
     let ok = mask == expected_mask
         && distinct_apics
@@ -174,7 +175,8 @@ pub fn smp_test() -> bool {
         && proc_ok
         && parallel_ok
         && storm_ok
-        && tlb_ok;
+        && tlb_ok
+        && heap_tlb_ok;
 
     serial_println!(
         "boot-test: smp cpus={} online_mask={:#x} apics={} ticks={} proc={} parallel_peak={} cpus_seen={:#x} storm={} shootdowns={} frames {}->{}",
@@ -187,6 +189,41 @@ pub fn smp_test() -> bool {
         cpus_seen,
         STORM_ROUNDS,
         shootdowns_delta,
+        frames_before,
+        frames_after
+    );
+    ok
+}
+
+fn page_heap_shootdowns() -> bool {
+    let exercise = |pages| {
+        let page_size = mm::frame::PAGE_SIZE as usize;
+        let layout = Layout::from_size_align(pages * page_size, page_size).unwrap();
+        let ptr = unsafe { alloc(layout) };
+        if ptr.is_null() {
+            return None;
+        }
+        // Populate a translation for every page on this CPU before freeing it.
+        for offset in (0..layout.size()).step_by(page_size) {
+            unsafe { ptr.add(offset).write_volatile(1) };
+        }
+        let shootdowns = tlb::shootdown_count();
+        unsafe { dealloc(ptr, layout) };
+        Some(tlb::shootdown_count() - shootdowns)
+    };
+
+    // Warm the heap window before checking the frame count. Its page tables
+    // can outlive the allocation that first populates them.
+    if exercise(257).is_none() {
+        return false;
+    }
+    let frames_before = mm::frame::stats().free_frames;
+    let counts = [exercise(32), exercise(33), exercise(257)];
+    let frames_after = mm::frame::stats().free_frames;
+    let ok = counts == [Some(1), Some(1), Some(2)] && frames_before == frames_after;
+    serial_println!(
+        "boot-test: smp page heap shootdowns={:?} frames {}->{}",
+        counts,
         frames_before,
         frames_after
     );

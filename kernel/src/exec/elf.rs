@@ -145,6 +145,7 @@ pub fn plan(file: &[u8], user_top: u64) -> Result<LoadPlan, Errno> {
         {
             return Err(Errno::ENOEXEC);
         }
+        segments.try_reserve(1).map_err(|_| Errno::ENOMEM)?;
         segments.push(Segment {
             start,
             end,
@@ -195,15 +196,25 @@ impl LoadPlan {
     /// as loaded: file bytes where the segment has them, zero elsewhere.
     pub fn page_contents(segment: &Segment, file: &[u8], page: u64, out: &mut [u8; 4096]) {
         out.fill(0);
-        let data_start = segment.vaddr;
-        let data_end = segment.vaddr + segment.file_size;
+        segment.copy_file_bytes(file, page, out);
+    }
+}
+
+impl Segment {
+    /// Copy the file-backed part of `page` into an already zeroed frame.
+    /// Returns the number of bytes copied.
+    pub fn copy_file_bytes(&self, file: &[u8], page: u64, out: &mut [u8; 4096]) -> usize {
+        let data_start = self.vaddr;
+        let data_end = self.vaddr + self.file_size;
         let from = page.max(data_start);
         let to = (page + PAGE_SIZE).min(data_end);
-        if from < to {
-            let source = (segment.file_offset + (from - segment.vaddr)) as usize;
-            let destination = (from - page) as usize;
-            let length = (to - from) as usize;
-            out[destination..destination + length].copy_from_slice(&file[source..source + length]);
+        if from >= to {
+            return 0;
         }
+        let source = (self.file_offset + (from - self.vaddr)) as usize;
+        let destination = (from - page) as usize;
+        let length = (to - from) as usize;
+        out[destination..destination + length].copy_from_slice(&file[source..source + length]);
+        length
     }
 }

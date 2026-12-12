@@ -20,6 +20,9 @@
 //! - The page-heap and stack-arena bitmaps are leaves: they are released
 //!   before any page is mapped.
 //! - Reference counts are atomics; only the final drop takes the frame lock.
+//! - The image cache uses atomics for frame references while locked. It
+//!   releases frames after unlocking, and allocation attempts reclaim only
+//!   after releasing the frame allocator lock.
 //! - The heap never allocates while holding `KERNEL_MAP_LOCK` or the frame
 //!   lock, so `GlobalAlloc` cannot recurse into a held lock.
 pub mod address_space;
@@ -29,6 +32,7 @@ pub mod dma;
 pub mod frame;
 pub mod heap;
 pub mod holds;
+pub mod image;
 pub mod kvm;
 pub mod layout;
 pub mod mapping_model;

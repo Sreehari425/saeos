@@ -2,9 +2,9 @@
 //!
 //! ```text
 //! prepare("/bin/hello", argv, envp)
-//!   read the file (VFS)          -> elf::plan: validated segments
-//!   new AddressSpace             -> each segment page: zeroed frame, file
-//!                                   bytes copied in, mapped R / RX / RW
+//!   snapshot the file (VFS)      -> elf::plan: validated segments
+//!   new AddressSpace             -> segment pages populated on demand
+//!                                   from the executable snapshot
 //!   user stack below USER_STACK_TOP (guard page under it)
 //!                                -> stack::build: argc, argv, envp, auxv
 //!   => PreparedImage { space, entry, stack_pointer }
@@ -19,10 +19,13 @@ pub mod stack;
 
 use crate::fs::Errno;
 use crate::fs::credentials::Credentials;
+use crate::fs::inode::Inode;
+use crate::fs::ramfs::RamFile;
+use crate::mm::image::Image;
 use crate::mm::paging::{AddressSpace, PageFlags, phys_to_virt};
 use crate::mm::uaccess::USER_TOP;
 use crate::mm::{PhysAddr, PhysFrame, VirtAddr, frame};
-use alloc::vec::Vec;
+use alloc::{sync::Arc, vec::Vec};
 
 const PAGE: u64 = elf::PAGE_SIZE;
 
@@ -31,12 +34,18 @@ const PAGE: u64 = elf::PAGE_SIZE;
 pub const USER_STACK_TOP: u64 = USER_TOP - PAGE;
 // Compilers can recurse deeply while parsing; map stack pages on demand.
 pub const USER_STACK_PAGES: u64 = (8 * 1024 * 1024) / PAGE;
+/// Initial working space below the pages holding arguments and environment.
+const STACK_WORKING_PAGES: u64 = 4;
 /// Below the stack: one unmapped guard page. Programs load beneath it.
 pub const USER_STACK_GUARD: u64 = USER_STACK_TOP - (USER_STACK_PAGES + 1) * PAGE;
 /// Bound the combined argument and environment data independently of stack size.
 const ARGUMENT_LIMIT: usize = 32 * 1024;
 /// Largest program file accepted.
 const MAX_PROGRAM_SIZE: u64 = 256 * 1024 * 1024;
+
+pub(crate) fn eager_requested() -> bool {
+    crate::cmdline::params().flag("saeos.exec.eager")
+}
 
 pub struct PreparedImage {
     pub space: AddressSpace,
@@ -80,8 +89,7 @@ fn memory_map(plan: &elf::LoadPlan) -> Result<crate::mm::vma::MemoryMap, Errno> 
     MemoryMap::new(&regions, brk_start, USER_STACK_GUARD).map_err(|_| Errno::ENOEXEC)
 }
 
-fn read_program(path: &str, credentials: &Credentials) -> Result<Vec<u8>, Errno> {
-    let inode = crate::fs::VFS.executable(path, credentials)?;
+fn read_program(inode: &dyn Inode) -> Result<Vec<u8>, Errno> {
     let size = inode.stat().size;
     if size > MAX_PROGRAM_SIZE {
         return Err(Errno::ENOEXEC);
@@ -98,6 +106,7 @@ fn read_program(path: &str, credentials: &Credentials) -> Result<Vec<u8>, Errno>
         }
     }
     file.truncate(filled);
+    crate::perf::EXEC_BYTES.add(filled as u64);
     Ok(file)
 }
 
@@ -157,19 +166,25 @@ pub fn prepare_as(
     envp: &[&str],
     credentials: &Credentials,
 ) -> Result<PreparedImage, Errno> {
-    let file = read_program(path, credentials)?;
-    let plan = elf::plan(&file, USER_STACK_GUARD)?;
-    let map = memory_map(&plan)?;
-    let space = AddressSpace::new().map_err(|_| Errno::ENOMEM)?;
-
-    for segment in &plan.segments {
-        for page_address in (segment.start..segment.end).step_by(PAGE as usize) {
-            let (frame, page) = new_page()?;
-            elf::LoadPlan::page_contents(segment, &file, page_address, page);
-            map_page(&space, page_address, frame, page_flags(segment.flags))?;
-        }
+    let _timer = crate::perf::ExecTimer::start();
+    let inode = crate::fs::VFS.executable(path, credentials)?;
+    let snapshot = inode
+        .as_any()
+        .downcast_ref::<RamFile>()
+        .map(RamFile::snapshot);
+    let fallback;
+    let file = if let Some(snapshot) = &snapshot {
+        snapshot.bytes()
+    } else {
+        fallback = read_program(inode.as_ref())?;
+        &fallback
+    };
+    if file.len() as u64 > MAX_PROGRAM_SIZE {
+        return Err(Errno::ENOEXEC);
     }
-
+    let plan = elf::plan(file, USER_STACK_GUARD)?;
+    let map = memory_map(&plan)?;
+    let entry = plan.entry;
     let stack = stack::build(
         USER_STACK_TOP,
         argv,
@@ -179,16 +194,42 @@ pub fn prepare_as(
             (stack::AT_PHENT, 56),
             (stack::AT_PHNUM, plan.phnum),
             (stack::AT_PAGESZ, PAGE),
-            (stack::AT_ENTRY, plan.entry),
+            (stack::AT_ENTRY, entry),
         ],
         random_bytes(),
         ARGUMENT_LIMIT,
     )?;
-    // The stack bytes end at USER_STACK_TOP; write each page's share
-    // through the direct map before mapping it.
+
+    let mut space = AddressSpace::new().map_err(|_| Errno::ENOMEM)?;
+    let mut copied = 0;
+    let mut frames = 0;
+    if let Some(snapshot) = snapshot.as_ref().filter(|_| !eager_requested()) {
+        space.set_image(
+            Arc::try_new(Image {
+                source: snapshot.clone(),
+                plan,
+            })
+            .map_err(|_| Errno::ENOMEM)?,
+        );
+    } else {
+        for segment in &plan.segments {
+            for page_address in (segment.start..segment.end).step_by(PAGE as usize) {
+                let (frame, page) = new_page()?;
+                copied += segment.copy_file_bytes(file, page_address, page) as u64;
+                map_page(&space, page_address, frame, page_flags(segment.flags))?;
+                frames += 1;
+            }
+        }
+    }
+
+    // The bytes end at USER_STACK_TOP. Map the pages that hold them and
+    // initial working space. The rest of the stack is populated on demand.
     let stack_bottom = USER_STACK_TOP - USER_STACK_PAGES * PAGE;
     let bytes_start = USER_STACK_TOP - stack.bytes.len() as u64;
-    for page_address in (stack_bottom..USER_STACK_TOP).step_by(PAGE as usize) {
+    let initial_bottom = (bytes_start & !(PAGE - 1))
+        .saturating_sub(STACK_WORKING_PAGES * PAGE)
+        .max(stack_bottom);
+    for page_address in (initial_bottom..USER_STACK_TOP).step_by(PAGE as usize) {
         let (frame, page) = new_page()?;
         let from = page_address.max(bytes_start);
         let to = (page_address + PAGE).min(USER_STACK_TOP);
@@ -196,14 +237,18 @@ pub fn prepare_as(
             let source = (from - bytes_start) as usize;
             page[(from - page_address) as usize..(to - page_address) as usize]
                 .copy_from_slice(&stack.bytes[source..source + (to - from) as usize]);
+            copied += to - from;
         }
         map_page(&space, page_address, frame, PageFlags::USER_READ_WRITE)?;
+        frames += 1;
     }
+    crate::perf::EXEC_BYTES.add(copied);
+    crate::perf::EXEC_FRAMES.add(frames);
 
     Ok(PreparedImage {
         space,
         map,
-        entry: plan.entry,
+        entry,
         stack_pointer: stack.stack_pointer,
     })
 }

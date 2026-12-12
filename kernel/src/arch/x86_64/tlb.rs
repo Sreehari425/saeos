@@ -13,30 +13,42 @@
 //!    (`Release`), guaranteeing the initiator cannot free or reuse a physical
 //!    frame while any remote TLB entry still points to it.
 
-use crate::mm::frame::VirtAddr;
-#[cfg(not(feature = "smp"))]
+use crate::mm::frame::{PAGE_SIZE, VirtAddr};
 use crate::mm::paging;
 
-#[cfg(feature = "smp")]
 pub fn shootdown_page(target_mask: u64, address: VirtAddr) {
-    imp::shootdown(target_mask, Some(address));
+    shootdown_range(target_mask, address, 1);
 }
 
-#[cfg(not(feature = "smp"))]
-pub fn shootdown_page(target_mask: u64, address: VirtAddr) {
-    if target_mask & 1 != 0 {
-        paging::invalidate_page(address);
+/// Invalidate contiguous pages with one synchronous request.
+pub fn shootdown_range(target_mask: u64, base: VirtAddr, pages: usize) {
+    if pages != 0 {
+        shootdown(target_mask, Some(base), pages);
     }
 }
 
-#[cfg(feature = "smp")]
 pub fn shootdown_all(target_mask: u64) {
-    imp::shootdown(target_mask, None);
+    shootdown(target_mask, None, 0);
+}
+
+#[cfg(feature = "smp")]
+fn shootdown(target_mask: u64, base: Option<VirtAddr>, pages: usize) {
+    imp::shootdown(target_mask, base, pages);
 }
 
 #[cfg(not(feature = "smp"))]
-pub fn shootdown_all(target_mask: u64) {
+fn shootdown(target_mask: u64, base: Option<VirtAddr>, pages: usize) {
     if target_mask & 1 != 0 {
+        flush(base, pages);
+    }
+}
+
+fn flush(base: Option<VirtAddr>, pages: usize) {
+    if let Some(base) = base {
+        for page in 0..pages {
+            paging::invalidate_page(VirtAddr(base.0 + page as u64 * PAGE_SIZE));
+        }
+    } else {
         paging::flush_current();
     }
 }
@@ -73,14 +85,15 @@ mod imp {
     use super::super::cpu;
     use super::super::percpu;
     use super::super::vectors;
+    use super::flush;
     use crate::mm::frame::VirtAddr;
-    use crate::mm::paging;
-    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
     const FLUSH_ALL_SENTINEL: u64 = u64::MAX;
 
     static SHOOTDOWN_LOCK: AtomicBool = AtomicBool::new(false);
     static TARGET_VA: AtomicU64 = AtomicU64::new(FLUSH_ALL_SENTINEL);
+    static TARGET_PAGES: AtomicUsize = AtomicUsize::new(0);
     static PENDING_MASK: AtomicU64 = AtomicU64::new(0);
     static SHOOTDOWN_COUNT: AtomicU64 = AtomicU64::new(0);
 
@@ -88,7 +101,7 @@ mod imp {
         SHOOTDOWN_COUNT.load(Ordering::Relaxed)
     }
 
-    pub fn shootdown(target_mask: u64, address: Option<VirtAddr>) {
+    pub fn shootdown(target_mask: u64, base: Option<VirtAddr>, pages: usize) {
         // Pin this execution to its current CPU before deciding which bit
         // is local. A preemption and migration here can otherwise make the
         // sender put its own bit in PENDING_MASK and wait for itself.
@@ -98,10 +111,7 @@ mod imp {
 
         // 1. Always perform the local invalidation if our CPU is in `target_mask`.
         if target_mask & my_bit != 0 {
-            match address {
-                Some(va) => paging::invalidate_page(va),
-                None => paging::flush_current(),
-            }
+            flush(base, pages);
         }
 
         // 2. Fast path: no remote online CPU needs a flush.
@@ -134,8 +144,9 @@ mod imp {
         let others = target_mask & all_others;
 
         if others != 0 {
-            let va_encoded = address.map_or(FLUSH_ALL_SENTINEL, |va| va.0);
+            let va_encoded = base.map_or(FLUSH_ALL_SENTINEL, |va| va.0);
             TARGET_VA.store(va_encoded, Ordering::Relaxed);
+            TARGET_PAGES.store(pages, Ordering::Relaxed);
             PENDING_MASK.store(others, Ordering::Release);
 
             if others == all_others {
@@ -194,11 +205,8 @@ mod imp {
             return;
         }
         let va = TARGET_VA.load(Ordering::Relaxed);
-        if va == FLUSH_ALL_SENTINEL {
-            paging::flush_current();
-        } else {
-            paging::invalidate_page(VirtAddr(va));
-        }
+        let pages = TARGET_PAGES.load(Ordering::Relaxed);
+        flush((va != FLUSH_ALL_SENTINEL).then_some(VirtAddr(va)), pages);
         // Release ordering ensures the flush finishes before the initiator can
         // observe `PENDING_MASK == 0` and reclaim or reuse the frame.
         PENDING_MASK.fetch_and(!my_bit, Ordering::Release);

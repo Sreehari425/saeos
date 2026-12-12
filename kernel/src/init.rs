@@ -23,6 +23,9 @@ const ENVIRONMENT: [&str; 3] = ["HOME=/", "PATH=/bin:/sbin", "TERM=linux"];
 
 pub fn kernel_init() -> ! {
     let params = crate::cmdline::params();
+    if params.flag("saeos.perf") {
+        crate::perf::enable();
+    }
     if params.flag("saeos.kshell") {
         #[cfg(feature = "kernel-shell")]
         {
@@ -108,6 +111,7 @@ pub fn init_exited(status: ExitStatus) -> ! {
     );
     #[cfg(feature = "user-test")]
     {
+        crate::perf::report();
         // The test expects `saeos.test.exit=N` (default 0) or `sigN`.
         let wanted = crate::cmdline::params()
             .get("saeos.test.exit")

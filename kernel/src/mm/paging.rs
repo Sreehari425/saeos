@@ -1,5 +1,6 @@
 //! Kernel-owned page tables. Table pages are ordinary physical frames.
 use super::frame::{self, PAGE_SIZE, PhysAddr, PhysFrame, VirtAddr};
+use super::image::Image;
 use super::layout::{self, static_phys};
 use super::mapping_model::{self, FOUR_LEVEL_LIMIT};
 use crate::boot::boot_info::KernelSections;
@@ -287,6 +288,7 @@ struct AddressSpaceState {
 /// shared, while all lower-half entries belong exclusively to this root.
 pub struct AddressSpace {
     root: PhysFrame,
+    image: Option<Arc<Image>>,
     /// Bitmask of logical CPUs currently running with this root loaded in CR3.
     /// Attached lazily by `address_space::register_owned_with_map` so early-boot
     /// `AddressSpace::new()` needs no heap allocation.
@@ -343,6 +345,7 @@ impl AddressSpace {
         }
         Ok(Self {
             root,
+            image: None,
             active_cpus: None,
             state: IrqSpinMutex::new(AddressSpaceState {
                 owned: Vec::new(),
@@ -353,6 +356,14 @@ impl AddressSpace {
 
     pub fn root_frame(&self) -> PhysFrame {
         self.root
+    }
+
+    pub fn set_image(&mut self, image: Arc<Image>) {
+        self.image = Some(image);
+    }
+
+    pub(super) fn image(&self) -> Option<Arc<Image>> {
+        self.image.clone()
     }
 
     /// Attach and return the shared active-CPU bitmask for this address space
@@ -418,15 +429,26 @@ impl AddressSpace {
         physical_frame: PhysFrame,
         flags: PageFlags,
     ) -> Result<(), AddressSpaceError> {
-        {
-            let mut state = self.state.lock();
-            state
-                .owned
-                .try_reserve(1)
-                .map_err(|_| AddressSpaceError::OutOfFrames)?;
-        }
-        self.map(virtual_address, physical_frame, flags)?;
+        self.map_owned_absent(virtual_address, physical_frame, flags)?;
+        self.flush_if_active(virtual_address);
+        Ok(())
+    }
+
+    /// Install a never-present or already-invalidated user leaf. A fault on
+    /// its absent PTE does not leave a cached translation to shoot down.
+    pub(super) fn map_owned_absent(
+        &self,
+        virtual_address: VirtAddr,
+        physical_frame: PhysFrame,
+        flags: PageFlags,
+    ) -> Result<(), AddressSpaceError> {
+        validate_user_mapping(virtual_address, physical_frame, flags)?;
         let mut state = self.state.lock();
+        state
+            .owned
+            .try_reserve(1)
+            .map_err(|_| AddressSpaceError::OutOfFrames)?;
+        unsafe { map_page_in_root(self.root, virtual_address, physical_frame, flags.0) }?;
         let entry = OwnedMapping {
             virtual_address,
             frame: physical_frame,
@@ -439,6 +461,20 @@ impl AddressSpace {
             Err(idx) => state.owned.insert(idx, entry),
         }
         Ok(())
+    }
+
+    pub(super) fn map_owned_cow(
+        &self,
+        virtual_address: VirtAddr,
+        physical_frame: PhysFrame,
+        flags: PageFlags,
+    ) -> Result<(), AddressSpaceError> {
+        debug_assert!(flags.is_writable());
+        self.map_owned_absent(
+            virtual_address,
+            physical_frame,
+            PageFlags((flags.0 & !WRITABLE) | COPY_ON_WRITE),
+        )
     }
 
     /// Map a shared device page, retaining reclaimable backing until unmap.
@@ -481,13 +517,16 @@ impl AddressSpace {
         &self,
         virtual_address: VirtAddr,
     ) -> Result<(UnmappedMapping, Option<Arc<dyn Send + Sync>>), AddressSpaceError> {
-        let (frame, entry) = {
+        let (frame, entry, tables) = {
             let _guard = self.state.lock();
             let entry = self.page_entry_inner(virtual_address)?;
-            let frame = unsafe { unmap_page_in_root(self.root, virtual_address) }?;
-            (frame, entry)
+            let (frame, tables) = unsafe { unmap_page_in_root(self.root, virtual_address) }?;
+            (frame, entry, tables)
         };
         self.flush_if_active(virtual_address);
+        for table in tables.into_iter().flatten() {
+            frame::free_frame(table);
+        }
         let (ownership, dropped_owner) = self.remove_owned(virtual_address, frame);
         Ok((
             UnmappedMapping {
@@ -577,33 +616,35 @@ impl AddressSpace {
     /// Check every backing leaf before changing any permissions.
     pub(super) fn protect_pages(
         &mut self,
-        pages: impl Iterator<Item = (VirtAddr, Option<PageFlags>)> + Clone,
+        pages: impl Iterator<Item = (VirtAddr, Option<PageFlags>, bool)> + Clone,
     ) -> Result<(), AddressSpaceError> {
         let mut updated = false;
         let result = {
             let _guard = self.state.lock();
             super::page_update::validate_then_update(
                 pages,
-                |(address, flags)| {
+                |(address, flags, may_be_absent)| {
                     validate_user_mapping(
                         address,
                         PhysFrame(0),
                         flags.unwrap_or(PageFlags::USER_READ),
                     )?;
-                    self.leaf_slot(address)?;
-                    Ok(())
+                    match self.leaf_slot(address) {
+                        Ok(_) => Ok(()),
+                        Err(AddressSpaceError::NotMapped) if may_be_absent => Ok(()),
+                        Err(error) => Err(error),
+                    }
                 },
-                |(address, flags)| {
+                |(address, flags, _)| {
                     // The same state lock protects both passes. Hardware may update
                     // the accessed and dirty bits without changing the leaf's presence.
-                    let slot = self
-                        .leaf_slot(address)
-                        .expect("checked user page disappeared");
-                    self.update_leaf_flags_no_flush(
-                        slot,
-                        flags.map_or(PRESENT | NO_EXECUTE, |f| f.0),
-                    );
-                    updated = true;
+                    if let Ok(slot) = self.leaf_slot(address) {
+                        self.update_leaf_flags_no_flush(
+                            slot,
+                            flags.map_or(PRESENT | NO_EXECUTE, |f| f.0),
+                        );
+                        updated = true;
+                    }
                 },
             )
         };
@@ -696,7 +737,8 @@ impl AddressSpace {
     /// omitted and their page addresses are returned so the caller can remove
     /// them from the child's VMA map.
     pub fn fork_cow(&self) -> Result<(AddressSpace, Vec<u64>), AddressSpaceError> {
-        let child = AddressSpace::new()?;
+        let mut child = AddressSpace::new()?;
+        child.image = self.image();
         let state = self.state.lock();
         let mut child_state = child.state.lock();
         let mut skipped_dontfork = Vec::new();
@@ -709,6 +751,7 @@ impl AddressSpace {
             .devices
             .try_reserve(inheritable_devices)
             .map_err(|_| AddressSpaceError::OutOfFrames)?;
+        let mut parent_changed = false;
         let mapped = (|| {
             for mapping in &state.owned {
                 let virtual_address = mapping.virtual_address;
@@ -745,6 +788,7 @@ impl AddressSpace {
                     if flags & WRITABLE != 0 {
                         flags = (flags & !WRITABLE) | COPY_ON_WRITE;
                         unsafe { *slot = (entry & ADDRESS_MASK) | flags };
+                        parent_changed = true;
                     }
                     frame::frame_get(frame).map_err(|_| AddressSpaceError::OutOfFrames)?;
                     let result =
@@ -776,10 +820,12 @@ impl AddressSpace {
         })();
         drop(child_state);
         drop(state);
-        // Writable entries changed under live translations across any active CPU.
-        let mask = self.flush_mask();
-        if mask != 0 {
-            crate::arch::x86_64::tlb::shootdown_all(mask);
+        // Revoke stale writable translations even when the fork failed.
+        if parent_changed {
+            let mask = self.flush_mask();
+            if mask != 0 {
+                crate::arch::x86_64::tlb::shootdown_all(mask);
+            }
         }
         mapped?;
         Ok((child, skipped_dontfork))
@@ -828,6 +874,24 @@ impl AddressSpace {
             frame::free_frame(old_frame);
         }
         CowResolution::Resolved
+    }
+
+    pub(super) fn resolve_write_fault(&self, address: VirtAddr) -> CowResolution {
+        let resolution = self.resolve_cow(address);
+        if resolution != CowResolution::NotCow {
+            return resolution;
+        }
+        let page = VirtAddr(address.0 & !(PAGE_SIZE - 1));
+        if self
+            .query(page)
+            .is_ok_and(|entry| entry & (USER | WRITABLE) == USER | WRITABLE)
+        {
+            // A peer resolved COW after this CPU took its write fault.
+            invalidate_page(page);
+            CowResolution::Resolved
+        } else {
+            CowResolution::NotCow
+        }
     }
 
     /// Pin a single page-aligned owned user RAM page for DMA, resolving
@@ -934,7 +998,7 @@ fn validate_user_mapping(
 unsafe fn unmap_page_in_root(
     root: PhysFrame,
     virtual_address: VirtAddr,
-) -> Result<PhysFrame, AddressSpaceError> {
+) -> Result<(PhysFrame, [Option<PhysFrame>; 3]), AddressSpaceError> {
     validate_user_mapping(virtual_address, PhysFrame(0), PageFlags::USER_READ)?;
     unsafe {
         let pml4_index = ((virtual_address.0 >> 39) & 0x1ff) as usize;
@@ -954,21 +1018,24 @@ unsafe fn unmap_page_in_root(
         }
         let physical = PhysFrame(*slot & ADDRESS_MASK);
         *slot = 0;
+        // A CPU can cache an intermediate table even when the leaf is absent.
+        // Detach empty tables now and return their frames for post-flush release.
+        let mut tables = [None; 3];
         if table_empty(pt) {
-            frame::free_frame(pt_frame);
+            tables[0] = Some(pt_frame);
             let pd = &mut *table_ptr(pd_frame);
             pd.0[pd_index] = 0;
             if table_empty(pd) {
-                frame::free_frame(pd_frame);
+                tables[1] = Some(pd_frame);
                 let pdpt = &mut *table_ptr(pdpt_frame);
                 pdpt.0[pdpt_index] = 0;
                 if table_empty(pdpt) {
-                    frame::free_frame(pdpt_frame);
+                    tables[2] = Some(pdpt_frame);
                     pml4.0[pml4_index] = 0;
                 }
             }
         }
-        Ok(physical)
+        Ok((physical, tables))
     }
 }
 
@@ -1053,105 +1120,49 @@ fn child(table: *mut PageTable, index: usize) -> Option<&'static mut PageTable> 
 /// decides the effective permission. Kernel-half intermediates never get USER.
 const USER_TABLE: u64 = PRESENT | WRITABLE | USER;
 
-#[allow(unsafe_op_in_unsafe_fn)]
 unsafe fn map_page_in_root(
     root: PhysFrame,
     virtual_address: VirtAddr,
     physical: PhysFrame,
     flags: u64,
 ) -> Result<(), AddressSpaceError> {
-    let pml4_index = ((virtual_address.0 >> 39) & 0x1ff) as usize;
-    let pdpt_index = ((virtual_address.0 >> 30) & 0x1ff) as usize;
-    let pd_index = ((virtual_address.0 >> 21) & 0x1ff) as usize;
-    let pml4 = unsafe { &mut *table_ptr(root) };
-    let mut pml4_created = false;
-    let mut pdpt_created = false;
-    let mut pd_created = false;
-    if pml4.0[pml4_index] & PRESENT == 0 {
-        let frame = alloc_table().ok_or(AddressSpaceError::OutOfFrames)?;
-        pml4.0[pml4_index] = frame.0 | USER_TABLE;
-        pml4_created = true;
-    }
-    let pdpt = &mut *table_ptr(PhysFrame(pml4.0[pml4_index] & ADDRESS_MASK));
-    if pdpt.0[pdpt_index] & HUGE != 0 {
-        rollback_tables(root, virtual_address, pml4_created, false, false);
-        return Err(AddressSpaceError::HugePage);
-    }
-    if pdpt.0[pdpt_index] & PRESENT == 0 {
-        let frame = match alloc_table() {
-            Some(frame) => frame,
-            None => {
-                rollback_tables(root, virtual_address, pml4_created, false, false);
-                return Err(AddressSpaceError::OutOfFrames);
+    let indices = table_indices(virtual_address.0);
+    let mut table = table_ptr(root);
+    for (level, &index) in indices.iter().enumerate() {
+        let slot = unsafe { &raw mut (*table).0[index] };
+        let entry = unsafe { *slot };
+        if entry & PRESENT == 0 {
+            // Prepare any missing tables off-tree. An allocation failure can
+            // then release its tables without exposing them to hardware walks.
+            let descendants = &indices[level + 1..];
+            let mut frames = [PhysFrame(0); 3];
+            for idx in 0..descendants.len() {
+                let Some(frame) = alloc_table() else {
+                    for &allocated in &frames[..idx] {
+                        frame::free_frame(allocated);
+                    }
+                    return Err(AddressSpaceError::OutOfFrames);
+                };
+                frames[idx] = frame;
             }
-        };
-        pdpt.0[pdpt_index] = frame.0 | USER_TABLE;
-        pdpt_created = true;
-    }
-    let pd = &mut *table_ptr(PhysFrame(pdpt.0[pdpt_index] & ADDRESS_MASK));
-    if pd.0[pd_index] & HUGE != 0 {
-        rollback_tables(root, virtual_address, pml4_created, pdpt_created, false);
-        return Err(AddressSpaceError::HugePage);
-    }
-    if pd.0[pd_index] & PRESENT == 0 {
-        let frame = match alloc_table() {
-            Some(frame) => frame,
-            None => {
-                rollback_tables(root, virtual_address, pml4_created, pdpt_created, false);
-                return Err(AddressSpaceError::OutOfFrames);
+            let mut child_entry = physical.0 | flags;
+            for (&frame, &child_index) in frames[..descendants.len()].iter().zip(descendants).rev()
+            {
+                unsafe { (*table_ptr(frame)).0[child_index] = child_entry };
+                child_entry = frame.0 | USER_TABLE;
             }
-        };
-        pd.0[pd_index] = frame.0 | USER_TABLE;
-        pd_created = true;
+            unsafe { AtomicU64::from_ptr(slot).store(child_entry, Ordering::Release) };
+            return Ok(());
+        }
+        if level == indices.len() - 1 {
+            return Err(AddressSpaceError::AlreadyMapped);
+        }
+        if entry & HUGE != 0 {
+            return Err(AddressSpaceError::HugePage);
+        }
+        table = table_ptr(PhysFrame(entry & ADDRESS_MASK));
     }
-    let pt = &mut *table_ptr(PhysFrame(pd.0[pd_index] & ADDRESS_MASK));
-    if pt.0[((virtual_address.0 >> 12) & 0x1ff) as usize] & PRESENT != 0 {
-        rollback_tables(
-            root,
-            virtual_address,
-            pml4_created,
-            pdpt_created,
-            pd_created,
-        );
-        return Err(AddressSpaceError::AlreadyMapped);
-    }
-    let slot = &mut pt.0[((virtual_address.0 >> 12) & 0x1ff) as usize];
-    *slot = physical.0 | flags;
-    Ok(())
-}
-
-#[allow(unsafe_op_in_unsafe_fn)]
-unsafe fn rollback_tables(
-    root: PhysFrame,
-    virtual_address: VirtAddr,
-    pml4_created: bool,
-    pdpt_created: bool,
-    pd_created: bool,
-) {
-    let pml4_index = ((virtual_address.0 >> 39) & 0x1ff) as usize;
-    let pdpt_index = ((virtual_address.0 >> 30) & 0x1ff) as usize;
-    let pd_index = ((virtual_address.0 >> 21) & 0x1ff) as usize;
-    let pml4 = &mut *table_ptr(root);
-    if pd_created {
-        let pdpt = &mut *table_ptr(PhysFrame(pml4.0[pml4_index] & ADDRESS_MASK));
-        let pd = &mut *table_ptr(PhysFrame(pdpt.0[pdpt_index] & ADDRESS_MASK));
-        let frame = PhysFrame(pd.0[pd_index] & ADDRESS_MASK);
-        pd.0[pd_index] = 0;
-        frame::free_frame(frame);
-    }
-    if pdpt_created {
-        let pdpt = &mut *table_ptr(PhysFrame(pml4.0[pml4_index] & ADDRESS_MASK));
-        let frame = PhysFrame(pdpt.0[pdpt_index] & ADDRESS_MASK);
-        pdpt.0[pdpt_index] = 0;
-        frame::free_frame(frame);
-    }
-    if pml4_created {
-        let frame = PhysFrame(pml4.0[pml4_index] & ADDRESS_MASK);
-        frame::free_frame(frame);
-    }
-    if pml4_created {
-        pml4.0[pml4_index] = 0;
-    }
+    unreachable!("four-level walk always visits the leaf or a missing entry")
 }
 
 unsafe fn load_cr3(root: u64) {
@@ -1966,30 +1977,62 @@ unsafe fn map_page_locked(
 }
 
 /// Remove a kernel page from the shared kernel tables and return its frame.
-/// This is used by the page-backed heap; user mappings use `AddressSpace`.
 pub fn unmap_page(virtual_address: VirtAddr) -> Result<PhysAddr, &'static str> {
+    let physical = {
+        let _guard = KERNEL_MAP_LOCK.lock();
+        unsafe { unmap_kernel_leaf_locked(virtual_address) }?
+    };
+    perform_kernel_flush(KernelTlbFlush::Page(virtual_address));
+    Ok(physical)
+}
+
+/// Clear contiguous page-heap leaves and collect their frames. The frames and
+/// virtual addresses are safe to reuse after the synchronous shootdown returns.
+pub(super) fn unmap_heap_pages(base: VirtAddr, frames: &mut [PhysFrame], flush_all: bool) -> usize {
+    let mut removed = 0;
+    {
+        let _guard = KERNEL_MAP_LOCK.lock();
+        for page in 0..frames.len() {
+            let address = VirtAddr(base.0 + page as u64 * PAGE_SIZE);
+            if let Ok(physical) = unsafe { unmap_kernel_leaf_locked(address) } {
+                frames[removed] = PhysFrame(physical.0);
+                removed += 1;
+            }
+        }
+    }
+    if removed != 0 && ACTIVE.load(Ordering::Acquire) {
+        let mask = crate::arch::x86_64::percpu::online_mask();
+        if flush_all {
+            // Page-heap leaves are non-global and the kernel does not enable
+            // PCID, so reloading the active CR3 drops their cached translations.
+            crate::arch::x86_64::tlb::shootdown_all(mask);
+        } else {
+            crate::arch::x86_64::tlb::shootdown_range(mask, base, frames.len());
+        }
+    }
+    removed
+}
+
+/// The caller must hold `KERNEL_MAP_LOCK` and invalidate any removed leaf
+/// before making its physical frame or virtual address available for reuse.
+unsafe fn unmap_kernel_leaf_locked(virtual_address: VirtAddr) -> Result<PhysAddr, &'static str> {
     if virtual_address.0 & (PAGE_SIZE - 1) != 0 || virtual_address.0 < KERNEL_VIRT_BASE {
         return Err("invalid kernel page address");
     }
     let [pml4_index, pdpt_index, pd_index, pt_index] = table_indices(virtual_address.0);
-    let physical = {
-        let _guard = KERNEL_MAP_LOCK.lock();
-        unsafe {
-            let pml4 = &mut *table_ptr(page_table_frame());
-            let pdpt = table_from_entry(pml4.0[pml4_index]).map_err(|_| "page not mapped")?;
-            let pd = table_from_entry(pdpt.0[pdpt_index]).map_err(|_| "page not mapped")?;
-            let pt = table_from_entry(pd.0[pd_index]).map_err(|_| "page not mapped")?;
-            let slot = &mut (*(pt as *const PageTable as *mut PageTable)).0[pt_index];
-            if *slot & PRESENT == 0 || *slot & HUGE != 0 {
-                return Err("page not mapped");
-            }
-            let physical = PhysAddr(*slot & PHYS_MASK_4K);
-            *slot = 0;
-            physical
+    unsafe {
+        let pml4 = &mut *table_ptr(page_table_frame());
+        let pdpt = table_from_entry(pml4.0[pml4_index]).map_err(|_| "page not mapped")?;
+        let pd = table_from_entry(pdpt.0[pdpt_index]).map_err(|_| "page not mapped")?;
+        let pt = table_from_entry(pd.0[pd_index]).map_err(|_| "page not mapped")?;
+        let slot = &mut (*(pt as *const PageTable as *mut PageTable)).0[pt_index];
+        if *slot & PRESENT == 0 || *slot & HUGE != 0 {
+            return Err("page not mapped");
         }
-    };
-    perform_kernel_flush(KernelTlbFlush::Page(virtual_address));
-    Ok(physical)
+        let physical = PhysAddr(*slot & PHYS_MASK_4K);
+        *slot = 0;
+        Ok(physical)
+    }
 }
 
 pub fn activate() {

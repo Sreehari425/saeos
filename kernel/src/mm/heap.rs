@@ -4,7 +4,7 @@ use core::mem::{align_of, size_of};
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use crate::mm::{PhysAddr, VirtAddr};
+use crate::mm::{PhysAddr, PhysFrame, VirtAddr};
 
 /// The kernel heap: a static byte array in .bss.
 ///
@@ -24,6 +24,8 @@ static HEAP_INITIALIZED: AtomicBool = AtomicBool::new(false);
 // VM window (see `mm::layout`), so they never fragment the static heap.
 const PAGE_HEAP_BASE: usize = crate::mm::layout::PAGE_HEAP_BASE as usize;
 const PAGE_HEAP_PAGES: usize = (crate::mm::layout::PAGE_HEAP_SIZE / 4096) as usize;
+const PAGE_HEAP_UNMAP_BATCH: usize = 256;
+const PAGE_HEAP_FULL_FLUSH_THRESHOLD: usize = 32;
 static PAGE_HEAP_READY: AtomicBool = AtomicBool::new(false);
 /// Lower bound on the first free page index in `PAGE_HEAP_BITMAP`.
 ///
@@ -510,19 +512,8 @@ fn page_alloc(layout: Layout) -> Option<usize> {
         mapped += 1;
     }
     if mapped != pages {
-        for page in 0..mapped {
-            let address = VirtAddr((PAGE_HEAP_BASE + (start + page) * 4096) as u64);
-            if let Ok(physical) = crate::mm::paging::unmap_page(address) {
-                crate::mm::frame::free_frame(crate::mm::PhysFrame(physical.0));
-            }
-        }
-        let _guard = PAGE_HEAP_LOCK.lock();
-        for page in start..start + pages {
-            unsafe {
-                PAGE_HEAP_BITMAP[page / 64] &= !(1u64 << (page % 64));
-            }
-        }
-        PAGE_HEAP_CURSOR.fetch_min(start, Ordering::Relaxed);
+        unmap_heap_frames(start, mapped);
+        release_heap_slots(start, pages);
         return None;
     }
     LARGE_ALLOCS.fetch_add(1, Ordering::Relaxed);
@@ -551,27 +542,36 @@ fn page_dealloc(pointer: usize, layout: Layout) {
     if !valid {
         return;
     }
-    // Unmap and shoot down all pages BEFORE clearing the bitmap so no
-    // concurrent `page_alloc` on another CPU can reuse this VA span while
-    // its old PTEs are still live.
-    for page in start..start + pages {
-        let address = VirtAddr((PAGE_HEAP_BASE + page * 4096) as u64);
-        if let Ok(physical) = crate::mm::paging::unmap_page(address) {
-            crate::mm::frame::free_frame(crate::mm::PhysFrame(physical.0));
-        }
-    }
-    {
-        let _guard = PAGE_HEAP_LOCK.lock();
-        for page in start..start + pages {
-            unsafe {
-                PAGE_HEAP_BITMAP[page / 64] &= !(1u64 << (page % 64));
-            }
-        }
-        PAGE_HEAP_CURSOR.fetch_min(start, Ordering::Relaxed);
-    }
+    unmap_heap_frames(start, pages);
+    release_heap_slots(start, pages);
     LARGE_ALLOCS.fetch_sub(1, Ordering::Relaxed);
     PAGE_COUNT.fetch_sub(pages, Ordering::Relaxed);
     PAGE_HEAP_MAPPED.fetch_sub(pages, Ordering::Relaxed);
+}
+
+fn unmap_heap_frames(start: usize, pages: usize) {
+    let flush_all = pages > PAGE_HEAP_FULL_FLUSH_THRESHOLD;
+    let mut frames = [PhysFrame(0); PAGE_HEAP_UNMAP_BATCH];
+    for offset in (0..pages).step_by(PAGE_HEAP_UNMAP_BATCH) {
+        let count = (pages - offset).min(PAGE_HEAP_UNMAP_BATCH);
+        let base = VirtAddr((PAGE_HEAP_BASE + (start + offset) * 4096) as u64);
+        let removed = crate::mm::paging::unmap_heap_pages(base, &mut frames[..count], flush_all);
+        for &frame in &frames[..removed] {
+            crate::mm::frame::free_frame(frame);
+        }
+    }
+}
+
+// The caller completes all shootdowns before allowing another allocation to
+// reserve this virtual address span.
+fn release_heap_slots(start: usize, pages: usize) {
+    let _guard = PAGE_HEAP_LOCK.lock();
+    for page in start..start + pages {
+        unsafe {
+            PAGE_HEAP_BITMAP[page / 64] &= !(1u64 << (page % 64));
+        }
+    }
+    PAGE_HEAP_CURSOR.fetch_min(start, Ordering::Relaxed);
 }
 
 #[inline]

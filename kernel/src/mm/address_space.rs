@@ -10,7 +10,11 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use crate::mm::frame::PhysFrame;
+use crate::fs::Errno;
+use crate::mm::frame::{self, PAGE_SIZE, PhysFrame, VirtAddr};
+use crate::mm::image::Image;
+use crate::mm::paging;
+use crate::mm::vma::{Protection, RegionKind};
 use crate::sync::IrqSpinMutex;
 use crate::task::AddressSpaceId;
 
@@ -245,30 +249,137 @@ pub fn activation_count() -> u64 {
     ACTIVATION_COUNT.load(Ordering::Acquire)
 }
 
-/// A write fault at `address` in the active address space: if it hit a
-/// copy-on-write page, give this process its own copy.
-///
-/// When `blocking` is true (user-mode `#PF` or `copy_to_user` fixupable `#PF`),
-/// this CPU cannot hold `OWNED`, so taking `OWNED.lock()` prevents spurious
-/// `SIGSEGV` under SMP contention. For unexpected kernel faults (`blocking ==
-/// false`), `try_lock()` avoids self-deadlocking if this CPU already holds it.
-pub fn resolve_cow(address: u64, blocking: bool) -> crate::mm::paging::CowResolution {
+#[derive(Clone, Copy)]
+pub enum UserPageAccess {
+    Read,
+    Write,
+    Execute,
+}
+
+impl UserPageAccess {
+    fn allows(self, protection: Protection) -> bool {
+        match self {
+            Self::Read => protection.read,
+            Self::Write => protection.write,
+            Self::Execute => protection.execute,
+        }
+    }
+}
+
+pub(super) fn can_fault_in(kind: RegionKind) -> bool {
+    matches!(kind, RegionKind::Stack | RegionKind::Image)
+}
+
+enum LazyPage {
+    Stack,
+    Image(Arc<Image>),
+}
+
+impl LazyPage {
+    fn prepare(&self, page: VirtAddr) -> Result<(PhysFrame, bool), Errno> {
+        match self {
+            Self::Stack => frame::alloc_frame_zeroed()
+                .map(|frame| (frame, false))
+                .ok_or(Errno::ENOMEM),
+            Self::Image(image) => image.page(page.0),
+        }
+    }
+
+    fn matches(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Stack, Self::Stack) => true,
+            (Self::Image(a), Self::Image(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+
+/// Find the current permissions of an absent lazy page. A mapped page can
+/// appear between two faults or while a caller prepares a candidate frame.
+fn missing_lazy_page(
+    owned: &OwnedSpace,
+    page: VirtAddr,
+    access: UserPageAccess,
+) -> Result<Option<(LazyPage, Protection)>, Errno> {
+    let region = owned.map.region_at(page.0).ok_or(Errno::EFAULT)?;
+    if !access.allows(region.protection) {
+        return Err(Errno::EFAULT);
+    }
+    match owned.space.query(page) {
+        Ok(_) => Ok(None),
+        Err(paging::AddressSpaceError::NotMapped) => {
+            let source = match region.kind {
+                RegionKind::Stack => LazyPage::Stack,
+                RegionKind::Image => LazyPage::Image(owned.space.image().ok_or(Errno::EFAULT)?),
+                _ => return Err(Errno::EFAULT),
+            };
+            Ok(Some((source, region.protection)))
+        }
+        Err(_) => Err(Errno::EFAULT),
+    }
+}
+
+/// Materialize a valid stack or image page, or confirm a racing install.
+/// Prepare outside the registry lock and recheck backing and permissions
+/// under it before installing.
+pub fn fault_in_user_page(
+    id: AddressSpaceId,
+    address: u64,
+    access: UserPageAccess,
+) -> Result<(), Errno> {
+    let page = VirtAddr(address & !(PAGE_SIZE - 1));
+    let Some((source, _)) = with_owned_mut(id, |owned| missing_lazy_page(owned, page, access))
+        .map_err(|_| Errno::EFAULT)??
+    else {
+        return Ok(());
+    };
+
+    let candidate = source.prepare(page);
+    let result = with_owned_mut(id, |owned| {
+        let Some((current_source, protection)) = missing_lazy_page(owned, page, access)? else {
+            return Ok(false);
+        };
+        if !source.matches(&current_source) {
+            return Err(Errno::EFAULT);
+        }
+        let (frame, cached) = candidate?;
+        let flags = super::user_memory::page_flags(protection);
+        if cached && flags.is_writable() {
+            owned.space.map_owned_cow(page, frame, flags)
+        } else {
+            owned.space.map_owned_absent(page, frame, flags)
+        }
+        .map_err(|error| match error {
+            paging::AddressSpaceError::OutOfFrames => Errno::ENOMEM,
+            _ => Errno::EFAULT,
+        })?;
+        Ok(true)
+    })
+    .unwrap_or(Err(Errno::EFAULT));
+
+    if result == Ok(true) {
+        if matches!(source, LazyPage::Stack) {
+            crate::perf::EXEC_FRAMES.add(1);
+        }
+    } else if let Ok((frame, _)) = candidate {
+        frame::free_frame(frame);
+    }
+    result.map(|_| ())
+}
+
+/// Resolve a write fault from user mode or the user copy routine. These
+/// instructions run outside `OWNED`, so the handler can serialize with
+/// concurrent writers and mapping changes.
+pub fn resolve_write_fault(address: u64) -> crate::mm::paging::CowResolution {
     use crate::mm::paging::CowResolution;
     let Some(id) = active() else {
         return CowResolution::NotCow;
     };
-    let owned = if blocking {
-        OWNED.lock()
-    } else {
-        let Some(guard) = OWNED.try_lock() else {
-            return CowResolution::NotCow;
-        };
-        guard
-    };
+    let owned = OWNED.lock();
     owned
         .iter()
         .find(|(owned_id, _)| *owned_id == id)
         .map_or(CowResolution::NotCow, |(_, owned)| {
-            owned.space.resolve_cow(crate::mm::VirtAddr(address))
+            owned.space.resolve_write_fault(VirtAddr(address))
         })
 }

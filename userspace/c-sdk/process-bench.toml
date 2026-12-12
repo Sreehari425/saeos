@@ -1,0 +1,8 @@
+[[file]]
+source = "../../target/process-bench/process-bench"
+target = "/test/process-bench"
+mode = 0o755
+
+[[file]]
+source = "bash/native-build.sh"
+target = "/test/bench-build.sh"

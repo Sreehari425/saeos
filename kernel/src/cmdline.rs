@@ -19,6 +19,8 @@
 //! | `quiet`           | same as `loglevel=warn`                           |
 //! | `init=PATH`       | the program PID 1 runs (`kernel/src/init.rs`) |
 //! | `saeos.kshell`    | run the in-kernel debug shell instead of userspace init |
+//! | `saeos.perf`      | collect process counters for the PID 1 test verdict |
+//! | `saeos.exec.eager` | populate ELF segments at exec time |
 //! | `saeos.mouse.serial=com2` | enable a Microsoft-compatible serial mouse on COM2 |
 //! | `saeos.mouse.no-ps2` | skip the PS/2 mouse probe |
 //! | `saeos.tty=shared` | use one mirrored console for keyboard and serial |
@@ -166,6 +168,8 @@ pub const KNOWN: &[&str] = &[
     "saeos.x2apic",
     "saeos.smp",
     "saeos.smp.maxcpus",
+    "saeos.perf",
+    "saeos.exec.eager",
     "saeos.test",
     "saeos.test.fb-fail",
     "saeos.test.iommu",
