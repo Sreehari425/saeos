@@ -36,7 +36,9 @@ fi
 if [[ ${1:-} == --configure-only ]]; then exit 0; fi
 
 printf '%s\n' 'Building Bash inside SaeOS'
-if ! make -j "${SAEOS_BASH_JOBS:-2}" SHELL=/bin/bash bash; then
+# Guest tar can give configure.ac a later mtime than the shipped configure.
+# Keep the script we just ran, since this release build needs no Autoconf.
+if ! make -o ../bash-5.3/configure -j "${SAEOS_BASH_JOBS:-2}" SHELL=/bin/bash bash; then
     printf '%s\n' 'Native Bash make failed' >&2
     exit 1
 fi
