@@ -7,13 +7,14 @@ DYN_CC = SAEOS_CLANG=$(SAEOS_CLANG) $(C_SDK)/saeos-cc
 dynamic-sdk: c-sdk
 	cargo build $(PIC_BUILD) -p ldso
 	cargo rustc $(PIC_BUILD) -p libsaeos --features shared-libc --lib --crate-type staticlib
-	$(MKHEADERS) --exports > $(DYN_LIB)/libc.map
-	sed -n 's/^\([a-zA-Z_][a-zA-Z_0-9]*\);$$/\1/p' $(DYN_LIB)/libc.map > $(DYN_LIB)/exports
+	$(MKHEADERS) --exports > $(DYN_LIB)/exports
+	python3 scripts/libc-abi.py $(DYN_LIB)
 	llvm-objcopy --set-symbols-visibility=$(DYN_LIB)/exports=default $(PIC_OUT)/liblibsaeos.a $(DYN_LIB)/pic.a
 	$(DYN_CC) -fPIC -c $(C_SDK_SRC)/crt-dso.S -o $(DYN_LIB)/crt-dso.o
 	$(DYN_CC) -fPIC -c $(C_SDK_SRC)/Scrt1.S -o $(DYN_LIB)/Scrt1.o
 	$(DYN_CC) -fPIC -O2 -c $(C_SDK_SRC)/strtold.c -o $(DYN_LIB)/pic-strtold.o
 	ld.lld -shared -Bsymbolic -z now -z relro -z defs --gc-sections --version-script=$(DYN_LIB)/libc.map -soname libc.so.1 -o $(DYN_LIB)/libc.so.1 --whole-archive $(DYN_LIB)/pic.a --no-whole-archive $(DYN_LIB)/pic-strtold.o
+	ld.lld -shared -Bsymbolic -z now -z relro -z defs --gc-sections --version-script=$(DYN_LIB)/compat.map -soname libc.so.1 -o $(C_SDK)/compat/v1.2/libc.so.1 --whole-archive $(DYN_LIB)/pic.a --no-whole-archive $(DYN_LIB)/pic-strtold.o
 	echo 'INPUT ( /lib/libc.so.1 )' > $(DYN_LIB)/guest-lib.so
 	for lib in c dl m pthread; do echo 'INPUT ( libc.so.1 )' > $(DYN_LIB)/lib$$lib.so; done
 	install -m755 $(PIC_OUT)/ldso $(DYN_LIB)/ld-saeos-x86_64.so.1
@@ -21,9 +22,24 @@ dynamic-sdk: c-sdk
 
 .PHONY: ldso-test ldso-lazy-test ldso-debug-test ldso-binding-test ldso-kernel-test dlopen-test ldso-tls-test ldso-preload-test rtld-next-test ldso-stress-test ldso-host-test dynamic-test dynamic-image
 DIRECT_FLAGS = -pie -O2 $(C_SDK_SRC)/direct.c -L$(C_SDK)/tests -ldirect -Wl,--dynamic-linker=/missing/ld.so
-dynamic-image: dynamic-sdk
-	mkdir -p $(C_SDK)/tests
+.PHONY: ldso-version-test dlvsym-test libc-abi-test
+ldso-version-test dlvsym-test libc-abi-test: ldso-test
+
+target/v12/.built: scripts/ldso-history.sh
+	bash $<
+	touch $@
+
+VER_TEST = $(C_SDK)/tests
+VER_PROVIDER = -shared -fPIC $(C_SDK_SRC)/versions.c -Wl,--version-script=$(C_SDK_SRC)/versions.map,-soname,libversions.so
+VER_CLIENT = $(C_SDK_SRC)/version-client.c -L$(VER_TEST) -lversions -Wl,-z,lazy,-rpath,/test
+dynamic-image: dynamic-sdk target/v12/.built
+	mkdir -p $(VER_TEST)
+	$(DYN_CC) $(VER_PROVIDER) -Wl,--hash-style=gnu -o $(VER_TEST)/libversions.so
+	$(DYN_CC) $(VER_PROVIDER) -Wl,--hash-style=sysv -o $(VER_TEST)/sysv.so
+	$(DYN_CC) -shared -fPIC $(VER_CLIENT) -o $(VER_TEST)/ver-client.so
+	$(DYN_CC) -pie -fno-pic -DEXEC $(VER_CLIENT) -Wl,--no-pie -o $(VER_TEST)/copy
 	$(DYN_CC) -shared -fPIC -O2 -DUNRELATED $(C_SDK_SRC)/plugin.c -o $(C_SDK)/tests/plugin.so
+	python3 scripts/version-fixtures.py $(VER_TEST)
 	$(DYN_CC) -shared -fPIC -O2 -DUNRESOLVED $(C_SDK_SRC)/plugin.c -o $(C_SDK)/tests/broken.so
 	$(DYN_CC) -shared -fPIC -O2 $(C_SDK_SRC)/plugin.c -o $(C_SDK)/tests/libdirect.so
 	$(DYN_CC) -shared -fPIC -O2 -DLAYER=1 $(C_SDK_SRC)/preload-layer.c -o $(C_SDK)/tests/one.so
@@ -43,9 +59,9 @@ dynamic-image: dynamic-sdk
 	cargo build -p $(KERNEL) --target $(BIOS_TARGET) --features $(BIOS_TEST_FEATURES),rtc,user-test
 
 ldso-test: dynamic-image
-	INITRAMFS=$(C_SDK)/tests/dynamic.cpio CMDLINE='init=/test/dynamic' QEMU_TEST_EXPECT="$$(printf 'lazy binding and statistics PASS\ndynamic fini PASS\npreload chain PASS\npreload fini PASS\none.so => /test/one.so\nwarning: cannot open preload')" ./scripts/run-qemu-test.sh $(BIOS_TEST_IMAGE) -m 1G -smp 2
+	INITRAMFS=$(C_SDK)/tests/dynamic.cpio CMDLINE='init=/test/dynamic' QEMU_TEST_EXPECT="$$(printf 'versions: checking TEST_2\nnumber@TEST_1 mode=lazy\nversioning and mixed ABI PASS\nlazy binding and statistics PASS\ndynamic fini PASS\npreload chain PASS\npreload fini PASS\none.so => /test/one.so\nwarning: cannot open preload')" ./scripts/run-qemu-test.sh $(BIOS_TEST_IMAGE) -m 1G -smp 2
 	cargo build -p $(KERNEL) --target $(UEFI_TARGET) --features $(UEFI_TEST_FEATURES),rtc,user-test
-	INITRAMFS=$(C_SDK)/tests/dynamic.cpio CMDLINE='init=/test/dynamic' QEMU_TEST_EXPECT="$$(printf 'lazy binding and statistics PASS\ndynamic fini PASS\npreload chain PASS\npreload fini PASS\none.so => /test/one.so\nwarning: cannot open preload')" ./scripts/run-qemu-test.sh $(UEFI_TEST_IMAGE) -m 1G -smp 2
+	INITRAMFS=$(C_SDK)/tests/dynamic.cpio CMDLINE='init=/test/dynamic' QEMU_TEST_EXPECT="$$(printf 'versions: checking TEST_2\nnumber@TEST_1 mode=lazy\nversioning and mixed ABI PASS\nlazy binding and statistics PASS\ndynamic fini PASS\npreload chain PASS\npreload fini PASS\none.so => /test/one.so\nwarning: cannot open preload')" ./scripts/run-qemu-test.sh $(UEFI_TEST_IMAGE) -m 1G -smp 2
 
 ldso-kernel-test dlopen-test ldso-tls-test ldso-preload-test rtld-next-test ldso-lazy-test ldso-debug-test ldso-binding-test: ldso-test
 

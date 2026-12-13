@@ -60,9 +60,22 @@ def main():
                     f"target={json.dumps(guest)}\nmode={mode}\n"
                 )
         image = work / "native-test.cpio"
+        dev = root / "target/dev-image.toml"
+        historical = os.environ.get("LDSO_HISTORICAL") == "1"
+        if historical:
+            # Keep the kernel, compiler, guest settings and benchmark driver identical.
+            text = dev.read_text()
+            for path in ["target/saeos-sdk/lib/ld-saeos-x86_64.so.1",
+                         "target/saeos-sdk/lib/libc.so.1", "userspace/c-sdk/lua.sh"]:
+                original = str(root / path)
+                if original not in text:
+                    raise ValueError(f"missing dev image input {path}")
+                text = text.replace(original, str(root / "target/v12" / Path(path).name))
+            dev = work / "historical.toml"
+            dev.write_text(text)
         subprocess.run(
             ["cargo", "run", "--quiet", "-p", "mkinitramfs", "--", "build",
-             "target/dev-image.toml", "--add-manifest", manifest, "-o", image],
+             dev, "--add-manifest", manifest, "-o", image],
             cwd=root, check=True,
         )
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -80,6 +93,8 @@ def main():
                                          "saeos native Lua bytecode: PASS"))
             if os.environ.get("DYNAMIC_LUA_TEST"):
                 env["QEMU_TEST_EXPECT"] += "\nsaeos Lua preload demos PASS\nsaeos Lua lazy binding PASS\nsaeos dynamic Lua plugins PASS"
+                if not historical:
+                    env["QEMU_TEST_EXPECT"] += "\nsaeos Lua ABI versions PASS"
             if os.environ.get("LDSO_BENCH"):
                 env["QEMU_TEST_EXPECT"] += "\nldso-bench PASS"
                 env["QEMU_TEST_TIMEOUT"] = "1800"

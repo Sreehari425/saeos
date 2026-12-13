@@ -58,7 +58,7 @@ The x86-64 loader uses SysV or GNU hashes and RELA relocations.
 Build plugins with `-fPIC` to use dynamic
 TLS. Initial-exec TLS needs startup allocation. Synchronize all callers before
 closing the final handle. A library stays resident while another live object
-depends on it or a registered destructor needs it. IFUNC, versioned symbols,
+depends on it or a registered destructor needs it. IFUNC,
 packed relocations, TLSDESC and text relocations are unsupported.
 
 ### Lazy binding
@@ -112,6 +112,7 @@ categories produce a warning.
 | `reloc` | Binding policy per object |
 | `symbols` | Symbol lookup candidates |
 | `bindings` | Caller, provider, symbol and binding mode |
+| `versions` | Required versions, selected versions and providers |
 | `statistics` | Startup and normal-exit summaries |
 | `all` | All diagnostics |
 
@@ -147,8 +148,70 @@ In a wrapper, use `dlsym(RTLD_NEXT, "name")` from `<dlfcn.h>` to find the next
 visible definition after the calling library. Check `dlerror()` on failure.
 A global wrapper cannot search unrelated local plugins. A local caller can
 continue within its load group. Explicit handles still search the named
-object and its dependencies. Install the loader and shared libc together
-because caller-aware lookup requires private runtime ABI version 2.
+object and its dependencies.
+
+### GNU symbol versions
+
+Use a version script to publish multiple implementations under one symbol
+name. In the Lua demo directory, `versions/physics.c` contains both aliases.
+
+```c
+int simulate_v1(int x) { return x + 1; }
+int simulate_v2(int x) { return x * 2; }
+__asm__(".symver simulate_v1,simulate@PHYSICS_1.0");
+__asm__(".symver simulate_v2,simulate@@PHYSICS_2.0");
+```
+
+Save the following as `v2.map`.
+
+```ld
+PHYSICS_1.0 { global: simulate; local: *; };
+PHYSICS_2.0 { global: simulate; } PHYSICS_1.0;
+```
+
+```sh
+cc -shared -fPIC physics.c -Wl,-soname,libphysics.so,--version-script=v2.map -o libphysics.so
+ldd -v game.so
+/lib/ld.so --list-versions game2.so
+```
+
+The double `@@` selects the default for new links and ordinary `dlsym`.
+A single `@` leaves an implementation available to existing versioned
+consumers. Parent nodes document ABI history. Each symbol still needs the
+requested version. The loader checks required nodes on the declared provider
+before constructors, even with lazy binding. A missing weak requirement
+alone does not prevent loading. An unresolved strong import can still fail
+at relocation or first call.
+
+Use `dlvsym(handle, "simulate", "PHYSICS_1.0")` from `<dlfcn.h>` to request
+an exact definition. Explicit handles, `RTLD_DEFAULT` and caller-relative
+`RTLD_NEXT` use the same scopes as `dlsym`. Check `dlerror()` on failure.
+Unversioned preloads can wrap a versioned relocation. A versioned preload
+must match the requested name and version. Explicit `dlvsym` skips unversioned
+wrappers. Both inspection commands show dependencies, requirements and
+definitions without invoking the target.
+
+### Upgrading libc.so.1
+
+Upgrade the interpreter and its copies at `/lib/ld.so` and `/bin/ldd` first.
+The v1.3 loader supports the original v1.2 libc through private runtime ABI 2.
+Then install the versioned `/lib/libc.so.1` and matching SDK. The new libc
+advertises private ABI 3 through the `SAEOS_RUNTIME_3` capability node.
+The public SONAME remains unchanged.
+
+For an unchanged v1.2 loader, install the host SDK artifact
+`target/saeos-sdk/compat/v1.2/libc.so.1` as `/lib/libc.so.1` and keep using
+unversioned applications and plugins. That loader rejects version metadata.
+The compatibility build lacks `dlvsym`. Rebuild clients needing versioned
+imports only after both loader and libc are upgraded.
+
+The source manifests `userspace/c-sdk/SAEOS_1.0` and `SAEOS_1.1` assign
+the 464 existing exports and the new `dlvsym` respectively. Preserve existing
+assignments. Add a new manifest and extend `scripts/libc-abi.py` for the next
+ABI node. The build checks generated headers and both shared export tables.
+Run `make libc-abi-test` with Git revision `e75f9a4` available locally.
+The test extracts the historical sources under `target/ldso-history` and
+runs an unchanged executable built with that release's SDK.
 
 ## Lua
 
@@ -220,6 +283,61 @@ minimal startup, standard library use, module import, one simulation and
 1,000 simulations. Each mode gets five warm-ups and 30 alternating timed
 runs. Median and p95 are in nanoseconds. Separate untimed launches report
 loader counters. The benchmark has no speed threshold.
+
+### Two generations of Lua plugins
+
+The same bootstrap creates `lua-native/versions`. It builds the old plugin,
+replaces the provider, builds the new plugin and verifies the original
+plugin's checksum. From `lua-native`, run these commands in Bash.
+
+```sh
+cd versions
+both='print(require("game").simulate(100), require("game2").simulate(100))'
+../lua -e "$both"                                      # 101  200
+../lua-lazy -e "$both"                                 # 101  200
+LD_PRELOAD=../override.so ../lua -e "$both"            # 9001 9001
+/lib/ld.so --preload ./versioned-wrapper.so ../lua -e "$both"  # 101 9100
+LD_DEBUG=versions,bindings ../lua-lazy -e "$both"
+../lua -e 'p=require("multiphysics"); print(p.legacy(100), p.modern(100))'
+LD_LIBRARY_PATH=./legacy ../lua -e 'require("game2")'   # missing PHYSICS_2.0
+```
+
+The wrapper exports only `simulate@PHYSICS_2.0` and calls that same version
+through `dlvsym(RTLD_NEXT, ...)`. Its retained dependency keeps the provider
+in startup scope. The downgrade affects just one process.
+
+### Comparing loader releases
+
+Run `make ldso-perf-test` on an idle host. Each release runs three rounds
+of the five workloads per firmware. The test uses the v1.2 loader, libc and
+bootstrap from Git for the baseline. Both releases use the same kernel,
+toolchain, benchmark driver and acceleration mode. Each round uses the
+warm-ups and alternating samples described above. The CSV in
+`target/ldso-v1.3-benchmark.csv` reports the median of each metric across
+rounds. Version 1.2 lacks allocation counters, so those cells are blank.
+
+The gate requires the geometric mean of lazy plugin workload time ratios
+to improve by at least 10%. Each lazy plugin workload and the aggregate
+of all five eager workloads may regress at most 5%. The separate
+`make dynamic-test` checks correctness and stress stability.
+
+Measured KVM medians in milliseconds for the v1.3 acceptance run follow.
+Each pair gives v1.2 and v1.3 elapsed time, including process launch and exit.
+
+| Lazy workload | BIOS v1.2 | BIOS v1.3 | UEFI v1.2 | UEFI v1.3 |
+|---|---:|---:|---:|---:|
+| Import plugin | 76.96 | 23.03 | 66.10 | 19.03 |
+| First simulation | 101.47 | 23.15 | 86.07 | 19.97 |
+| 1,000 simulations | 113.10 | 32.73 | 98.13 | 27.02 |
+
+The BIOS first simulation still performed 206 lookups. Resolver time fell
+from 38.95 to 2.81 ms. Statistics count allocation requests, including those
+served from a reusable 64 KiB loader arena. Excess allocations use private
+mappings released on free. `scopes` and `reused` count local scope builds and
+hits. `bloom`, `candidates`, `comparisons`, `mismatches` and `validation_ns`
+report hash rejections, inspected chain entries, version checks, rejected
+versions and dependency validation time. The host repository includes the
+full timing and counter data in `docs/ldso-v1.3-benchmark.csv`.
 
 ### Static Lua
 

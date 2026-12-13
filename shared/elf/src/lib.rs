@@ -27,7 +27,8 @@ pub fn headers(bytes: &[u8]) -> Option<&[[u8; PHENT]]> {
     Some(bytes.get(start..)?.get(..count * PHENT)?.as_chunks().0)
 }
 
-pub const RUNTIME_VERSION: usize = 2;
+pub const RUNTIME_V2: usize = 2;
+pub const RUNTIME_VERSION: usize = 3;
 
 /// Private interface passed by the interpreter to Scrt1 in rdx.
 #[repr(C)]
@@ -87,3 +88,12 @@ mod tests {
         assert!(headers(&bytes).is_none());
     }
 }
+
+/// The v2 prefix must stay byte-for-byte compatible with DynaSae 1.2.
+#[repr(C)]
+pub struct RuntimeV3 {
+    pub base: Runtime,
+    pub versioned_symbol: extern "C" fn(usize, *const u8, *const u8, usize, *mut u8) -> usize,
+}
+
+pub mod version;

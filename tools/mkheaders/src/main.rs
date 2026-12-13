@@ -27,6 +27,7 @@ const INTERNAL_EXPORTS: &[&str] = &[
     "dlopen",
     "dlclose",
     "dlsym",
+    "dlvsym",
     "dlerror",
     "saeos_main",
     "saeos_sigreturn",
@@ -144,19 +145,17 @@ fn main() -> ExitCode {
     };
 
     if exports {
-        println!("{{ global:");
         for (name, _) in declared_header_symbols(&headers) {
-            println!("{name};");
+            println!("{name}");
         }
         for &name in INTERNAL_EXPORTS {
             if !matches!(
                 name,
                 "_start" | "__saeos_start_c" | "saeos_main" | "saeos_sigreturn"
             ) {
-                println!("{name};")
+                println!("{name}")
             }
         }
-        println!("local: *; }};");
     }
     if let Some(output_dir) = &output {
         match write_headers(&headers, output_dir) {

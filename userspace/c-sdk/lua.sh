@@ -133,3 +133,111 @@ echo '/lib/ld.so --preload ./override.so ./lua'
 echo '/lib/ld.so --preload ./wrapper.so ./lua'
 echo 'At the Lua prompt, repeat this line to compare the results:'
 echo 'print(require("game").simulate(100))'
+
+echo 'Building two generations of plugins against one physics SONAME'
+(
+mkdir versions
+cd versions
+mkdir legacy
+cat > v1.map <<'MAP'
+PHYSICS_1.0 { global: simulate; local: *; };
+MAP
+cat > v2.map <<'MAP'
+PHYSICS_1.0 { global: simulate; local: *; };
+PHYSICS_2.0 { global: simulate; } PHYSICS_1.0;
+MAP
+cat > physics.c <<'C'
+int simulate_v1(int x) { return x + 1; }
+#ifdef LEGACY
+__asm__(".symver simulate_v1,simulate@@PHYSICS_1.0");
+#else
+int simulate_v2(int x) { return x * 2; }
+__asm__(".symver simulate_v1,simulate@PHYSICS_1.0");
+__asm__(".symver simulate_v2,simulate@@PHYSICS_2.0");
+#endif
+C
+provider() {
+    cc -shared -fPIC physics.c -Wl,-soname,libphysics.so "$@"
+}
+plugin() {
+    cc -shared -fPIC -I"../$src" '-Wl,-z,lazy,-rpath,$ORIGIN:$ORIGIN/..' "$@" -L. -lphysics ../liblua.so.5.4
+}
+provider -DLEGACY -Wl,--version-script=v1.map -o libphysics.so
+plugin ../game.c -o game.so
+sha256sum game.so > old.sha256
+../lua -e 'assert(require("game").simulate(100)==101)'
+mv libphysics.so legacy/libphysics.so
+provider -Wl,--version-script=v2.map -o libphysics.so
+plugin ../game.c -Dluaopen_game=luaopen_game2 -o game2.so
+ldd -v game.so
+/lib/ld.so --list-versions game2.so
+
+cat > multi.c <<'C'
+#include <lua.h>
+#include <lauxlib.h>
+#include <dlfcn.h>
+typedef int (*simulation)(int);
+static simulation old, modern;
+static void *handle;
+static int legacy(lua_State *L) {
+    lua_pushinteger(L, old(luaL_checkinteger(L, 1)));
+    return 1;
+}
+static int current(lua_State *L) {
+    lua_pushinteger(L, modern(luaL_checkinteger(L, 1)));
+    return 1;
+}
+int luaopen_multiphysics(lua_State *L) {
+    if (!handle) handle=dlopen("libphysics.so", RTLD_NOW);
+    if (!handle) return luaL_error(L, "%s", dlerror());
+    old=dlvsym(handle,"simulate","PHYSICS_1.0");
+    modern=dlvsym(handle,"simulate","PHYSICS_2.0");
+    if (!old || !modern || (simulation)dlsym(handle,"simulate")!=modern)
+        return luaL_error(L, "wrong physics ABI");
+    lua_newtable(L);
+    lua_pushcfunction(L, legacy);
+    lua_setfield(L, -2, "legacy");
+    lua_pushcfunction(L, current);
+    lua_setfield(L, -2, "modern");
+    return 1;
+}
+__attribute__((destructor)) static void release(void) {
+    if (handle) dlclose(handle);
+}
+C
+cc -shared -fPIC -I"../$src" multi.c ../liblua.so.5.4 -ldl '-Wl,-rpath,$ORIGIN' -o multiphysics.so
+cat > wrapper.c <<'C'
+#include <dlfcn.h>
+#include <stdlib.h>
+int wrap(int x) {
+    int (*next)(int)=dlvsym(RTLD_NEXT,"simulate","PHYSICS_2.0");
+    if (!next) abort();
+    return next(x)+8900;
+}
+__asm__(".symver wrap,simulate@PHYSICS_2.0");
+C
+echo 'PHYSICS_2.0 { global: simulate; local: *; };' > wrapper.map
+cc -shared -fPIC wrapper.c -L. -Wl,--version-script=wrapper.map,--no-as-needed -lphysics -ldl '-Wl,-rpath,$ORIGIN' -o versioned-wrapper.so
+
+both='local a,b=require("game"),require("game2")
+assert(a.simulate(100)==101 and b.simulate(100)==200)
+local p=require("multiphysics")
+assert(p.legacy(100)==101 and p.modern(100)==200)'
+wrapped='assert(require("game").simulate(100)==101 and require("game2").simulate(100)==9100)'
+../lua -e "$both"
+../lua-lazy -e "$both"
+LD_PRELOAD=./versioned-wrapper.so ../lua-lazy -e "$wrapped"
+/lib/ld.so --preload ./versioned-wrapper.so ../lua -e "$wrapped"
+LD_PRELOAD=../override.so ../lua-lazy -e 'assert(require("game").simulate(100)==9001 and require("game2").simulate(100)==9001)'
+LD_LIBRARY_PATH=./legacy ../lua-lazy -e '
+local g=require("game")
+local ok,err=pcall(require,"game2")
+assert(not ok and string.find(err,"PHYSICS_2.0",1,true),err)
+assert(g.simulate(100)==101)'
+../lua -e "$both"
+sha256sum -c old.sha256
+echo 'saeos Lua ABI versions PASS'
+echo 'From lua-native run cd versions and then ../lua'
+echo 'Or run LD_PRELOAD=./versioned-wrapper.so LD_DEBUG=versions,bindings ../lua-lazy'
+echo 'print(require("game").simulate(100), require("game2").simulate(100))'
+)

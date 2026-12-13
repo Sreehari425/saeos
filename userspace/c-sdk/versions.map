@@ -1,0 +1,2 @@
+TEST_1 { global: number; datum; counter; local: *; };
+TEST_2 { global: number; datum; counter; } TEST_1;

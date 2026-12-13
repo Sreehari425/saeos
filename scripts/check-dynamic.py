@@ -22,11 +22,4 @@ if any("RWE" in line for line in segments.splitlines()):
 for line in readelf("-r").splitlines():
     if "R_X86_64_" in line and line.split()[2] != "R_X86_64_RELATIVE":
         sys.exit(f"unsupported bootstrap relocation {line}")
-symbols = subprocess.check_output(
-    ["nm", "-D", "--defined-only", lib / "libc.so.1"], text=True
-)
-missing = set((lib / "exports").read_text().splitlines()) - {
-    line.split()[-1] for line in symbols.splitlines()
-}
-if missing:
-    sys.exit(f"missing libc exports {sorted(missing)}")
+subprocess.run([sys.executable, "scripts/libc-abi.py", lib, "--audit"], check=True)

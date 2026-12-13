@@ -63,10 +63,12 @@ static inline int catclose(nl_catd cat) { (void)cat; return -1; }",
 #ifdef __SAEOS_DYNAMIC__
 void *dlopen(const char *, int);
 void *dlsym(void *, const char *);
+void *dlvsym(void *, const char *, const char *);
 int dlclose(void *);
 char *dlerror(void);
 #else
 static inline void *dlopen(const char *path, int flags) { (void)path; (void)flags; return (void *)0; }\n\
+static inline void *dlvsym(void *h, const char *s, const char *v) { (void)h; (void)s; (void)v; return (void *)0; }
 static inline void *dlsym(void *handle, const char *name) { (void)handle; (void)name; return (void *)0; }\n\
 static inline int dlclose(void *handle) { (void)handle; return -1; }\n\
 static inline char *dlerror(void) { return (char *)\"dynamic loading is not supported\"; }\n\

@@ -17,6 +17,7 @@ use core::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 use saeos_elf::Runtime;
+mod arena;
 mod command;
 mod debug;
 mod object;
@@ -69,7 +70,7 @@ _start:
  mov rdi,rsp
  mov rsi,rbx
  call boot
- lea rdx,[rip+API]
+ mov rdx,[rip+SELECTED_API]
  xor ebp,ebp
  jmp rax
 5:
@@ -114,6 +115,7 @@ fn anonymous(size: usize, prot: usize) -> usize {
     let p = syscall(9, [0, size, prot, 0x22, usize::MAX, 0]);
     if p <= 0 { 0 } else { p as usize }
 }
+static TOTAL: AtomicUsize = AtomicUsize::new(0);
 static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
 extern "C" fn live_allocations() -> usize {
     ALLOCATIONS.load(Ordering::Relaxed)
@@ -127,14 +129,17 @@ unsafe impl GlobalAlloc for Heap {
         if l.align() > 4096 {
             return ptr::null_mut();
         }
-        let address = anonymous(l.size(), 3);
+        let address = arena::claim(l).map_or_else(|| anonymous(l.size(), 3), |p| p as usize);
         if address != 0 {
+            TOTAL.fetch_add(1, Ordering::Relaxed);
             ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
         }
         address as *mut u8
     }
     unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
-        call(11, p as usize, l.size(), 0);
+        if !arena::release(p, l) {
+            call(11, p as usize, l.size(), 0);
+        }
         ALLOCATIONS.fetch_sub(1, Ordering::Relaxed);
     }
 }
@@ -207,8 +212,29 @@ extern "C" fn open(name: *const u8, flags: i32, caller: usize, error: *mut u8) -
     id
 }
 extern "C" fn symbol(handle: usize, name: *const u8, caller: usize, error: *mut u8) -> usize {
+    lookup(handle, name, None, caller, error)
+}
+extern "C" fn versioned_symbol(
+    handle: usize,
+    name: *const u8,
+    version: *const u8,
+    caller: usize,
+    error: *mut u8,
+) -> usize {
+    lookup(handle, name, Some(version), caller, error)
+}
+fn lookup(
+    handle: usize,
+    name: *const u8,
+    version: Option<*const u8>,
+    caller: usize,
+    error: *mut u8,
+) -> usize {
     let mut guard = Guard::lock();
-    let result = string(name).and_then(|s| guard.state().lookup(handle, &s, caller));
+    let result = string(name).and_then(|s| {
+        let v = version.map(string).transpose()?;
+        guard.state().lookup(handle, &s, caller, v.as_deref())
+    });
     match result {
         Ok((id, offset)) if id != 0 => tls::address(id, offset),
         other => report(other.map(|(_, v)| v), error),
@@ -291,18 +317,26 @@ extern "C" fn finish() {
     state.debug.summary("final", &state.objects);
 }
 #[unsafe(no_mangle)]
-static API: Runtime = Runtime {
-    version: saeos_elf::RUNTIME_VERSION,
-    init: initialize,
-    fini: finish,
-    alloc_tls: tls::allocate,
-    release_tls: tls::release,
-    tls: tls::address,
-    open,
-    symbol,
-    close,
-    pin,
-    live_allocations,
+static mut SELECTED_API: *const Runtime = ptr::null();
+const fn runtime(version: usize) -> Runtime {
+    Runtime {
+        version,
+        init: initialize,
+        fini: finish,
+        alloc_tls: tls::allocate,
+        release_tls: tls::release,
+        tls: tls::address,
+        open,
+        symbol,
+        close,
+        pin,
+        live_allocations,
+    }
+}
+static API2: Runtime = runtime(saeos_elf::RUNTIME_V2);
+static API3: saeos_elf::RuntimeV3 = saeos_elf::RuntimeV3 {
+    base: runtime(saeos_elf::RUNTIME_VERSION),
+    versioned_symbol,
 };
 
 #[unsafe(no_mangle)]
@@ -338,7 +372,19 @@ extern "C" fn boot(stack: *mut u64, base: usize) -> usize {
         )
     };
     state.start(main).unwrap_or_else(|e| fatal(&e));
-    unsafe { STATE = Box::into_raw(Box::new(state)) }
+    // Read the libc-owned capability node directly, never through global lookup.
+    let v3 = state.objects.iter().any(|o| {
+        o.tag(14) != 0
+            && o.text(o.tag(14)) == Ok("libc.so.1")
+            && o.meta
+                .nodes
+                .iter()
+                .any(|n| n.file.is_none() && o.text(n.name as usize) == Ok("SAEOS_RUNTIME_3"))
+    });
+    unsafe {
+        SELECTED_API = if v3 { &API3.base } else { &API2 };
+        STATE = Box::into_raw(Box::new(state))
+    }
     let tp = tls::allocate(ptr::null_mut());
     if tp == 0 || call(158, 0x1002, tp, 0) != 0 {
         fatal("cannot install TLS")

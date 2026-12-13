@@ -25,7 +25,11 @@ static int dynamic_lua(char *url)
             "assert(require('game').simulate(100)==101)"))
         return 8;
 #ifdef LDSO_BENCH
+#ifdef LDSO_PERF
+    for (int round = 0; round < 3; ++round) benchmark_lua();
+#else
     benchmark_lua();
+#endif
 #endif
     /* Also check the system SDK layout for a new client of guest-built Lua. */
     if (install_file("liblua.so.5.4", "/usr/lib/liblua.so.5.4") ||

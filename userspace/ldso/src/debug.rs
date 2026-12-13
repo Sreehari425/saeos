@@ -5,6 +5,7 @@ use core::{
     fmt::{self, Write},
 };
 
+pub const VERSIONS: u8 = 64;
 pub const LIBS: u8 = 1;
 pub const FILES: u8 = 2;
 pub const RELOC: u8 = 4;
@@ -47,6 +48,14 @@ pub struct Debug {
     pub failed: Cell<usize>,
     pub startup_ns: u64,
     pub resolver_ns: u64,
+    pub bloom: Cell<usize>,
+    pub candidates: Cell<usize>,
+    pub comparisons: Cell<usize>,
+    pub mismatches: Cell<usize>,
+    pub scopes: usize,
+    pub reused: usize,
+    pub validation_ns: u64,
+    pub resolver_allocs: usize,
 }
 impl Debug {
     pub fn configure(&mut self, list: &str) {
@@ -60,11 +69,12 @@ impl Debug {
                 "reloc" => RELOC,
                 "symbols" => SYMBOLS,
                 "bindings" => BINDINGS,
+                "versions" => VERSIONS,
                 "statistics" => STATISTICS,
                 "all" => u8::MAX,
                 "help" => {
                     emit(format_args!(
-                        "LD_DEBUG categories: libs files reloc symbols bindings statistics all help"
+                        "LD_DEBUG categories: libs files reloc symbols bindings statistics versions all help"
                     ));
                     exit(0)
                 }
@@ -108,7 +118,7 @@ impl Debug {
             .map(|o| o.slots.iter().filter(|s| s.bound.is_none()).count())
             .sum();
         emit(format_args!(
-            "statistics: {phase} loaded={} unloaded={} ordinary={} plt={} eager={} deferred={} published={} repeated={} promoted={} entries={} lookups={} failed={} outstanding={outstanding} startup_ns={} resolver_ns={}",
+            "statistics: {phase} loaded={} unloaded={} ordinary={} plt={} eager={} deferred={} published={} repeated={} promoted={} entries={} lookups={} failed={} outstanding={outstanding} startup_ns={} resolver_ns={} scopes={} reused={} resolver_allocs={} bloom={} candidates={} comparisons={} mismatches={} validation_ns={} allocations={}",
             self.loaded,
             self.unloaded,
             self.ordinary,
@@ -122,7 +132,16 @@ impl Debug {
             self.lookups.get(),
             self.failed.get(),
             self.startup_ns,
-            self.resolver_ns
+            self.resolver_ns,
+            self.scopes,
+            self.reused,
+            self.resolver_allocs,
+            self.bloom.get(),
+            self.candidates.get(),
+            self.comparisons.get(),
+            self.mismatches.get(),
+            self.validation_ns,
+            TOTAL.load(Ordering::Relaxed)
         ));
     }
 }

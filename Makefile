@@ -1174,7 +1174,10 @@ $(LUA_DISTFILE):
 		sha=$$(cut -d' ' -f1 $(C_SDK_SRC)/llvm/lua.sha256); \
 		printf '%s  %s\n' "$$sha" "$$tmp" | sha256sum -c -; mv "$$tmp" "$@"
 
-.PHONY: native-lua-test native-dynamic-lua-test ldso-bench
+.PHONY: native-lua-test native-dynamic-lua-test ldso-bench ldso-perf-test
+ldso-perf-test: initramfs-dev $(LUA_DISTFILE) target/v12/.built
+	+python3 scripts/ldso-perf.py $(MAKE)
+
 ldso-bench: LUA_TEST_FLAGS = -DDYNAMIC_LUA -DLDSO_BENCH
 ldso-bench: export LDSO_BENCH = 1
 ldso-bench: export DYNAMIC_LUA_TEST = 1

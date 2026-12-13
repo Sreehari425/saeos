@@ -101,3 +101,68 @@ mode = 0o755
 source = "../../target/saeos-sdk/tests/lazy-plugin.so"
 target = "/test/lazy-plugin.so"
 mode = 0o755
+
+[[file]]
+source = "../../target/v12/legacy"
+target = "/v12/legacy"
+mode = 0o755
+
+[[file]]
+source = "../../target/v12/ld-saeos-x86_64.so.1"
+target = "/v12/ld.so"
+mode = 0o755
+
+[[file]]
+source = "../../target/v12/libc.so.1"
+target = "/v12/libc.so.1"
+mode = 0o755
+
+[[file]]
+source = "../../target/saeos-sdk/compat/v1.2/libc.so.1"
+target = "/compat/libc.so.1"
+mode = 0o755
+
+[[file]]
+source = "../../target/saeos-sdk/tests/sysv.so"
+target = "/test/sysv.so"
+mode = 0o755
+
+[[file]]
+source = "../../target/saeos-sdk/tests/older.so"
+target = "/bad/libversions.so"
+mode = 0o755
+
+[[file]]
+source = "../../target/saeos-sdk/tests/libversions.so"
+target = "/test/libversions.so"
+mode = 0o755
+
+[[file]]
+source = "../../target/saeos-sdk/tests/bad-version.so"
+target = "/test/bad-version.so"
+mode = 0o755
+
+[[file]]
+source = "../../target/saeos-sdk/tests/ver-client.so"
+target = "/test/ver-client.so"
+mode = 0o755
+
+[[file]]
+source = "../../target/saeos-sdk/tests/copy"
+target = "/test/copy"
+mode = 0o755
+
+[[file]]
+source = "../../target/saeos-sdk/tests/parent.so"
+target = "/test/parent.so"
+mode = 0o755
+
+[[file]]
+source = "../../target/saeos-sdk/tests/strong.so"
+target = "/test/strong.so"
+mode = 0o755
+
+[[file]]
+source = "../../target/saeos-sdk/tests/weak.so"
+target = "/test/weak.so"
+mode = 0o755

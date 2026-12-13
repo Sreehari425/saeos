@@ -144,6 +144,7 @@ static void preload_commands(int stress)
 }
 
 #include "lazy-check.h"
+#include "version-check.h"
 
 static void commands(void)
 {
@@ -174,6 +175,7 @@ int main(int argc, char **argv)
         CHECK(snapshot().shared > 0);
         return 0;
     }
+    version_checks();
     lazy_checks();
     commands();
     preload_commands(argc > 1 && !strcmp(argv[1], "stress"));
@@ -242,6 +244,7 @@ int main(int argc, char **argv)
             CHECK(lazy);
             int (*fresh)(void) = dlsym(lazy, "tick");
             CHECK(fresh && fresh() == 42 && !dlclose(lazy));
+            check_cycle();
             spawn("child");
             if (i == 99) warm = snapshot();
             if (i % 1000 == 999) {

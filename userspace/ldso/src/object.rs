@@ -75,7 +75,30 @@ enum Mode {
     Program,
 }
 
+mod versions;
+pub struct Query<'a> {
+    pub name: &'a str,
+    pub requested: Option<&'a str>,
+    pub version_hash: Option<u32>,
+    pub gnu: u32,
+    pub sysv: u32,
+}
+impl<'a> Query<'a> {
+    pub fn new(name: &'a str, requested: Option<&'a str>) -> Self {
+        Self {
+            name,
+            requested,
+            version_hash: requested.map(|v| saeos_elf::sysv_hash(v.as_bytes())),
+            gnu: saeos_elf::gnu_hash(name.as_bytes()),
+            sysv: saeos_elf::sysv_hash(name.as_bytes()),
+        }
+    }
+}
 pub struct Object {
+    pub meta: versions::Metadata,
+    pub preload: bool,
+    pub cached_scope: Vec<usize>,
+    pub scope_epoch: usize,
     pub id: usize,
     pub path: String,
     pub identity: (usize, usize),
@@ -302,6 +325,10 @@ impl Object {
             headers,
             _mapping: mapping,
             tags: Vec::new(),
+            meta: Default::default(),
+            preload: false,
+            cached_scope: Vec::new(),
+            scope_epoch: 0,
             deps: Vec::new(),
             bindings: Vec::new(),
             slots: Vec::new(),
@@ -321,12 +348,7 @@ impl Object {
         if obj.tag(11) != 24 || obj.tag(10) == 0 || obj.tag(5) == 0 || obj.tag(6) == 0 {
             return Err(BAD.into());
         }
-        if obj
-            .tags
-            .iter()
-            .any(|e| matches!(e[0], 17 | 22 | 36 | 0x6ffffff0))
-            || obj.tag(30) & 4 != 0
-        {
+        if obj.tags.iter().any(|e| matches!(e[0], 17 | 22 | 36)) || obj.tag(30) & 4 != 0 {
             return Err("unsupported dynamic format or text relocation".into());
         }
         if let Some(h) = obj.tls()
@@ -348,6 +370,7 @@ impl Object {
         for (tag, size) in [(25, 27), (26, 28), (32, 33)] {
             obj.table::<usize>(obj.tag(tag), obj.tag(size))?;
         }
+        obj.parse_metadata()?;
         Ok(obj)
     }
     pub fn bind_now(&self) -> bool {
@@ -417,13 +440,16 @@ impl Object {
     }
     pub fn text(&self, offset: usize) -> Result<&str> {
         let bytes = self
-            .table::<u8>(self.tag(5), self.tag(10))?
+            .table::<u8>(self.meta.strings, self.meta.bytes)?
             .get(offset..)
             .ok_or(BAD)?;
         CStr::from_bytes_until_nul(bytes)
             .map_err(|_| BAD)?
             .to_str()
             .map_err(|_| BAD.into())
+    }
+    pub fn dynamic_dependencies(&self) -> impl DoubleEndedIterator<Item = usize> + '_ {
+        self.tags.iter().filter(|e| e[0] == 1).map(|e| e[1])
     }
     pub fn needed(&self) -> Result<Vec<String>> {
         self.tags
@@ -433,56 +459,78 @@ impl Object {
             .collect()
     }
     pub fn symbol(&self, index: usize) -> Result<Symbol> {
-        self.item(self.tag(6), index)
+        if index >= self.meta.count {
+            return Err(BAD.into());
+        }
+        self.item(self.meta.symbols, index)
     }
-    pub fn find(&self, name: &str) -> Result<Option<Symbol>> {
-        let gnu = self.tag(0x6ffffef5);
-        let hash = self.tag(4);
-        let (mut index, chains, offset, needle) = if gnu != 0 {
-            let [count, first, words, _] = self.item::<[u32; 4]>(gnu, 0)?;
-            if count == 0 {
-                return Err(BAD.into());
+    pub fn find(
+        &self,
+        q: &Query,
+        relocation: bool,
+        debug: &debug::Debug,
+    ) -> Result<Option<Symbol>> {
+        let h = &self.meta.hash;
+        if h.gnu {
+            let word = self.item::<usize>(h.bloom, ((q.gnu / 64) & (h.words - 1)) as usize)?;
+            let mask = (1usize << (q.gnu % 64)) | (1usize << ((q.gnu >> h.shift) % 64));
+            if word & mask != mask {
+                debug.bloom.set(debug.bloom.get() + 1);
+                return Ok(None);
             }
-            let buckets = gnu.checked_add(16 + words as usize * 8).ok_or(BAD)?;
-            let needle = saeos_elf::gnu_hash(name.as_bytes());
-            let index = self.item::<u32>(buckets, (needle % count) as usize)?;
-            (index, buckets + count as usize * 4, first, needle)
-        } else if hash != 0 {
-            let [count, _] = self.item::<[u32; 2]>(hash, 0)?;
-            if count == 0 {
-                return Err(BAD.into());
-            }
-            let bucket = saeos_elf::sysv_hash(name.as_bytes()) % count;
-            (
-                self.item::<u32>(hash, 2 + bucket as usize)?,
-                hash + 8 + count as usize * 4,
-                0,
-                0,
-            )
-        } else {
-            return Err("missing symbol hash".into());
-        };
-        for _ in 0..65536 {
+        }
+        let hash = if h.gnu { q.gnu } else { q.sysv };
+        let mut index = self.item::<u32>(h.buckets, (hash % h.count) as usize)?;
+        for _ in 0..self.meta.count {
             if index == 0 {
                 return Ok(None);
             }
-            let chain = self.item::<u32>(chains, index.checked_sub(offset).ok_or(BAD)? as usize)?;
-            if gnu == 0 || chain | 1 == needle | 1 {
+            if index as usize >= self.meta.count {
+                return Err(BAD.into());
+            }
+            let chain =
+                self.item::<u32>(h.chains, index.checked_sub(h.first).ok_or(BAD)? as usize)?;
+            debug.candidates.set(debug.candidates.get() + 1);
+            if !h.gnu || chain | 1 == hash | 1 {
                 let sym = self.symbol(index as usize)?;
                 if sym.section != 0
                     && sym.info >> 4 != 0
                     && matches!(sym.other & 3, 0 | 3)
-                    && self.text(sym.name as usize)? == name
+                    && self.text(sym.name as usize)? == q.name
                 {
-                    return Ok(Some(sym));
+                    let (raw, offered, hash) = self.version(index as usize)?;
+                    debug.comparisons.set(debug.comparisons.get() + 1);
+                    if (hash.is_none() || q.version_hash.is_none() || hash == q.version_hash)
+                        && saeos_elf::version::matches(
+                            raw,
+                            q.requested,
+                            offered,
+                            relocation && self.preload,
+                        )
+                    {
+                        if q.requested.is_some() {
+                            debug.log(
+                                debug::VERSIONS,
+                                format_args!(
+                                    "versions: {} requested={} selected={} in {}",
+                                    q.name,
+                                    q.requested.unwrap_or(""),
+                                    offered.unwrap_or("unversioned"),
+                                    self.path
+                                ),
+                            );
+                        }
+                        return Ok(Some(sym));
+                    }
+                    debug.mismatches.set(debug.mismatches.get() + 1);
                 }
             }
-            if gnu == 0 {
+            if !h.gnu {
                 index = chain
             } else if chain & 1 != 0 {
                 return Ok(None);
             } else {
-                index = index.checked_add(1).ok_or(BAD)?
+                index += 1
             }
         }
         Err(BAD.into())

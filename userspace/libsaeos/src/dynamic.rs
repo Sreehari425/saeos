@@ -22,7 +22,10 @@ unsafe extern "C" fn __saeos_dynamic_start(
     table: *mut Runtime,
 ) -> ! {
     API.store(table, Ordering::Release);
-    if api().version != saeos_elf::RUNTIME_VERSION {
+    if !matches!(
+        api().version,
+        saeos_elf::RUNTIME_VERSION | saeos_elf::RUNTIME_V2
+    ) {
         crate::raw::exit_now(127)
     }
     let info = unsafe { crate::start::init(stack) };
@@ -87,6 +90,33 @@ extern "C" fn symbol_from(handle: usize, symbol: *const u8, caller: usize) -> us
         unsafe { PENDING = true }
     }
     value
+}
+#[unsafe(no_mangle)]
+#[unsafe(naked)]
+extern "C" fn dlvsym(_handle: usize, _symbol: *const u8, _version: *const u8) -> usize {
+    core::arch::naked_asm!("mov rcx, [rsp]", "jmp {}",sym versioned_from);
+}
+extern "C" fn versioned_from(
+    handle: usize,
+    name: *const u8,
+    version: *const u8,
+    caller: usize,
+) -> usize {
+    if api().version != saeos_elf::RUNTIME_VERSION {
+        let msg = b"dlvsym requires loader ABI 3\0";
+        unsafe {
+            ptr::copy_nonoverlapping(msg.as_ptr(), error_buffer(), msg.len());
+            PENDING = true;
+        }
+        return 0;
+    }
+    // Only v3 startup supplies a table larger than the original Runtime prefix.
+    let table = unsafe { &*API.load(Ordering::Acquire).cast::<saeos_elf::RuntimeV3>() };
+    let result = (table.versioned_symbol)(handle, name, version, caller, error_buffer());
+    if result == 0 {
+        unsafe { PENDING = true }
+    }
+    result
 }
 #[unsafe(no_mangle)]
 extern "C" fn dlclose(handle: usize) -> i32 {

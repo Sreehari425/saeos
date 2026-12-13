@@ -22,6 +22,7 @@ pub struct State {
     // Promotion order can differ from mapping order.
     globals: Vec<usize>,
     local_roots: Vec<usize>,
+    scope_epoch: usize,
     pub generation: usize,
     pub static_size: usize,
     pub align: usize,
@@ -30,6 +31,7 @@ impl State {
     pub fn new() -> Self {
         Self {
             generation: 1,
+            scope_epoch: 1,
             align: 16,
             ..Default::default()
         }
@@ -142,6 +144,7 @@ impl State {
             let path = name.replace("${ORIGIN}", origin).replace("$ORIGIN", origin);
             match self.try_resolve(&path, 1)? {
                 Some(id) => {
+                    self.get_mut(id).preload = true;
                     let deps = &mut self.objects[0].deps;
                     if !deps.contains(&id) {
                         deps.push(id);
@@ -156,7 +159,77 @@ impl State {
         }
         self.dependencies(0)
     }
-    pub fn inspect(&mut self, path: String) -> Result<()> {
+    fn validate_versions(&mut self, first: usize, list: bool) -> Result<()> {
+        let start = self.debug.time();
+        if list {
+            output(1, "Version requirements:\n");
+        }
+        for o in &self.objects[first..] {
+            for node in &o.meta.nodes {
+                let Some(file) = node.file else { continue };
+                let file = o.text(file as usize)?;
+                let version = o.text(node.name as usize)?;
+                // Startup preloads precede the main object's real DT_NEEDED edges.
+                let mut deps = o.deps.iter().rev();
+                let mut provider = None;
+                for tag in o.dynamic_dependencies().rev() {
+                    let id = *deps.next().ok_or("missing dependency edge")?;
+                    if o.text(tag)? == file {
+                        provider = Some(self.get(id));
+                        break;
+                    }
+                }
+                let dep = provider.ok_or("version requirement without DT_NEEDED")?;
+                self.debug.log(
+                    debug::VERSIONS,
+                    format_args!("versions: checking {version} in {}", dep.path),
+                );
+                let found = dep.meta.nodes.iter().any(|v| {
+                    v.file.is_none()
+                        && v.index > 1
+                        && v.hash == node.hash
+                        && dep.text(v.name as usize) == Ok(version)
+                });
+                if list {
+                    output(
+                        1,
+                        &format!(
+                            "  {} -> {}: {version} => {}\n",
+                            o.path,
+                            dep.path,
+                            if found { "found" } else { "missing" }
+                        ),
+                    )
+                }
+                if !found && !node.weak {
+                    return Err(format!(
+                        "{}: version '{version}' not found, required by {}",
+                        dep.path, o.path
+                    ));
+                }
+            }
+        }
+        if list {
+            output(1, "Version definitions:\n");
+            for o in &self.objects {
+                for node in &o.meta.nodes {
+                    if node.file.is_none() && node.index > 1 {
+                        output(
+                            1,
+                            &format!("  {}: {}\n", o.path, o.text(node.name as usize)?),
+                        )
+                    }
+                }
+            }
+        }
+        self.debug.validation_ns += self.debug.time().saturating_sub(start);
+        self.debug.log(
+            debug::VERSIONS,
+            format_args!("versions: all requirements satisfied"),
+        );
+        Ok(())
+    }
+    pub fn inspect(&mut self, path: String, list: bool) -> Result<()> {
         self.discover(Object::inspect(path)?)?;
         for o in &self.objects[1..] {
             let name = if o.tag(14) != 0 {
@@ -166,7 +239,7 @@ impl State {
             };
             output(1, &format!("{name} => {}\n", o.path))
         }
-        Ok(())
+        self.validate_versions(0, list)
     }
     pub fn start(&mut self, main: Object) -> Result<()> {
         self.discover(main)?;
@@ -194,6 +267,7 @@ impl State {
             .and_then(|_| self.link(first, root, flags & 2 != 0))
         {
             self.objects.truncate(first);
+            self.scope_epoch += 1;
             return Err(e);
         }
         if flags & 256 != 0 {
@@ -206,6 +280,7 @@ impl State {
         } else if !self.globals.contains(&root) && !self.local_roots.contains(&root) {
             self.local_roots.push(root);
         }
+        self.scope_epoch += 1;
         self.get_mut(root).refs += 1;
         Ok(root)
     }
@@ -236,7 +311,15 @@ impl State {
         ldso::next_scope(&self.globals, &self.local_scope(caller), caller)
             .ok_or_else(|| "invalid local scope".into())
     }
-    fn find(&self, scope: &[usize], name: &str, skip: usize) -> Result<Option<(usize, Symbol)>> {
+    fn find(
+        &self,
+        scope: &[usize],
+        name: &str,
+        skip: usize,
+        version: Option<&str>,
+        relocation: bool,
+    ) -> Result<Option<(usize, Symbol)>> {
+        let q = object::Query::new(name, version);
         self.debug.lookups.set(self.debug.lookups.get() + 1);
         for &id in scope {
             if id == skip {
@@ -245,7 +328,7 @@ impl State {
             let obj = self.get(id);
             self.debug
                 .log(SYMBOLS, format_args!("symbols: {name} in {}", obj.path));
-            if let Some(s) = obj.find(name)? {
+            if let Some(s) = obj.find(&q, relocation, &self.debug)? {
                 if s.info & 15 == 10 {
                     return Err("IFUNC unsupported".into());
                 }
@@ -262,19 +345,30 @@ impl State {
             self.get(id).base.wrapping_add(s.value)
         }
     }
-    pub fn lookup(&self, handle: usize, name: &str, caller: usize) -> Result<(usize, usize)> {
-        let ids = if handle == usize::MAX {
-            self.next_scope(caller)?
+    pub fn lookup(
+        &self,
+        handle: usize,
+        name: &str,
+        caller: usize,
+        version: Option<&str>,
+    ) -> Result<(usize, usize)> {
+        use alloc::borrow::Cow;
+        let ids: Cow<'_, [usize]> = if handle == usize::MAX {
+            Cow::Owned(self.next_scope(caller)?)
         } else if handle <= 1 {
-            self.globals.clone()
+            Cow::Borrowed(&self.globals)
         } else if self.objects.iter().any(|o| o.id == handle && o.refs > 0) {
-            self.scope(handle)
+            Cow::Owned(self.scope(handle))
         } else {
             return Err("invalid handle".into());
         };
-        let (id, s) = self
-            .find(&ids, name, 0)?
-            .ok_or_else(|| format!("undefined symbol {name}"))?;
+        let (id, s) = self.find(&ids, name, 0, version, false)?.ok_or_else(|| {
+            format!(
+                "undefined symbol {name}{}{}",
+                if version.is_some() { "@" } else { "" },
+                version.unwrap_or("")
+            )
+        })?;
         Ok((if s.info & 15 == 6 { id } else { 0 }, self.value(id, s)))
     }
     fn relocation(&self, id: usize, r: Rela, scope: &[usize]) -> Result<(usize, usize)> {
@@ -284,7 +378,7 @@ impl State {
             return Ok((0, 0));
         }
         let target = obj.base.checked_add(r.offset).ok_or("bad relocation")?;
-        if !obj.contains(target, 8, 2) {
+        if kind != 5 && !obj.contains(target, 8, 2) {
             return Err("relocation outside writable data".into());
         }
         let index = r.info >> 32;
@@ -296,7 +390,13 @@ impl State {
             let resolved = if sym.section != 0 && (sym.other & 3 != 0 || sym.info >> 4 == 0) {
                 Some((id, sym))
             } else {
-                self.find(scope, name, if kind == 5 { id } else { 0 })?
+                self.find(
+                    scope,
+                    name,
+                    if kind == 5 { id } else { 0 },
+                    obj.version(index)?.1,
+                    true,
+                )?
             };
             if let Some((provider, def)) = resolved {
                 owner = provider;
@@ -344,12 +444,15 @@ impl State {
             .symbol(r.info >> 32)
             .and_then(|s| obj.text(s.name as usize))
         {
+            let ver = obj.version(r.info >> 32).ok().and_then(|v| v.1);
             self.debug.log(
                 BINDINGS,
                 format_args!(
-                    "bindings: {} -> {}: {name} mode={mode}",
+                    "bindings: {} -> {}: {name}{}{} mode={mode}",
                     obj.path,
-                    self.get(owner).path
+                    self.get(owner).path,
+                    if ver.is_some() { "@" } else { "" },
+                    ver.unwrap_or("")
                 ),
             );
         }
@@ -421,13 +524,30 @@ impl State {
         if let Some(addr) = slot.bound {
             return Ok(addr);
         }
-        let (owner, value) = self.relocation(id, slot.rela, &self.binding_scope(id))?;
+        let before = TOTAL.load(Ordering::Relaxed);
+        let scope = if self.globals.contains(&id) {
+            &self.globals
+        } else {
+            if obj.scope_epoch != self.scope_epoch {
+                let ids = self.binding_scope(id).into_owned();
+                let epoch = self.scope_epoch;
+                let obj = self.get_mut(id);
+                obj.cached_scope = ids;
+                obj.scope_epoch = epoch;
+                self.debug.scopes += 1;
+            } else {
+                self.debug.reused += 1;
+            }
+            &self.get(id).cached_scope
+        };
+        let (owner, value) = self.relocation(id, slot.rela, scope)?;
         let mode = if self.policy.no_cache {
             Binding::Repeated
         } else {
             Binding::FirstCall
         };
         self.publish(id, index, owner, value, mode);
+        self.debug.resolver_allocs += TOTAL.load(Ordering::Relaxed) - before;
         Ok(value)
     }
 
@@ -455,6 +575,7 @@ impl State {
     }
 
     fn link(&mut self, first: usize, root: usize, now: bool) -> Result<()> {
+        self.validate_versions(first, false)?;
         let mut scope = self.globals.clone();
         if first != 0 {
             scope.extend(self.scope(root))
@@ -586,6 +707,7 @@ impl State {
         Some((id, obj.callbacks(false)))
     }
     pub fn sweep(&mut self) {
+        self.scope_epoch += 1;
         let live = self.live();
         self.objects.retain(|o| {
             if live.contains(&o.id) {
