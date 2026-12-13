@@ -1,0 +1,3 @@
+# Static filesystem table mounted by /sbin/init and `mount -a`.
+# <device>   <mountpoint>  <type>  <options>         <dump> <pass>
+/dev/vda1    /mnt/virtio   ext2    defaults,nofail   0      2

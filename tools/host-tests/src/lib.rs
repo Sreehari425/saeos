@@ -216,6 +216,9 @@ mod usb_keyboard_tests;
 #[cfg(test)]
 #[path = "../../../userspace/libsaeos/src/c_types.rs"]
 mod user_c_types;
+#[cfg(test)]
+#[path = "../../../userspace/libsaeos/src/fstab.rs"]
+mod user_fstab;
 
 #[cfg(feature = "crypto-user-api")]
 #[path = "../../../kernel/src/crypto/mod.rs"]

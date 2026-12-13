@@ -31,6 +31,14 @@ AC97_DEVICES = -device AC97$(COMMA)audiodev=snd
 HDA_DEVICES = -device intel-hda -device hda-output$(COMMA)audiodev=snd
 SOUND_DEVICES = $(if $(filter hda,$(SOUND_CARD)),$(HDA_DEVICES),$(AC97_DEVICES))
 SOUND_ARGS = $(if $(SOUND),-audiodev $(SOUND)$(COMMA)id=snd $(SOUND_DEVICES))
+# Persistent VirtIO disk image auto-created on first `make run*` and mounted at
+# /mnt/virtio via /etc/fstab. Override path/size (`DISK=foo.img DISK_SIZE=8G`)
+# or disable (`DISK=` or `DISK=none`). Run `make mkdisk` to recreate it fresh.
+DISK ?= target/disk.img
+DISK_SIZE ?= 4G
+DISK_ENABLED = $(if $(filter-out none false,$(DISK)),$(DISK),)
+DISK_ARGS = $(if $(DISK_ENABLED),-drive file=$(DISK_ENABLED)$(COMMA)format=raw$(COMMA)if=none$(COMMA)id=d0 -device virtio-blk-pci$(COMMA)drive=d0$(COMMA)disable-legacy=on)
+DISK_DEP = $(if $(DISK_ENABLED),ensure-disk,)
 FEATURES = $(shell if [ -f .config ]; then cargo run --quiet -p ratconf -- features 2>/dev/null; fi)
 FEATURE_ARGS = $(if $(FEATURES),--features $(FEATURES),)
 
@@ -72,7 +80,7 @@ BIOS_TEST_IMAGE := ./scripts/runner-bios-x86_64.sh target/$(BIOS_TARGET)/debug/$
 UEFI_TEST_IMAGE := ./scripts/runner-uefi-x86_64.sh target/$(UEFI_TARGET)/debug/$(KERNEL).efi $(ACCEL_ARGS)
 
 .PHONY: check-std-lock userspace initramfs initramfs-test all bios uefi asm asm-bios asm-uefi run run-uefi run-debug run-uefi-debug debug debug-uefi gdb gdb-uefi symbolize check menuconfig defconfig tinyconfig olddefconfig savedefconfig
-.PHONY: net-test net-peer-test tcp-test prep-sshd run-sshd ssh-dev-image ssh-test rng-test storage-test storage-bench usb-keyboard-test usb-keyboard-iso
+.PHONY: net-test net-peer-test tcp-test prep-sshd run-sshd ssh-dev-image ssh-test rng-test storage-test storage-bench mkdisk ensure-disk usb-keyboard-test usb-keyboard-iso
 .PHONY: netboot netboot-serve netboot-test
 .PHONY: fb-multi-test modeset-test gpu-modeset-test virtio-gpu-virgl-test
 .PHONY: dev-gpu dev-gpu-bios
@@ -140,43 +148,43 @@ asm-uefi: olddefconfig
 		-- \
 		--emit=asm
 
-run: olddefconfig
-	CMDLINE='$(CMDLINE)' nix run path:.#bios -- -m $(RUN_MEM) $(ACCEL_ARGS) $(QEMU_ARGS) $(SOUND_ARGS)
+run: olddefconfig $(DISK_DEP)
+	CMDLINE='$(CMDLINE)' nix run path:.#bios -- -m $(RUN_MEM) $(ACCEL_ARGS) $(QEMU_ARGS) $(SOUND_ARGS) $(DISK_ARGS)
 
-run-uefi: olddefconfig
-	CMDLINE='$(CMDLINE)' nix run path:.#uefi -- -m $(RUN_MEM) $(ACCEL_ARGS) $(QEMU_ARGS) $(SOUND_ARGS)
+run-uefi: olddefconfig $(DISK_DEP)
+	CMDLINE='$(CMDLINE)' nix run path:.#uefi -- -m $(RUN_MEM) $(ACCEL_ARGS) $(QEMU_ARGS) $(SOUND_ARGS) $(DISK_ARGS)
 
-run-debug: olddefconfig $(DEBUG_INITRAMFS)
+run-debug: olddefconfig $(DEBUG_INITRAMFS) $(DISK_DEP)
 	cargo build -p $(KERNEL) --target $(BIOS_TARGET) $(FEATURE_ARGS)
-	$(DEBUG_BOOT_ENV) $(DEBUG_RUNNER) ./scripts/runner-bios-x86_64.sh target/$(BIOS_TARGET)/debug/$(KERNEL) -m $(RUN_MEM) $(ACCEL_ARGS) $(DEBUG_CPU) $(QEMU_ARGS) $(SOUND_ARGS)
+	$(DEBUG_BOOT_ENV) $(DEBUG_RUNNER) ./scripts/runner-bios-x86_64.sh target/$(BIOS_TARGET)/debug/$(KERNEL) -m $(RUN_MEM) $(ACCEL_ARGS) $(DEBUG_CPU) $(QEMU_ARGS) $(SOUND_ARGS) $(DISK_ARGS)
 
-run-uefi-debug: olddefconfig $(DEBUG_INITRAMFS)
+run-uefi-debug: olddefconfig $(DEBUG_INITRAMFS) $(DISK_DEP)
 	cargo build -p $(KERNEL) --target $(UEFI_TARGET) $(FEATURE_ARGS)
-	$(DEBUG_BOOT_ENV) $(DEBUG_RUNNER) ./scripts/runner-uefi-x86_64.sh target/$(UEFI_TARGET)/debug/$(KERNEL).efi -m $(RUN_MEM) $(ACCEL_ARGS) $(DEBUG_CPU) $(QEMU_ARGS) $(SOUND_ARGS)
+	$(DEBUG_BOOT_ENV) $(DEBUG_RUNNER) ./scripts/runner-uefi-x86_64.sh target/$(UEFI_TARGET)/debug/$(KERNEL).efi -m $(RUN_MEM) $(ACCEL_ARGS) $(DEBUG_CPU) $(QEMU_ARGS) $(SOUND_ARGS) $(DISK_ARGS)
 
 # Start a shared root shell so every framebuffer can be opened immediately.
 GPU_DISPLAY ?= sdl,gl=core
 GPU_DEV_FEATURES := virtio-gpu-virgl,bochs-vbe,procfs,serial,keyboard
 GPU_DEV_BOOT_ENV = INITRAMFS=$(INITRAMFS_IMAGE) CMDLINE='saeos.tty=shared init=/bin/sh $(CMDLINE)'
-GPU_DEV_ARGS = -m $(RUN_MEM) $(ACCEL_ARGS) -display '$(GPU_DISPLAY)' $(VIRGL_GPU) $(QEMU_ARGS) $(SOUND_ARGS)
+GPU_DEV_ARGS = -m $(RUN_MEM) $(ACCEL_ARGS) -display '$(GPU_DISPLAY)' $(VIRGL_GPU) $(QEMU_ARGS) $(SOUND_ARGS) $(DISK_ARGS)
 
-dev-gpu: olddefconfig initramfs
+dev-gpu: olddefconfig initramfs $(DISK_DEP)
 	cargo build -p $(KERNEL) --target $(UEFI_TARGET) $(FEATURE_ARGS) --features $(GPU_DEV_FEATURES),framebuffer
 	$(GPU_DEV_BOOT_ENV) ./scripts/runner-uefi-x86_64.sh target/$(UEFI_TARGET)/debug/$(KERNEL).efi $(GPU_DEV_ARGS)
 
-dev-gpu-bios: olddefconfig initramfs
+dev-gpu-bios: olddefconfig initramfs $(DISK_DEP)
 	cargo build -p $(KERNEL) --target $(BIOS_TARGET) $(FEATURE_ARGS) --features $(GPU_DEV_FEATURES),vga-text
 	$(GPU_DEV_BOOT_ENV) ./scripts/runner-bios-x86_64.sh target/$(BIOS_TARGET)/debug/$(KERNEL) $(GPU_DEV_ARGS)
 
 # Start QEMU halted with a GDB stub on :1234, then attach with `make gdb`
 # (or `make gdb-uefi`) from a second terminal.
-debug: olddefconfig initramfs
+debug: olddefconfig initramfs $(DISK_DEP)
 	cargo build -p $(KERNEL) --target $(BIOS_TARGET) $(FEATURE_ARGS)
-	$(BOOT_ENV) ./scripts/runner-bios-x86_64.sh target/$(BIOS_TARGET)/debug/$(KERNEL) -s -S -no-shutdown -m $(RUN_MEM) $(ACCEL_ARGS) $(QEMU_ARGS)
+	$(BOOT_ENV) ./scripts/runner-bios-x86_64.sh target/$(BIOS_TARGET)/debug/$(KERNEL) -s -S -no-shutdown -m $(RUN_MEM) $(ACCEL_ARGS) $(DISK_ARGS) $(QEMU_ARGS)
 
-debug-uefi: olddefconfig initramfs
+debug-uefi: olddefconfig initramfs $(DISK_DEP)
 	cargo build -p $(KERNEL) --target $(UEFI_TARGET) $(FEATURE_ARGS)
-	$(BOOT_ENV) ./scripts/runner-uefi-x86_64.sh target/$(UEFI_TARGET)/debug/$(KERNEL).efi -s -S -no-shutdown -m $(RUN_MEM) $(ACCEL_ARGS) $(QEMU_ARGS)
+	$(BOOT_ENV) ./scripts/runner-uefi-x86_64.sh target/$(UEFI_TARGET)/debug/$(KERNEL).efi -s -S -no-shutdown -m $(RUN_MEM) $(ACCEL_ARGS) $(DISK_ARGS) $(QEMU_ARGS)
 
 gdb:
 	gdb -x scripts/gdbinit target/$(BIOS_TARGET)/debug/$(KERNEL)
@@ -474,6 +482,15 @@ storage-bench: initramfs-test
 	INITRAMFS=$(INITRAMFS_TEST_IMAGE) CMDLINE='init=/test/bin/usertest -- storage-bench /dev/vda' QEMU_TEST_TIMEOUT=120 QEMU_TEST_EXPECT='usertest: storage-bench PASS' ./scripts/run-qemu-test.sh $(BIOS_TEST_IMAGE) -m 2G -smp 4 -nic none -drive file=target/storage-bench.img,format=raw,if=none,id=d0 -device virtio-blk-pci,drive=d0,disable-legacy=on
 	e2fsck -f -n target/storage-bench.img
 	rm -f target/storage-bench.img
+
+# Create a GPT-partitioned 4 KiB EXT2 playground disk (`DISK=target/disk.img`, mounted on /mnt/virtio via /etc/fstab).
+ensure-disk:
+	@if [ -n "$(DISK_ENABLED)" ] && [ ! -f "$(DISK_ENABLED)" ]; then \
+		$(MAKE) mkdisk DISK='$(DISK_ENABLED)' DISK_SIZE='$(DISK_SIZE)'; \
+	fi
+
+mkdisk:
+	python3 -c 'import struct, zlib, subprocess, os; img = "$(or $(DISK_ENABLED),target/disk.img)"; size_str = "$(DISK_SIZE)"; mult = {"K":1024,"M":1024**2,"G":1024**3}; n = int(size_str[:-1])*mult[size_str[-1].upper()] if size_str[-1].upper() in mult else int(size_str); total_lba = n // 512; first_lba = 2048; last_lba = total_lba - 2049; os.makedirs(os.path.dirname(img) or ".", exist_ok=True); open(img, "wb").truncate(total_lba * 512); entries = bytearray(128*128); entries[0:16] = bytes([0xAF,0x3D,0xC6,0x0F,0x83,0x84,0x72,0x47,0x8E,0x79,0x3D,0x69,0xD8,0x47,0x7D,0xE4]); entries[16] = 1; struct.pack_into("<QQ", entries, 32, first_lba, last_lba); ecrc = zlib.crc32(entries) & 0xffffffff; hdr = bytearray(512); hdr[0:8] = b"EFI PART"; struct.pack_into("<II", hdr, 8, 0x00010000, 92); struct.pack_into("<QQQQ", hdr, 24, 1, total_lba - 1, 34, total_lba - 34); struct.pack_into("<QIII", hdr, 72, 2, 128, 128, ecrc); hcrc = zlib.crc32(hdr[:92]) & 0xffffffff; struct.pack_into("<I", hdr, 16, hcrc); f = open(img, "r+b"); f.seek(512); f.write(hdr); f.seek(1024); f.write(entries); f.close(); subprocess.run(["mkfs.ext2", "-F", "-b", "4096", "-E", f"offset={first_lba*512}", "-q", img, str((last_lba - first_lba + 1)//8)], check=True); print(f"Created GPT EXT2 disk: {img} ({size_str})")'
 
 # Sound: usertest plays tones on each sound card while QEMU records what
 # the card outputs; check-wav.py then requires each tone, in order, at its
@@ -911,15 +928,15 @@ DEV_RNG ?= -object rng-random,id=devrng,filename=/dev/urandom -device virtio-rng
 DEV_KERNEL_PROFILE ?= dev-kernel
 DEV_KERNEL_DIR = $(if $(filter dev,$(DEV_KERNEL_PROFILE)),debug,$(DEV_KERNEL_PROFILE))
 
-run-dev: olddefconfig initramfs-dev
-	cargo build -p $(KERNEL) --profile $(DEV_KERNEL_PROFILE) --target $(BIOS_TARGET) $(FEATURE_ARGS) --features e1000,rtc,virtio-rng
+run-dev: olddefconfig initramfs-dev $(DISK_DEP)
+	cargo build -p $(KERNEL) --profile $(DEV_KERNEL_PROFILE) --target $(BIOS_TARGET) $(FEATURE_ARGS) --features e1000,rtc,virtio-rng,virtio-blk
 	INITRAMFS=$(DEV_INITRAMFS_IMAGE) CMDLINE='$(CMDLINE)' ./scripts/runner-bios-x86_64.sh \
-		target/$(BIOS_TARGET)/$(DEV_KERNEL_DIR)/$(KERNEL) -m $(DEV_RUN_MEM) $(ACCEL_ARGS) $(DEV_NET) $(DEV_RNG) $(QEMU_ARGS)
+		target/$(BIOS_TARGET)/$(DEV_KERNEL_DIR)/$(KERNEL) -m $(DEV_RUN_MEM) $(ACCEL_ARGS) $(DEV_NET) $(DEV_RNG) $(DISK_ARGS) $(QEMU_ARGS)
 
-run-dev-uefi: olddefconfig initramfs-dev
-	cargo build -p $(KERNEL) --profile $(DEV_KERNEL_PROFILE) --target $(UEFI_TARGET) $(FEATURE_ARGS) --features e1000,rtc,virtio-rng
+run-dev-uefi: olddefconfig initramfs-dev $(DISK_DEP)
+	cargo build -p $(KERNEL) --profile $(DEV_KERNEL_PROFILE) --target $(UEFI_TARGET) $(FEATURE_ARGS) --features e1000,rtc,virtio-rng,virtio-blk
 	INITRAMFS=$(DEV_INITRAMFS_IMAGE) CMDLINE='$(CMDLINE)' ./scripts/runner-uefi-x86_64.sh \
-		target/$(UEFI_TARGET)/$(DEV_KERNEL_DIR)/$(KERNEL).efi -m $(DEV_RUN_MEM) $(ACCEL_ARGS) $(DEV_NET) $(DEV_RNG) $(QEMU_ARGS)
+		target/$(UEFI_TARGET)/$(DEV_KERNEL_DIR)/$(KERNEL).efi -m $(DEV_RUN_MEM) $(ACCEL_ARGS) $(DEV_NET) $(DEV_RNG) $(DISK_ARGS) $(QEMU_ARGS)
 
 # Keep the developer image intact. Append a small benchmark archive to a copy.
 PROCESS_BENCH_INITRAMFS ?= $(DEV_INITRAMFS_IMAGE)
@@ -1150,13 +1167,13 @@ initramfs-openssl: userspace openssl-userspace openssl-ca
 
 OPENSSL_NET ?= -nic user,model=e1000
 
-run-openssl: olddefconfig initramfs-openssl
-	cargo build -p $(KERNEL) --target $(BIOS_TARGET) $(FEATURE_ARGS) --features e1000,rtc
-	INITRAMFS=target/initramfs-openssl.cpio CMDLINE='$(CMDLINE)' ./scripts/runner-bios-x86_64.sh target/$(BIOS_TARGET)/debug/$(KERNEL) -m $(RUN_MEM) $(ACCEL_ARGS) $(OPENSSL_NET) $(QEMU_ARGS)
+run-openssl: olddefconfig initramfs-openssl $(DISK_DEP)
+	cargo build -p $(KERNEL) --target $(BIOS_TARGET) $(FEATURE_ARGS) --features e1000,rtc,virtio-blk
+	INITRAMFS=target/initramfs-openssl.cpio CMDLINE='$(CMDLINE)' ./scripts/runner-bios-x86_64.sh target/$(BIOS_TARGET)/debug/$(KERNEL) -m $(RUN_MEM) $(ACCEL_ARGS) $(OPENSSL_NET) $(DISK_ARGS) $(QEMU_ARGS)
 
-run-openssl-uefi: olddefconfig initramfs-openssl
-	cargo build -p $(KERNEL) --target $(UEFI_TARGET) $(FEATURE_ARGS) --features e1000,rtc
-	INITRAMFS=target/initramfs-openssl.cpio CMDLINE='$(CMDLINE)' ./scripts/runner-uefi-x86_64.sh target/$(UEFI_TARGET)/debug/$(KERNEL).efi -m $(RUN_MEM) $(ACCEL_ARGS) $(OPENSSL_NET) $(QEMU_ARGS)
+run-openssl-uefi: olddefconfig initramfs-openssl $(DISK_DEP)
+	cargo build -p $(KERNEL) --target $(UEFI_TARGET) $(FEATURE_ARGS) --features e1000,rtc,virtio-blk
+	INITRAMFS=target/initramfs-openssl.cpio CMDLINE='$(CMDLINE)' ./scripts/runner-uefi-x86_64.sh target/$(UEFI_TARGET)/debug/$(KERNEL).efi -m $(RUN_MEM) $(ACCEL_ARGS) $(OPENSSL_NET) $(DISK_ARGS) $(QEMU_ARGS)
 
 openssl-test: initramfs-openssl openssl-test-bin
 	cargo build -p $(KERNEL) --target $(BIOS_TARGET) --features $(BIOS_TEST_FEATURES),rtc,user-test,e1000

@@ -216,12 +216,17 @@ const CLASSES: &[(&[u8], extern "C" fn(wint_t) -> c_int)] = &[
 #[c_api(header = "wctype.h")]
 pub unsafe extern "C" fn wctype(name: *const core::ffi::c_char) -> wctype_t {
     let name = unsafe { crate::c::c_bytes(name) };
-    CLASSES.iter().position(|&(symbol, _)| symbol == name).map_or(0, |i| i as u32 + 1)
+    CLASSES
+        .iter()
+        .position(|&(symbol, _)| symbol == name)
+        .map_or(0, |i| i as u32 + 1)
 }
 
 #[c_api(header = "wctype.h")]
 pub extern "C" fn iswctype(ch: wint_t, class: wctype_t) -> c_int {
-    CLASSES.get(class.wrapping_sub(1) as usize).map_or(0, |&(_, test)| test(ch))
+    CLASSES
+        .get(class.wrapping_sub(1) as usize)
+        .map_or(0, |&(_, test)| test(ch))
 }
 
 use crate::errno::{Errno, set_errno};
@@ -241,7 +246,11 @@ pub unsafe extern "C" fn mbsinit(state: *const MbState) -> c_int {
 
 #[c_api(header = "wchar.h")]
 pub extern "C" fn btowc(byte: c_int) -> wint_t {
-    if (0..=127).contains(&byte) { byte as wint_t } else { wint_t::MAX }
+    if (0..=127).contains(&byte) {
+        byte as wint_t
+    } else {
+        wint_t::MAX
+    }
 }
 
 #[c_api(header = "wchar.h")]
@@ -311,19 +320,29 @@ where
     S: Copy,
 {
     let start = unsafe { input.read() };
-    let limit = if output.is_null() { available } else { available.min(capacity) };
+    let limit = if output.is_null() {
+        available
+    } else {
+        available.min(capacity)
+    };
     for i in 0..limit {
         let source = unsafe { start.add(i) };
         let Some((ch, done)) = convert(unsafe { source.read() }) else {
             set_errno(Errno::EILSEQ);
-            if !output.is_null() { unsafe { input.write(source) }; }
+            if !output.is_null() {
+                unsafe { input.write(source) };
+            }
             return usize::MAX;
         };
         if !output.is_null() {
             unsafe { output.add(i).write(ch) };
-            if done { unsafe { input.write(ptr::null()) }; }
+            if done {
+                unsafe { input.write(ptr::null()) };
+            }
         }
-        if done { return i; }
+        if done {
+            return i;
+        }
     }
     if !output.is_null() {
         unsafe { input.write(start.add(limit)) };
@@ -341,7 +360,9 @@ pub unsafe extern "C" fn mbsnrtowcs(
 ) -> usize {
     unsafe {
         convert(output, input, available, capacity, |byte| {
-            (byte as u8).is_ascii().then_some((i32::from(byte), byte == 0))
+            (byte as u8)
+                .is_ascii()
+                .then_some((i32::from(byte), byte == 0))
         })
     }
 }

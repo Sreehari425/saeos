@@ -266,12 +266,67 @@ fn supervise(services: &mut [Service<'_>], mut ssh: Option<SshService>) -> ! {
     }
 }
 
+fn ensure_dir_all(path: &str) -> Result<()> {
+    for (end, _) in path.match_indices('/') {
+        if end != 0 {
+            let _ = fs::create_dir(&path[..end]);
+        }
+    }
+    match fs::create_dir(path) {
+        Ok(()) | Err(Errno::EEXIST) => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+fn mount_fstab() {
+    let contents = match fs::read_to_string("/etc/fstab") {
+        Ok(c) => c,
+        Err(Errno::ENOENT) => return,
+        Err(err) => {
+            eprintln!("init: cannot read /etc/fstab ({err})");
+            return;
+        }
+    };
+    for entry in libsaeos::fstab::parse(&contents) {
+        if entry.noauto {
+            continue;
+        }
+        if let Err(err) = ensure_dir_all(&entry.target) {
+            eprintln!("init: fstab: cannot create {} ({err})", entry.target);
+            continue;
+        }
+        match fs::mount(&entry.source, &entry.target, &entry.fstype, entry.read_only) {
+            Ok(()) => {
+                println!(
+                    "init: mounted {} ({}) on {}",
+                    entry.source, entry.fstype, entry.target
+                );
+            }
+            Err(Errno::EBUSY) => {}
+            Err(err) => {
+                if entry.nofail {
+                    println!(
+                        "init: fstab: skipped {} -> {} ({err})",
+                        entry.source, entry.target
+                    );
+                } else {
+                    eprintln!(
+                        "init: fstab: failed to mount {} on {} ({err})",
+                        entry.source, entry.target
+                    );
+                }
+            }
+        }
+    }
+}
+
 fn main(_args: Args) -> i32 {
     println!("init: SaeOS userspace is up (pid {})", process::id());
     while let Err(error) = configure_devices() {
         eprintln!("init: device configuration failed ({error})");
         time::sleep(time::NANOS_PER_SECOND);
     }
+    mount_fstab();
     if let Err(error) = libsaeos::sysctl::load("/etc/sysctl.conf", |line, key, error| {
         eprintln!("init: /etc/sysctl.conf:{line}: {key}: {error}");
     }) && error != Errno::ENOENT

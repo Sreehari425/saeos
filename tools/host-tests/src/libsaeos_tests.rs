@@ -249,3 +249,37 @@ fn start_info_reads_what_the_kernel_builds() {
     }
     drop(memory);
 }
+
+#[test]
+fn fstab_parser_handles_comments_options_and_defaults() {
+    let sample = "\
+# comment line
+   # indented comment
+
+/dev/vda1  /mnt/virtio  ext2  defaults,nofail  0  2
+/dev/vdb1  /mnt/ro      ext2  ro,noauto        0  0
+/dev/vdc1  /mnt/min     ext2
+too_few /only_two
+";
+    let entries = crate::user_fstab::parse(sample);
+    assert_eq!(entries.len(), 3);
+
+    assert_eq!(entries[0].source, "/dev/vda1");
+    assert_eq!(entries[0].target, "/mnt/virtio");
+    assert_eq!(entries[0].fstype, "ext2");
+    assert!(!entries[0].read_only);
+    assert!(!entries[0].noauto);
+    assert!(entries[0].nofail);
+
+    assert_eq!(entries[1].source, "/dev/vdb1");
+    assert_eq!(entries[1].target, "/mnt/ro");
+    assert!(entries[1].read_only);
+    assert!(entries[1].noauto);
+    assert!(!entries[1].nofail);
+
+    assert_eq!(entries[2].source, "/dev/vdc1");
+    assert_eq!(entries[2].target, "/mnt/min");
+    assert!(!entries[2].read_only);
+    assert!(!entries[2].noauto);
+    assert!(!entries[2].nofail);
+}

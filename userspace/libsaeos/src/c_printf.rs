@@ -689,13 +689,18 @@ pub unsafe extern "C" fn vasprintf(
     spec: *const c_char,
     args: VaList<'_>,
 ) -> c_int {
-    let mut output = Output { destination: Destination::Stream(Vec::new()), count: 0 };
+    let mut output = Output {
+        destination: Destination::Stream(Vec::new()),
+        count: 0,
+    };
     let status = unsafe { format(&mut output, c_bytes(spec), args) };
     let count = result(status, output.count);
     if count < 0 {
         return -1;
     }
-    let Destination::Stream(bytes) = output.destination else { unreachable!() };
+    let Destination::Stream(bytes) = output.destination else {
+        unreachable!()
+    };
     let allocated = crate::c::malloc(bytes.len() + 1).cast::<c_char>();
     if allocated.is_null() {
         return -1;
@@ -712,7 +717,7 @@ pub unsafe extern "C" fn vasprintf(
 pub unsafe extern "C" fn asprintf(
     buffer: *mut *mut c_char,
     spec: *const c_char,
-    args: ...,
+    args: ...
 ) -> c_int {
     unsafe { vasprintf(buffer, spec, args) }
 }

@@ -24,9 +24,9 @@ pub mod accounts;
 mod allocator;
 pub mod c;
 #[cfg(feature = "c-runtime")]
-mod c_fs;
-#[cfg(feature = "c-runtime")]
 mod c_extra;
+#[cfg(feature = "c-runtime")]
+mod c_fs;
 mod c_jump;
 #[cfg(feature = "c-runtime")]
 mod c_math;
@@ -53,6 +53,7 @@ pub mod env;
 pub mod errno;
 pub mod fb;
 pub mod fs;
+pub mod fstab;
 pub mod heap;
 pub mod io;
 pub mod lines;
