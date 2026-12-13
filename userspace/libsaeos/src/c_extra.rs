@@ -36,7 +36,11 @@ pub unsafe extern "C" fn strtok_r(
     delimiters: *const c_char,
     save: *mut *mut c_char,
 ) -> *mut c_char {
-    let mut cursor = if text.is_null() { unsafe { *save } } else { text };
+    let mut cursor = if text.is_null() {
+        unsafe { *save }
+    } else {
+        text
+    };
     if cursor.is_null() {
         return ptr::null_mut();
     }
@@ -126,7 +130,11 @@ pub extern "C" fn usleep(microseconds: core::ffi::c_uint) -> c_int {
 }
 
 #[c_api(header = "unistd.h")]
-pub extern "C" fn fchown(_fd: c_int, _owner: crate::c_types::uid_t, _group: crate::c_types::gid_t) -> c_int {
+pub extern "C" fn fchown(
+    _fd: c_int,
+    _owner: crate::c_types::uid_t,
+    _group: crate::c_types::gid_t,
+) -> c_int {
     // Ownership changes are accepted but ignored on descriptors.
     0
 }
@@ -260,15 +268,27 @@ pub unsafe extern "C" fn fchmodat(
 }
 
 #[c_api(header = "unistd.h")]
-pub unsafe extern "C" fn symlink(_target: *const c_char, _linkpath: *const c_char) -> c_int {
-    crate::errno::set_errno(crate::errno::Errno::ENOSYS);
-    -1
+pub unsafe extern "C" fn symlink(target: *const c_char, linkpath: *const c_char) -> c_int {
+    let r =
+        unsafe { crate::raw::syscall3(crate::raw::nr::SYMLINK, target as u64, linkpath as u64, 0) };
+    if r < 0 {
+        crate::errno::set_errno(crate::errno::Errno::from_code((-r) as i32));
+        -1
+    } else {
+        0
+    }
 }
 
 #[c_api(header = "unistd.h")]
-pub unsafe extern "C" fn link(_oldpath: *const c_char, _newpath: *const c_char) -> c_int {
-    crate::errno::set_errno(crate::errno::Errno::ENOSYS);
-    -1
+pub unsafe extern "C" fn link(oldpath: *const c_char, newpath: *const c_char) -> c_int {
+    let r =
+        unsafe { crate::raw::syscall3(crate::raw::nr::LINK, oldpath as u64, newpath as u64, 0) };
+    if r < 0 {
+        crate::errno::set_errno(crate::errno::Errno::from_code((-r) as i32));
+        -1
+    } else {
+        0
+    }
 }
 
 #[c_api(header = "unistd.h")]

@@ -19,7 +19,7 @@ pub use types::{
     SwitchTarget, TaskEntry, TaskId, TaskState, Tick, VirtualTime, VoluntaryContext,
     stack_storage_bounds,
 };
-pub use wait_queue::WaitQueue;
+pub use wait_queue::{DYNAMIC_WAIT_ID_BASE, WaitQueue};
 
 #[cfg(test)]
 mod tests;

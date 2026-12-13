@@ -53,7 +53,9 @@ pub fn whence(value: u64) -> Result<Whence, Errno> {
 
 pub const S_IFCHR: u32 = 0o020000;
 pub const S_IFDIR: u32 = 0o040000;
+pub const S_IFBLK: u32 = 0o060000;
 pub const S_IFREG: u32 = 0o100000;
+pub const S_IFLNK: u32 = 0o120000;
 const S_IFSOCK: u32 = 0o140000;
 
 fn file_type(kind: InodeKind) -> u32 {
@@ -61,6 +63,8 @@ fn file_type(kind: InodeKind) -> u32 {
         InodeKind::File => S_IFREG,
         InodeKind::Directory => S_IFDIR,
         InodeKind::CharDevice => S_IFCHR,
+        InodeKind::BlockDevice => S_IFBLK,
+        InodeKind::Symlink => S_IFLNK,
         InodeKind::Socket => S_IFSOCK,
         InodeKind::Pipe => 0o010000,
     }
@@ -91,7 +95,9 @@ pub fn encode_stat(stat: &Stat) -> [u8; STAT_SIZE] {
 
 const DT_CHR: u8 = 2;
 const DT_DIR: u8 = 4;
+const DT_BLK: u8 = 6;
 const DT_REG: u8 = 8;
+const DT_LNK: u8 = 10;
 const DT_SOCK: u8 = 12;
 
 /// Size of one `struct linux_dirent64` for `name`: 19 header bytes, the
@@ -112,6 +118,8 @@ pub fn encode_dirent(buffer: &mut Vec<u8>, entry: &DirEntry, next_offset: u64) {
         InodeKind::File => DT_REG,
         InodeKind::Directory => DT_DIR,
         InodeKind::CharDevice => DT_CHR,
+        InodeKind::BlockDevice => DT_BLK,
+        InodeKind::Symlink => DT_LNK,
         InodeKind::Socket => DT_SOCK,
         InodeKind::Pipe => 1,
     }); // d_type

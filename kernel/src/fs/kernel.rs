@@ -272,12 +272,62 @@ fn proc_cmdline() -> Vec<u8> {
 #[cfg(feature = "procfs")]
 fn proc_meminfo() -> Vec<u8> {
     let stats = crate::mm::frame::stats();
+    let cache = super::cache::stats();
     alloc::format!(
-        "MemTotal: {:>8} kB\nMemFree:  {:>8} kB\n",
+        "MemTotal: {:>8} kB\nMemFree:  {:>8} kB\nCached:   {:>8} kB\nDirty:    {:>8} kB\n",
         stats.usable_frames * 4,
-        stats.free_frames * 4
+        stats.free_frames * 4,
+        cache.cached_pages * 4,
+        cache.dirty_pages * 4
     )
     .into_bytes()
+}
+
+/// Honor optional `saeos.mount=/dev/vda:/work` kernel command line parameter
+/// after the scheduler and interrupts are active.
+pub fn auto_mount_cmdline() {
+    let Some(spec) = crate::cmdline::params().get("saeos.mount") else {
+        return;
+    };
+    let Some((source, target)) = spec.split_once(':') else {
+        crate::kwarn!("fs: invalid saeos.mount={:?} (expected <dev>:<dir>)", spec);
+        return;
+    };
+    let dev_inode = match VFS.lookup(source) {
+        Ok(inode) => inode,
+        Err(err) => {
+            crate::kwarn!("fs: saeos.mount: cannot find {}: {}", source, err);
+            return;
+        }
+    };
+    let Some(device) = dev_inode.as_block_device() else {
+        crate::kwarn!("fs: saeos.mount: {} is not a block device", source);
+        return;
+    };
+    if let Err(err) = VFS.mkdir(target).or_else(|e| match e {
+        Errno::EEXIST => Ok(()),
+        other => Err(other),
+    }) {
+        crate::kwarn!("fs: saeos.mount: cannot create {}: {}", target, err);
+        return;
+    }
+    match super::ext2::Ext2Fs::mount(device, false) {
+        Ok(fs) => {
+            if let Err(err) = VFS.mount(target, fs) {
+                crate::kwarn!(
+                    "fs: saeos.mount: mount {} on {} failed: {}",
+                    source,
+                    target,
+                    err
+                );
+            } else {
+                crate::kinfo!("fs: mounted {} (ext2) on {}", source, target);
+            }
+        }
+        Err(err) => {
+            crate::kwarn!("fs: saeos.mount: ext2 mount {} failed: {}", source, err);
+        }
+    }
 }
 
 /// `/proc/mounts`: `device mountpoint type options 0 0`, as Linux.

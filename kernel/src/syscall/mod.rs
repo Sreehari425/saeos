@@ -102,8 +102,9 @@ pub trait ProcessOps {
         _length: u64,
         _protection: Protection,
         _fixed: bool,
-        _source: alloc::sync::Arc<crate::fs::ramfs::FileSnapshot>,
+        _inode: alloc::sync::Arc<dyn crate::fs::Inode>,
         _offset: u64,
+        _shared: bool,
     ) -> Result<u64, Errno> {
         Err(Errno::EINVAL)
     }
@@ -384,6 +385,31 @@ pub fn dispatch<M: UserMemory>(context: &Context<M>, number: u64, args: [u64; 6]
                 .unlink_as(&path, &context.process.credentials())
                 .map(|()| 0)
         }),
+        LSTAT => lstat(context, a0, a1),
+        LINK => path(context, a0)
+            .and_then(|old| Ok((old, path(context, a1)?)))
+            .and_then(|(old, new)| {
+                context
+                    .vfs
+                    .link_as(&old, &new, &context.process.credentials())
+                    .map(|()| 0)
+            }),
+        SYMLINK => context
+            .memory
+            .read_cstr(a0, PATH_MAX - 1)
+            .and_then(|target| Ok((target, path(context, a1)?)))
+            .and_then(|(target, linkpath)| {
+                context
+                    .vfs
+                    .symlink_as(&target, &linkpath, &context.process.credentials())
+                    .map(|()| 0)
+            }),
+        READLINK => readlink(context, a0, a1, a2),
+        FSYNC => fd(a0).and_then(|fd| context.vfs.fsync(context.files, fd, false).map(|()| 0)),
+        FDATASYNC => fd(a0).and_then(|fd| context.vfs.fsync(context.files, fd, true).map(|()| 0)),
+        SYNC => context.vfs.sync_all().map(|()| 0),
+        MOUNT => mount_syscall(context, a0, a1, a2, a3),
+        UMOUNT2 => umount_syscall(context, a0),
         CHMOD => path(context, a0).and_then(|path| {
             context
                 .vfs
@@ -410,6 +436,74 @@ pub fn dispatch<M: UserMemory>(context: &Context<M>, number: u64, args: [u64; 6]
         _ => Err(Errno::ENOSYS),
     };
     result(value)
+}
+
+fn lstat<M: UserMemory>(context: &Context<M>, path_ptr: u64, out_ptr: u64) -> Result<u64, Errno> {
+    let resolved = path(context, path_ptr)?;
+    let stat = context
+        .vfs
+        .lstat_as(&resolved, &context.process.credentials())?;
+    let bytes = abi::encode_stat(&stat);
+    context.memory.write(out_ptr, &bytes)?;
+    Ok(0)
+}
+
+fn readlink<M: UserMemory>(
+    context: &Context<M>,
+    path_ptr: u64,
+    buf_ptr: u64,
+    buf_len: u64,
+) -> Result<u64, Errno> {
+    if buf_len == 0 {
+        return Err(Errno::EINVAL);
+    }
+    let resolved = path(context, path_ptr)?;
+    let target = context
+        .vfs
+        .readlink_as(&resolved, &context.process.credentials())?;
+    let bytes = target.as_bytes();
+    let count = bytes.len().min(buf_len as usize);
+    context.memory.write(buf_ptr, &bytes[..count])?;
+    Ok(count as u64)
+}
+
+fn mount_syscall<M: UserMemory>(
+    context: &Context<M>,
+    source_ptr: u64,
+    target_ptr: u64,
+    fstype_ptr: u64,
+    flags: u64,
+) -> Result<u64, Errno> {
+    if context.process.credentials().uid != 0 {
+        return Err(Errno::EPERM);
+    }
+    let target = path(context, target_ptr)?;
+    let fstype = context.memory.read_cstr(fstype_ptr, 64)?;
+    let read_only = flags & 1 != 0; // MS_RDONLY
+    match fstype.as_str() {
+        "ext2" => {
+            let source = path(context, source_ptr)?;
+            let dev_inode = context.vfs.lookup(&source)?;
+            let device = dev_inode.as_block_device().ok_or(Errno::EINVAL)?;
+            let fs = crate::fs::ext2::Ext2Fs::mount(device, read_only)?;
+            context.vfs.mount(&target, fs)?;
+            Ok(0)
+        }
+        "ramfs" => {
+            context.vfs.mount(&target, crate::fs::ramfs::RamFs::new())?;
+            Ok(0)
+        }
+        _ => Err(Errno::ENODEV),
+    }
+}
+
+fn umount_syscall<M: UserMemory>(context: &Context<M>, target_ptr: u64) -> Result<u64, Errno> {
+    if context.process.credentials().uid != 0 {
+        return Err(Errno::EPERM);
+    }
+    let target = path(context, target_ptr)?;
+    context.vfs.unmount(&target)?;
+    Ok(0)
 }
 
 fn change_id<M: UserMemory>(
@@ -1315,8 +1409,9 @@ mod kernel {
             length: u64,
             protection: Protection,
             fixed: bool,
-            source: alloc::sync::Arc<crate::fs::ramfs::FileSnapshot>,
+            inode: alloc::sync::Arc<dyn crate::fs::Inode>,
             offset: u64,
+            shared: bool,
         ) -> Result<u64, Errno> {
             user_memory::mmap_file(
                 current_space().ok_or(Errno::ENOMEM)?,
@@ -1324,8 +1419,9 @@ mod kernel {
                 length,
                 protection,
                 fixed,
-                source,
+                inode,
                 offset,
+                shared,
             )
         }
 

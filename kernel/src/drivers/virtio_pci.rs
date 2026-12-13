@@ -234,6 +234,10 @@ mod registers {
             Ok(accepted)
         }
 
+        pub(crate) fn uses_iommu(self) -> bool {
+            self.access_platform
+        }
+
         /// Allocate a DMA buffer using the IOMMU when `VIRTIO_F_ACCESS_PLATFORM`
         /// was negotiated, or direct physical memory when the device bypasses it.
         pub(crate) fn alloc_dma(
@@ -251,7 +255,7 @@ mod registers {
         /// Allocate a scatter-gather DMA buffer when `VIRTIO_F_ACCESS_PLATFORM`
         /// is active under a strict IOMMU (falling back to a contiguous buffer
         /// otherwise).
-        #[cfg(feature = "virtio-gpu")]
+        #[allow(dead_code)]
         pub(crate) fn alloc_dma_scatter(
             self,
             len: usize,
@@ -264,7 +268,7 @@ mod registers {
             }
         }
 
-        #[cfg(feature = "virtio-gpu")]
+        #[allow(dead_code)]
         pub(crate) fn read_config_u32(
             self,
             device: &PciDevice,
@@ -281,7 +285,26 @@ mod registers {
             Err("VirtIO device configuration did not stabilize")
         }
 
-        #[cfg(feature = "virtio-gpu")]
+        #[allow(dead_code)]
+        pub(crate) fn read_config_u64(
+            self,
+            device: &PciDevice,
+            field: u32,
+        ) -> Result<u64, &'static str> {
+            let low_addr = self.config_u32_address(device, field)?;
+            let high_addr = self.config_u32_address(device, field + 4)?;
+            for _ in 0..64 {
+                let before = read::<u8>(self.common, 0x15);
+                let low = read::<u32>(low_addr, 0);
+                let high = read::<u32>(high_addr, 0);
+                if before == read::<u8>(self.common, 0x15) {
+                    return Ok(u64::from(low) | (u64::from(high) << 32));
+                }
+            }
+            Err("VirtIO device configuration did not stabilize")
+        }
+
+        #[allow(dead_code)]
         pub(crate) fn config_u32_address(
             self,
             device: &PciDevice,
@@ -314,6 +337,42 @@ mod registers {
                 .checked_add(field)
                 .ok_or("VirtIO device configuration offset overflow")?;
             map_region(device, region.bar, offset, 4)
+        }
+
+        #[allow(dead_code)]
+        pub(crate) fn queue_max_size(self, index: u16) -> Result<u16, &'static str> {
+            if index >= read::<u16>(self.common, 0x12) {
+                return Err("VirtIO request queue missing");
+            }
+            write(self.common, 0x16, index);
+            let max_size = read::<u16>(self.common, 0x18);
+            if max_size == 0 {
+                return Err("VirtIO queue unavailable");
+            }
+            Ok(max_size)
+        }
+
+        #[allow(dead_code)]
+        pub(crate) fn set_msix_config_vector(self, vector: u16) -> Result<(), &'static str> {
+            write(self.common, 0x10, vector);
+            if read::<u16>(self.common, 0x10) == 0xffff && vector != 0xffff {
+                return Err("VirtIO device rejected MSI-X config vector");
+            }
+            Ok(())
+        }
+
+        #[allow(dead_code)]
+        pub(crate) fn set_queue_msix_vector(
+            self,
+            index: u16,
+            vector: u16,
+        ) -> Result<(), &'static str> {
+            write(self.common, 0x16, index);
+            write(self.common, 0x1a, vector);
+            if read::<u16>(self.common, 0x1a) == 0xffff && vector != 0xffff {
+                return Err("VirtIO device rejected queue MSI-X vector");
+            }
+            Ok(())
         }
 
         pub(crate) fn select_queue(

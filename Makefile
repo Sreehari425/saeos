@@ -51,7 +51,7 @@ DEBUG_RUNNER = $(if $(DEBUG_SSH),bash ./scripts/run-qemu-ssh.sh)
 DEBUG_CPU = $(if $(DEBUG_SSH),$(if $(filter -cpu,$(QEMU_ARGS)),,-cpu $(if $(filter true,$(KVM)),host,max)))
 
 # Fixed feature sets for the automated QEMU tests, independent of .config.
-TEST_FEATURES := serial,apic,apic-timer,pit,tsc,keyboard,ac97,hda,bochs-vbe,procfs,kernel-shell,iommu,smp,virtio-rng
+TEST_FEATURES := serial,apic,apic-timer,pit,tsc,keyboard,ac97,hda,bochs-vbe,procfs,kernel-shell,iommu,smp,virtio-rng,virtio-blk
 # The fewest features a kernel builds with (configs/tinyconfig.toml).
 TINY_FEATURES := serial,vga-text
 BIOS_TEST_FEATURES := $(TEST_FEATURES),vga-text
@@ -72,7 +72,7 @@ BIOS_TEST_IMAGE := ./scripts/runner-bios-x86_64.sh target/$(BIOS_TARGET)/debug/$
 UEFI_TEST_IMAGE := ./scripts/runner-uefi-x86_64.sh target/$(UEFI_TARGET)/debug/$(KERNEL).efi $(ACCEL_ARGS)
 
 .PHONY: check-std-lock userspace initramfs initramfs-test all bios uefi asm asm-bios asm-uefi run run-uefi run-debug run-uefi-debug debug debug-uefi gdb gdb-uefi symbolize check menuconfig defconfig tinyconfig olddefconfig savedefconfig
-.PHONY: net-test net-peer-test tcp-test prep-sshd run-sshd ssh-dev-image ssh-test rng-test usb-keyboard-test usb-keyboard-iso
+.PHONY: net-test net-peer-test tcp-test prep-sshd run-sshd ssh-dev-image ssh-test rng-test storage-test storage-bench usb-keyboard-test usb-keyboard-iso
 .PHONY: netboot netboot-serve netboot-test
 .PHONY: fb-multi-test modeset-test gpu-modeset-test virtio-gpu-virgl-test
 .PHONY: dev-gpu dev-gpu-bios
@@ -87,7 +87,7 @@ all: bios
 # whose entry point is in its executable segment.
 USER_PROGRAMS := hello usertest init getty login sh sshd coreutils
 # The executables they produce (checked, and installed by initramfs.toml).
-USER_BINARIES := sysctl hello usertest init getty login sh sshd ls cat echo mkdir rm mv stat id true false lspci sleep play fbinfo fbtest modetest badapple ping ip curl
+USER_BINARIES := sysctl hello usertest init getty login sh sshd ls cat echo mkdir rm mv ln mount umount sync stat id true false lspci sleep play fbinfo fbtest modetest badapple ping ip curl
 USER_TARGET := userspace/x86_64-saeos.json
 USER_BUILD = cargo build --release -Zjson-target-spec \
 	-Zbuild-std=core,alloc -Zbuild-std-features=compiler-builtins-mem \
@@ -448,6 +448,32 @@ rng-test: initramfs-test
 	$(call rng_tests,$(BIOS_TEST_IMAGE))
 	cargo build -p $(KERNEL) --target $(UEFI_TARGET) --features $(UEFI_TEST_FEATURES),user-test,e1000,virtio-rng
 	$(call rng_tests,$(UEFI_TEST_IMAGE))
+
+define storage_roundtrip
+	rm -f target/storage-test.img
+	truncate -s 64M target/storage-test.img
+	mkfs.ext2 -F -b 4096 -q target/storage-test.img
+	INITRAMFS=$(INITRAMFS_TEST_IMAGE) CMDLINE='init=/test/bin/usertest -- storage-write /dev/vda' QEMU_TEST_TIMEOUT=60 QEMU_TEST_EXPECT='usertest: storage-write PASS' ./scripts/run-qemu-test.sh $(1) -m 2G -smp 2 -nic none -drive file=target/storage-test.img,format=raw,if=none,id=d0 -device virtio-blk-pci,drive=d0,disable-legacy=on
+	e2fsck -f -n target/storage-test.img
+	INITRAMFS=$(INITRAMFS_TEST_IMAGE) CMDLINE='init=/test/bin/usertest -- storage-verify /dev/vda' QEMU_TEST_TIMEOUT=60 QEMU_TEST_EXPECT='usertest: storage-verify PASS' ./scripts/run-qemu-test.sh $(1) -m 2G -smp 2 -nic none -drive file=target/storage-test.img,format=raw,if=none,id=d0 -device virtio-blk-pci,drive=d0,disable-legacy=on
+	e2fsck -f -n target/storage-test.img
+	rm -f target/storage-test.img
+endef
+
+storage-test: initramfs-test
+	cargo build -p $(KERNEL) --target $(BIOS_TARGET) --features $(BIOS_TEST_FEATURES),user-test
+	$(call storage_roundtrip,$(BIOS_TEST_IMAGE))
+	cargo build -p $(KERNEL) --target $(UEFI_TARGET) --features $(UEFI_TEST_FEATURES),user-test
+	$(call storage_roundtrip,$(UEFI_TEST_IMAGE))
+
+storage-bench: initramfs-test
+	cargo build -p $(KERNEL) --target $(BIOS_TARGET) --features $(BIOS_TEST_FEATURES),user-test
+	rm -f target/storage-bench.img
+	truncate -s 128M target/storage-bench.img
+	mkfs.ext2 -F -b 4096 -q target/storage-bench.img
+	INITRAMFS=$(INITRAMFS_TEST_IMAGE) CMDLINE='init=/test/bin/usertest -- storage-bench /dev/vda' QEMU_TEST_TIMEOUT=120 QEMU_TEST_EXPECT='usertest: storage-bench PASS' ./scripts/run-qemu-test.sh $(BIOS_TEST_IMAGE) -m 2G -smp 4 -nic none -drive file=target/storage-bench.img,format=raw,if=none,id=d0 -device virtio-blk-pci,drive=d0,disable-legacy=on
+	e2fsck -f -n target/storage-bench.img
+	rm -f target/storage-bench.img
 
 # Sound: usertest plays tones on each sound card while QEMU records what
 # the card outputs; check-wav.py then requires each tone, in order, at its

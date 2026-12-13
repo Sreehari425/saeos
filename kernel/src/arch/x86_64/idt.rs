@@ -473,7 +473,18 @@ extern "sysv64" fn saeos_page_fault_rust(frame: &mut PageFaultFrame) {
             } else {
                 UserPageAccess::Read
             };
-            match address_space::fault_in_user_page(id, address, access) {
+            // `#PF` does not use an IST stack. Once CR2 is saved above, re-enable
+            // interrupts if the faulting context had IF=1 so demand paging from
+            // disk (`virtio-blk`) can safely sleep on MSI-X completions.
+            let enable_irqs = frame.cpu_flags & (1 << 9) != 0;
+            if enable_irqs {
+                crate::arch::x86_64::cpu::sti();
+            }
+            let fault_result = address_space::fault_in_user_page(id, address, access);
+            if enable_irqs {
+                crate::arch::x86_64::cpu::cli();
+            }
+            match fault_result {
                 Ok(()) => return,
                 Err(crate::fs::Errno::ENOMEM) if from_user => kill_user(
                     "OUT OF MEMORY (page fault)",

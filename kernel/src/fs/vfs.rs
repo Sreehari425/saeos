@@ -9,13 +9,18 @@
 //! each failure returns, so the syscall layer can be a thin wrapper.
 
 use super::credentials::{Credentials, EXECUTE, Permissions, READ, WRITE};
+use super::dcache::{Dcache, DcacheHit};
 use super::errno::{Errno, FsResult};
 use super::file::{Fd, FileTable, OpenFile, OpenFlags, Whence};
 use super::inode::{DirEntry, FileSystem, Inode, InodeKind, NAME_MAX, Stat};
-use super::lock::Mutex;
+use super::lock::SleepRwLock;
+use alloc::collections::VecDeque;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+
+/// Maximum symbolic links followed in a single path resolution (Linux `MAXSYMLINKS`).
+const SYMLINK_MAX: usize = 40;
 
 struct Mount {
     /// Normalized absolute path ("/" or "/dev").
@@ -25,7 +30,8 @@ struct Mount {
 }
 
 pub struct Vfs {
-    mounts: Mutex<Vec<Mount>>,
+    mounts: SleepRwLock<Vec<Mount>>,
+    dcache: Dcache,
 }
 
 impl Default for Vfs {
@@ -59,14 +65,15 @@ fn join(parent: &str, name: &str) -> String {
 impl Vfs {
     pub const fn new() -> Self {
         Self {
-            mounts: Mutex::new(Vec::new()),
+            mounts: SleepRwLock::new(Vec::new()),
+            dcache: Dcache::new(),
         }
     }
 
     /// Mount `filesystem` at `path`. The first mount must be `/`; later
     /// mount points must be existing directories.
     pub fn mount(&self, path: &str, filesystem: Arc<dyn FileSystem>) -> FsResult<()> {
-        let normalized = if self.mounts.lock().is_empty() {
+        let normalized = if self.mounts.read().is_empty() {
             if path != "/" {
                 return Err(Errno::ENOENT);
             }
@@ -78,7 +85,7 @@ impl Vfs {
             }
             normalized
         };
-        let mut mounts = self.mounts.lock();
+        let mut mounts = self.mounts.write();
         if mounts.iter().any(|mount| mount.path == normalized) {
             return Err(Errno::EBUSY);
         }
@@ -91,10 +98,64 @@ impl Vfs {
         Ok(())
     }
 
+    /// Unmount the filesystem mounted at `path`, flushing dirty data first.
+    pub fn unmount(&self, path: &str) -> FsResult<()> {
+        let (_, normalized) = self.walk(path, &Credentials::ROOT)?;
+        if normalized == "/" {
+            return Err(Errno::EBUSY);
+        }
+        let filesystem = {
+            let mounts = self.mounts.read();
+            let prefix = {
+                let mut s = normalized.clone();
+                s.push('/');
+                s
+            };
+            if mounts.iter().any(|m| m.path.starts_with(&prefix)) {
+                return Err(Errno::EBUSY);
+            }
+            mounts
+                .iter()
+                .find(|m| m.path == normalized)
+                .map(|m| m.filesystem.clone())
+                .ok_or(Errno::EINVAL)?
+        };
+        filesystem.unmount()?;
+        self.dcache.invalidate_fs(filesystem.root().stat().fs_id);
+        let mut mounts = self.mounts.write();
+        let Some(index) = mounts.iter().position(|m| m.path == normalized) else {
+            return Err(Errno::EINVAL);
+        };
+        mounts.remove(index);
+        Ok(())
+    }
+
+    /// Flush all mounted filesystems to stable storage.
+    pub fn sync_all(&self) -> FsResult<()> {
+        let filesystems: Vec<Arc<dyn FileSystem>> = self
+            .mounts
+            .read()
+            .iter()
+            .map(|m| m.filesystem.clone())
+            .collect();
+        let mut first_err = None;
+        for fs in filesystems {
+            if let Err(err) = fs.sync()
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+        }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+
     /// `(mount path, filesystem name, read-only)` for every mount.
     pub fn mounts(&self) -> Vec<(String, &'static str, bool)> {
         self.mounts
-            .lock()
+            .read()
             .iter()
             .map(|mount| {
                 (
@@ -108,22 +169,66 @@ impl Vfs {
 
     fn mounted_root(&self, path: &str) -> Option<Arc<dyn Inode>> {
         self.mounts
-            .lock()
+            .read()
             .iter()
             .find(|mount| mount.path == path)
             .map(|mount| mount.root.clone())
     }
 
     fn is_mount_point(&self, path: &str) -> bool {
-        self.mounts.lock().iter().any(|mount| mount.path == path)
+        self.mounts.read().iter().any(|mount| mount.path == path)
     }
 
-    /// Resolve a user-supplied `path`; empty paths do not exist (Linux).
+    fn lookup_child(&self, dir: &Arc<dyn Inode>, name: &str) -> FsResult<Arc<dyn Inode>> {
+        if !dir.cacheable_lookups() {
+            return dir.lookup(name);
+        }
+        let st = dir.stat();
+        if let Some(hit) = self.dcache.lookup(st.fs_id, st.ino, name) {
+            return match hit {
+                DcacheHit::Positive(child) => Ok(child),
+                DcacheHit::Negative => Err(Errno::ENOENT),
+            };
+        }
+        match dir.lookup(name) {
+            Ok(child) => {
+                self.dcache.insert_positive(st.fs_id, st.ino, name, &child);
+                Ok(child)
+            }
+            Err(Errno::ENOENT) => {
+                self.dcache.insert_negative(st.fs_id, st.ino, name);
+                Err(Errno::ENOENT)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn invalidate_dentry(&self, dir: &Arc<dyn Inode>, name: &str) {
+        if dir.cacheable_lookups() {
+            let st = dir.stat();
+            self.dcache.invalidate(st.fs_id, st.ino, name);
+        }
+    }
+
+    /// Resolve a user-supplied `path`, following a trailing symbolic link.
     fn walk(&self, path: &str, credentials: &Credentials) -> FsResult<(Arc<dyn Inode>, String)> {
         if path.is_empty() {
             return Err(Errno::ENOENT);
         }
-        self.walk_from_root(path, credentials)
+        self.walk_from_root(path, credentials, true)
+    }
+
+    /// Resolve a user-supplied `path` without following a trailing symbolic link
+    /// (unless `path` ends with `/`).
+    fn walk_nofollow(
+        &self,
+        path: &str,
+        credentials: &Credentials,
+    ) -> FsResult<(Arc<dyn Inode>, String)> {
+        if path.is_empty() {
+            return Err(Errno::ENOENT);
+        }
+        self.walk_from_root(path, credentials, false)
     }
 
     /// Resolve `path` to an inode and its normalized path; "" is `/`.
@@ -131,19 +236,26 @@ impl Vfs {
         &self,
         path: &str,
         credentials: &Credentials,
+        follow_final: bool,
     ) -> FsResult<(Arc<dyn Inode>, String)> {
         let root = self.mounted_root("/").ok_or(Errno::ENOENT)?;
-        let mut stack: Vec<(String, Arc<dyn Inode>)> = alloc::vec![(String::from("/"), root)];
-        for component in path.split('/') {
-            if component.is_empty() {
-                continue;
-            }
+        let mut stack: Vec<(String, Arc<dyn Inode>)> =
+            alloc::vec![(String::from("/"), root.clone())];
+        let mut pending: VecDeque<String> = path
+            .split('/')
+            .filter(|c| !c.is_empty())
+            .map(String::from)
+            .collect();
+        let mut trailing_slash = path.ends_with('/');
+        let mut symlinks_followed = 0usize;
+
+        while let Some(component) = pending.pop_front() {
             let (current_path, current) = stack.last().expect("walk stack is never empty");
             if current.kind() != InodeKind::Directory {
                 return Err(Errno::ENOTDIR);
             }
             current.permissions().check(credentials, EXECUTE)?;
-            match component {
+            match component.as_str() {
                 "." => {}
                 ".." => {
                     if stack.len() > 1 {
@@ -158,17 +270,46 @@ impl Vfs {
                     let child = match self.mounted_root(&child_path) {
                         Some(mounted) => {
                             // The mount point must still exist underneath.
-                            current.lookup(name)?;
+                            self.lookup_child(current, name)?;
                             mounted
                         }
-                        None => current.lookup(name)?,
+                        None => self.lookup_child(current, name)?,
                     };
-                    stack.push((child_path, child));
+                    let is_last = pending.is_empty();
+                    if child.kind() == InodeKind::Symlink
+                        && (!is_last || follow_final || trailing_slash)
+                    {
+                        symlinks_followed += 1;
+                        if symlinks_followed > SYMLINK_MAX {
+                            return Err(Errno::ELOOP);
+                        }
+                        let target = child.readlink()?;
+                        if target.is_empty() {
+                            return Err(Errno::ENOENT);
+                        }
+                        if target.starts_with('/') {
+                            stack.truncate(1);
+                            stack[0] = (String::from("/"), root.clone());
+                        }
+                        if is_last && target.ends_with('/') {
+                            trailing_slash = true;
+                        }
+                        let parts: Vec<String> = target
+                            .split('/')
+                            .filter(|c| !c.is_empty())
+                            .map(String::from)
+                            .collect();
+                        for part in parts.into_iter().rev() {
+                            pending.push_front(part);
+                        }
+                    } else {
+                        stack.push((child_path, child));
+                    }
                 }
             }
         }
         let (normalized, inode) = stack.pop().expect("walk stack is never empty");
-        if path.ends_with('/') {
+        if trailing_slash {
             if inode.kind() != InodeKind::Directory {
                 return Err(Errno::ENOTDIR);
             }
@@ -198,7 +339,8 @@ impl Vfs {
         if name.len() > NAME_MAX {
             return Err(Errno::ENAMETOOLONG);
         }
-        let (directory, directory_normalized) = self.walk_from_root(directory_path, credentials)?;
+        let (directory, directory_normalized) =
+            self.walk_from_root(directory_path, credentials, true)?;
         if directory.kind() != InodeKind::Directory {
             return Err(Errno::ENOTDIR);
         }
@@ -218,6 +360,77 @@ impl Vfs {
 
     pub fn stat_as(&self, path: &str, credentials: &Credentials) -> FsResult<Stat> {
         self.walk(path, credentials).map(|(inode, _)| inode.stat())
+    }
+
+    pub fn lstat(&self, path: &str) -> FsResult<Stat> {
+        self.lstat_as(path, &Credentials::ROOT)
+    }
+
+    pub fn lstat_as(&self, path: &str, credentials: &Credentials) -> FsResult<Stat> {
+        self.walk_nofollow(path, credentials)
+            .map(|(inode, _)| inode.stat())
+    }
+
+    pub fn symlink(&self, target: &str, linkpath: &str) -> FsResult<()> {
+        self.symlink_as(target, linkpath, &Credentials::ROOT)
+    }
+
+    pub fn symlink_as(
+        &self,
+        target: &str,
+        linkpath: &str,
+        credentials: &Credentials,
+    ) -> FsResult<()> {
+        if target.is_empty() || linkpath.ends_with('/') {
+            return Err(Errno::ENOENT);
+        }
+        let parent = match self.parent(linkpath, credentials) {
+            Err(Errno::EBUSY | Errno::EINVAL) => return Err(Errno::EEXIST),
+            result => result?,
+        };
+        let created = parent.directory.symlink(
+            &parent.name,
+            target,
+            Permissions::new(credentials.uid, credentials.gid, 0o777),
+        )?;
+        self.invalidate_dentry(&parent.directory, &parent.name);
+        let _ = created;
+        Ok(())
+    }
+
+    pub fn readlink(&self, path: &str) -> FsResult<String> {
+        self.readlink_as(path, &Credentials::ROOT)
+    }
+
+    pub fn readlink_as(&self, path: &str, credentials: &Credentials) -> FsResult<String> {
+        let (inode, _) = self.walk_nofollow(path, credentials)?;
+        inode.readlink()
+    }
+
+    pub fn link(&self, oldpath: &str, newpath: &str) -> FsResult<()> {
+        self.link_as(oldpath, newpath, &Credentials::ROOT)
+    }
+
+    pub fn link_as(&self, oldpath: &str, newpath: &str, credentials: &Credentials) -> FsResult<()> {
+        let (target, _) = self.walk_nofollow(oldpath, credentials)?;
+        if target.kind() == InodeKind::Directory {
+            return Err(Errno::EPERM);
+        }
+        let parent = match self.parent(newpath, credentials) {
+            Err(Errno::EBUSY | Errno::EINVAL) => return Err(Errno::EEXIST),
+            result => result?,
+        };
+        if parent.directory.stat().fs_id != target.stat().fs_id {
+            return Err(Errno::EXDEV);
+        }
+        parent.directory.link(&parent.name, &target)?;
+        self.invalidate_dentry(&parent.directory, &parent.name);
+        Ok(())
+    }
+
+    pub fn fsync(&self, files: &FileTable, fd: Fd, data_only: bool) -> FsResult<()> {
+        let file = files.get(fd)?;
+        file.inode.sync(data_only)
     }
 
     pub fn access(&self, path: &str, mode: u16, credentials: &Credentials) -> FsResult<()> {
@@ -322,9 +535,13 @@ impl Vfs {
                     .directory
                     .create(&parent.name, InodeKind::File, permissions)
                 {
-                    Ok(inode) => (inode, true),
+                    Ok(inode) => {
+                        self.invalidate_dentry(&parent.directory, &parent.name);
+                        (inode, true)
+                    }
                     // Lost a race with another creator.
                     Err(Errno::EEXIST) if !flags.contains(OpenFlags::EXCL) => {
+                        self.invalidate_dentry(&parent.directory, &parent.name);
                         (parent.directory.lookup(&parent.name)?, false)
                     }
                     Err(error) => return Err(error),
@@ -354,7 +571,8 @@ impl Vfs {
                     inode.truncate(0)?;
                 }
             }
-            InodeKind::CharDevice => {}
+            InodeKind::CharDevice | InodeKind::BlockDevice => {}
+            InodeKind::Symlink => return Err(Errno::ELOOP),
             InodeKind::Socket | InodeKind::Pipe => return Err(Errno::EOPNOTSUPP),
         }
         let session = inode.open(flags, credentials)?;
@@ -426,7 +644,8 @@ impl Vfs {
         match file.inode.kind() {
             InodeKind::Directory => Err(Errno::EISDIR),
             InodeKind::CharDevice | InodeKind::Socket | InodeKind::Pipe => Err(Errno::ESPIPE),
-            InodeKind::File => file.inode.read_at(offset, buf),
+            InodeKind::Symlink => Err(Errno::EINVAL),
+            InodeKind::File | InodeKind::BlockDevice => file.inode.read_at(offset, buf),
         }
     }
 
@@ -445,7 +664,10 @@ impl Vfs {
         match file.inode.kind() {
             InodeKind::Directory => Err(Errno::EISDIR),
             InodeKind::CharDevice | InodeKind::Socket | InodeKind::Pipe => Err(Errno::ESPIPE),
-            InodeKind::File => file.inode.write_at_as(offset, buf, credentials),
+            InodeKind::Symlink => Err(Errno::EINVAL),
+            InodeKind::File | InodeKind::BlockDevice => {
+                file.inode.write_at_as(offset, buf, credentials)
+            }
         }
     }
 
@@ -479,7 +701,11 @@ impl Vfs {
         }
         match file.inode.kind() {
             InodeKind::Directory => Err(Errno::EISDIR),
-            InodeKind::CharDevice | InodeKind::Socket | InodeKind::Pipe => Err(Errno::EINVAL),
+            InodeKind::CharDevice
+            | InodeKind::BlockDevice
+            | InodeKind::Symlink
+            | InodeKind::Socket
+            | InodeKind::Pipe => Err(Errno::EINVAL),
             InodeKind::File => file.inode.truncate(size),
         }
     }
@@ -532,14 +758,13 @@ impl Vfs {
             Err(Errno::EBUSY | Errno::EINVAL) => return Err(Errno::EEXIST),
             result => result?,
         };
-        parent
-            .directory
-            .create(
-                &parent.name,
-                InodeKind::Directory,
-                Permissions::new(credentials.uid, credentials.gid, mode),
-            )
-            .map(|_| ())
+        parent.directory.create(
+            &parent.name,
+            InodeKind::Directory,
+            Permissions::new(credentials.uid, credentials.gid, mode),
+        )?;
+        self.invalidate_dentry(&parent.directory, &parent.name);
+        Ok(())
     }
 
     pub fn unlink(&self, path: &str) -> FsResult<()> {
@@ -554,7 +779,9 @@ impl Vfs {
         if self.is_mount_point(&parent.path) {
             return Err(Errno::EBUSY);
         }
-        parent.directory.unlink(&parent.name)
+        parent.directory.unlink(&parent.name)?;
+        self.invalidate_dentry(&parent.directory, &parent.name);
+        Ok(())
     }
 
     pub fn rmdir(&self, path: &str) -> FsResult<()> {
@@ -566,7 +793,9 @@ impl Vfs {
         if self.is_mount_point(&parent.path) {
             return Err(Errno::EBUSY);
         }
-        parent.directory.rmdir(&parent.name)
+        parent.directory.rmdir(&parent.name)?;
+        self.invalidate_dentry(&parent.directory, &parent.name);
+        Ok(())
     }
 
     pub fn rename(&self, old: &str, new: &str) -> FsResult<()> {
@@ -584,7 +813,10 @@ impl Vfs {
         }
         source
             .directory
-            .rename(&source.name, &target.directory, &target.name)
+            .rename(&source.name, &target.directory, &target.name)?;
+        self.invalidate_dentry(&source.directory, &source.name);
+        self.invalidate_dentry(&target.directory, &target.name);
+        Ok(())
     }
 
     /// The inode at `path` (for in-kernel users that hold no descriptor).
@@ -609,7 +841,9 @@ impl Vfs {
             &parent.name,
             socket,
             Permissions::new(credentials.uid, credentials.gid, 0o600),
-        )
+        )?;
+        self.invalidate_dentry(&parent.directory, &parent.name);
+        Ok(())
     }
 
     #[cfg(not(host_model))]

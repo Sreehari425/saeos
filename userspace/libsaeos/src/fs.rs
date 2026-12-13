@@ -168,3 +168,80 @@ pub fn chown(path: &str, uid: Option<u32>, gid: Option<u32>) -> Result<()> {
 pub fn rename(old: &str, new: &str) -> Result<()> {
     check(raw::rename(&c_path(old)?, &c_path(new)?)).map(|_| ())
 }
+
+pub fn symlink(target: &str, linkpath: &str) -> Result<()> {
+    let target = c_path(target)?;
+    let linkpath = c_path(linkpath)?;
+    check(unsafe {
+        raw::syscall3(
+            raw::nr::SYMLINK,
+            target.as_ptr() as u64,
+            linkpath.as_ptr() as u64,
+            0,
+        )
+    })
+    .map(|_| ())
+}
+
+pub fn link(oldpath: &str, newpath: &str) -> Result<()> {
+    let oldpath = c_path(oldpath)?;
+    let newpath = c_path(newpath)?;
+    check(unsafe {
+        raw::syscall3(
+            raw::nr::LINK,
+            oldpath.as_ptr() as u64,
+            newpath.as_ptr() as u64,
+            0,
+        )
+    })
+    .map(|_| ())
+}
+
+pub fn readlink(path: &str) -> Result<String> {
+    let path = c_path(path)?;
+    let mut buf = alloc::vec![0u8; 4096];
+    let n = check(unsafe {
+        raw::syscall3(
+            raw::nr::READLINK,
+            path.as_ptr() as u64,
+            buf.as_mut_ptr() as u64,
+            buf.len() as u64,
+        )
+    })? as usize;
+    buf.truncate(n);
+    String::from_utf8(buf).map_err(|_| Errno::EINVAL)
+}
+
+pub fn fsync(fd: i32) -> Result<()> {
+    check(unsafe { raw::syscall3(raw::nr::FSYNC, fd as u64, 0, 0) }).map(|_| ())
+}
+
+pub fn sync() -> Result<()> {
+    check(unsafe { raw::syscall3(raw::nr::SYNC, 0, 0, 0) }).map(|_| ())
+}
+
+pub fn mount(source: &str, target: &str, fstype: &str, read_only: bool) -> Result<()> {
+    let source = c_path(source)?;
+    let target = c_path(target)?;
+    let fstype = c_path(fstype)?;
+    let flags = u64::from(read_only);
+    check(unsafe {
+        raw::syscall6(
+            raw::nr::MOUNT,
+            [
+                source.as_ptr() as u64,
+                target.as_ptr() as u64,
+                fstype.as_ptr() as u64,
+                flags,
+                0,
+                0,
+            ],
+        )
+    })
+    .map(|_| ())
+}
+
+pub fn umount(target: &str) -> Result<()> {
+    let target = c_path(target)?;
+    check(unsafe { raw::syscall3(raw::nr::UMOUNT2, target.as_ptr() as u64, 0, 0) }).map(|_| ())
+}

@@ -56,21 +56,19 @@ pub fn mmap<M: UserMemory>(
             if !file.flags.contains(crate::fs::OpenFlags::READ) {
                 return Err(Errno::EACCES);
             }
-            let ram = file
-                .inode
-                .as_any()
-                .downcast_ref::<crate::fs::ramfs::RamFile>()
-                .ok_or(Errno::EINVAL)?;
+            if file.inode.kind() != crate::fs::InodeKind::File {
+                return Err(Errno::EINVAL);
+            }
             return process.mmap_file(
                 hint,
                 length,
                 protection,
                 flags & MAP_FIXED != 0,
-                ram.snapshot(),
+                file.inode.clone(),
                 offset,
+                false,
             );
         }
-        let mapping = file.inode.mmap(offset, length)?;
         if flags & (MAP_SHARED | MAP_PRIVATE) != MAP_SHARED || flags & MAP_FIXED_NOREPLACE != 0 {
             return Err(Errno::EINVAL);
         }
@@ -81,6 +79,24 @@ pub fn mmap<M: UserMemory>(
         {
             return Err(Errno::EACCES);
         }
+        if file.inode.kind() == crate::fs::InodeKind::File
+            && file
+                .inode
+                .as_any()
+                .downcast_ref::<crate::fs::ext2::Ext2Inode>()
+                .is_some()
+        {
+            return process.mmap_file(
+                hint,
+                length,
+                protection,
+                flags & MAP_FIXED != 0,
+                file.inode.clone(),
+                offset,
+                true,
+            );
+        }
+        let mapping = file.inode.mmap(offset, length)?;
         return process.mmap_device(hint, length, protection, mapping, flags & MAP_FIXED != 0);
     }
     if flags & (MAP_SHARED | MAP_PRIVATE) != MAP_PRIVATE || flags & MAP_FIXED_NOREPLACE != 0 {

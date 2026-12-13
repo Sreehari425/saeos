@@ -74,8 +74,7 @@ pub unsafe extern "C" fn stat(path: *const c_char, output: *mut Stat) -> c_int {
 
 #[c_api(header = "sys/stat.h")]
 pub unsafe extern "C" fn lstat(path: *const c_char, output: *mut Stat) -> c_int {
-    // SaeOS's VFS has no symbolic links, so both calls see the same object.
-    unsafe { stat(path, output) }
+    c_result(unsafe { raw::syscall3(nr::LSTAT, path as u64, output as u64, 0) }) as c_int
 }
 
 #[c_api(header = "sys/stat.h")]
@@ -775,12 +774,24 @@ pub unsafe extern "C" fn realpath(path: *const c_char, output: *mut c_char) -> *
 #[c_api(header = "unistd.h")]
 pub unsafe extern "C" fn readlink(
     path: *const c_char,
-    _buffer: *mut c_char,
-    _length: usize,
+    buffer: *mut c_char,
+    length: usize,
 ) -> crate::c_types::ssize_t {
-    let mut metadata = core::mem::MaybeUninit::uninit();
-    if unsafe { lstat(path, metadata.as_mut_ptr()) } == 0 {
-        set_errno(Errno::EINVAL);
-    }
-    -1
+    c_result(unsafe { raw::syscall3(nr::READLINK, path as u64, buffer as u64, length as u64) })
+        as crate::c_types::ssize_t
+}
+
+#[c_api(header = "unistd.h")]
+pub extern "C" fn fsync(fd: c_int) -> c_int {
+    c_result(unsafe { raw::syscall3(nr::FSYNC, fd as u64, 0, 0) }) as c_int
+}
+
+#[c_api(header = "unistd.h")]
+pub extern "C" fn fdatasync(fd: c_int) -> c_int {
+    c_result(unsafe { raw::syscall3(nr::FDATASYNC, fd as u64, 0, 0) }) as c_int
+}
+
+#[c_api(header = "unistd.h")]
+pub extern "C" fn sync() {
+    let _ = unsafe { raw::syscall3(nr::SYNC, 0, 0, 0) };
 }

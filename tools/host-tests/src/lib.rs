@@ -173,6 +173,9 @@ mod http_tests;
 #[path = "../../../kernel/src/random/mod.rs"]
 mod random;
 #[cfg(test)]
+#[path = "../../../kernel/src/drivers/virtio_blk.rs"]
+mod virtio_blk;
+#[cfg(test)]
 #[path = "../../../kernel/src/drivers/virtio_pci.rs"]
 mod virtio_pci;
 #[cfg(test)]
@@ -196,7 +199,13 @@ fn ssh_user_signature_cannot_replay_across_sessions() {
 }
 
 #[cfg(test)]
+mod block_tests;
+#[cfg(test)]
 mod c_abi_tests;
+#[cfg(test)]
+mod cache_tests;
+#[cfg(test)]
+mod ext2_tests;
 #[cfg(test)]
 #[path = "../../../kernel/src/drivers/keymap.rs"]
 mod keymap;

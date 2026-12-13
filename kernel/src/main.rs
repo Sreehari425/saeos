@@ -366,6 +366,7 @@ pub fn kernel_main_high(handoff: Handoff) -> ! {
     #[cfg(feature = "serial")]
     drivers::serial::enable_receive_interrupts();
     scheduler::init();
+    fs::cache::start_writeback_worker();
     drivers::fb::start_workers();
     drivers::seat::start();
     random::start();

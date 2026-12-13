@@ -1,5 +1,13 @@
 use super::TaskId;
 use alloc::collections::VecDeque;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+/// Wait-queue IDs at or above this threshold are dynamically allocated
+/// (e.g. per-lock or per-slot wait queues) and are omitted from the static
+/// shell snapshot table.
+pub const DYNAMIC_WAIT_ID_BASE: u64 = 0x1000;
+
+static NEXT_DYNAMIC_WAIT_ID: AtomicU64 = AtomicU64::new(DYNAMIC_WAIT_ID_BASE);
 
 pub struct WaitQueue {
     pub id: u64,
@@ -16,6 +24,15 @@ impl WaitQueue {
             tasks: VecDeque::new(),
             wake_seq: 0,
         }
+    }
+
+    pub fn new_dynamic() -> Self {
+        let id = NEXT_DYNAMIC_WAIT_ID.fetch_add(1, Ordering::Relaxed);
+        Self::new(id)
+    }
+
+    pub const fn is_dynamic(&self) -> bool {
+        self.id >= DYNAMIC_WAIT_ID_BASE
     }
 
     pub fn wake_seq(&self) -> u64 {
@@ -41,5 +58,17 @@ impl WaitQueue {
         } else {
             false
         }
+    }
+}
+
+impl Drop for WaitQueue {
+    fn drop(&mut self) {
+        #[cfg(not(test))]
+        debug_assert!(
+            !self.is_dynamic() || self.tasks.is_empty(),
+            "dynamic WaitQueue {} dropped with {} blocked task(s)",
+            self.id,
+            self.tasks.len()
+        );
     }
 }

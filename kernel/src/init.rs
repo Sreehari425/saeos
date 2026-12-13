@@ -26,6 +26,7 @@ pub fn kernel_init() -> ! {
     if params.flag("saeos.perf") {
         crate::perf::enable();
     }
+    crate::fs::auto_mount_cmdline();
     if params.flag("saeos.kshell") {
         #[cfg(feature = "kernel-shell")]
         {
@@ -102,6 +103,7 @@ fn no_working_init(reason: core::fmt::Arguments) -> ! {
 
 /// Called (interrupts off) when PID 1 exits or is killed.
 pub fn init_exited(status: ExitStatus) -> ! {
+    let _ = crate::fs::VFS.sync_all();
     let description = describe(status);
     crate::kinfo!(
         "init exited: {} (user-mode preemptions: {}, context switches: {})",

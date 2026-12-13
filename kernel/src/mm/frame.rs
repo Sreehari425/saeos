@@ -547,8 +547,8 @@ pub fn alloc_frame() -> Option<PhysFrame> {
             .lock()
             .allocate(AllocationOrder::ZERO, 0, u64::MAX)
             .ok();
-        // Reclaiming an image-cache reference can take the allocator lock.
-        if frame.is_some() || !super::image::reclaim() {
+        // Reclaiming an image-cache or fs-cache reference can take the allocator lock.
+        if frame.is_some() || (!super::image::reclaim() && !crate::fs::cache::reclaim()) {
             return frame;
         }
     }

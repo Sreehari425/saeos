@@ -160,14 +160,25 @@ pub fn mmap_file(
     length: u64,
     protection: Protection,
     fixed: bool,
-    source: Arc<crate::fs::ramfs::FileSnapshot>,
+    inode: Arc<dyn crate::fs::Inode>,
     offset: u64,
+    shared: bool,
 ) -> Result<u64, Errno> {
     use crate::exec::elf::{LoadPlan, Segment, SegmentFlags};
-    use crate::mm::image::Image;
-    let available = (source.bytes().len() as u64)
-        .checked_sub(offset)
-        .ok_or(Errno::EINVAL)?;
+    use crate::mm::image::{Image, ImageSource};
+    let (source, file_len) =
+        if let Some(ram) = inode.as_any().downcast_ref::<crate::fs::ramfs::RamFile>() {
+            if shared {
+                return Err(Errno::EINVAL);
+            }
+            let snap = ram.snapshot();
+            let len = snap.bytes().len() as u64;
+            (ImageSource::RamSnapshot(snap), len)
+        } else {
+            let len = inode.stat().size;
+            (ImageSource::Inode(inode), len)
+        };
+    let available = file_len.checked_sub(offset).ok_or(Errno::EINVAL)?;
     let size = length
         .checked_next_multiple_of(PAGE_SIZE)
         .ok_or(Errno::ENOMEM)?;
@@ -201,6 +212,7 @@ pub fn mmap_file(
                 phnum: 0,
                 segments: alloc::vec![segment],
             },
+            shared,
         })
         .map_err(|_| Errno::ENOMEM)?;
         for span in &change.replaced {

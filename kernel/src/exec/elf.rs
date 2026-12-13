@@ -255,6 +255,249 @@ pub fn program(
     ))
 }
 
+/// Validate an ELF64 executable directly from an `Inode`, reading only the ELF
+/// header, program headers, optional `PT_INTERP`, and optional `PT_DYNAMIC`
+/// without copying the entire binary into RAM.
+#[cfg(not(host_model))]
+pub fn program_from_inode(
+    inode: &dyn crate::fs::Inode,
+    user_top: u64,
+    interpreter: bool,
+) -> Result<(LoadPlan, Option<alloc::string::String>), Errno> {
+    use alloc::string::ToString;
+    let file_len = inode.stat().size;
+    if file_len < 64 {
+        return Err(Errno::ENOEXEC);
+    }
+    let mut ehdr = [0u8; 64];
+    let mut filled = 0;
+    while filled < 64 {
+        match inode.read_at(filled as u64, &mut ehdr[filled..])? {
+            0 => return Err(Errno::ENOEXEC),
+            n => filled += n,
+        }
+    }
+    if &ehdr[0..4] != b"\x7fELF"
+        || ehdr[4] != 2
+        || ehdr[5] != 1
+        || ehdr[6] != 1
+        || u16_at(&ehdr, 18)? != 62
+        || u32_at(&ehdr, 20)? != 1
+    {
+        return Err(Errno::ENOEXEC);
+    }
+    let bias = match (u16_at(&ehdr, 16)?, interpreter) {
+        (ET_EXEC, false) => 0,
+        (3, false) => PIE_BASE,
+        (3, true) => INTERP_BASE,
+        _ => return Err(Errno::ENOEXEC),
+    };
+    let relocate = |address: u64| address.checked_add(bias).ok_or(Errno::ENOEXEC);
+    let entry = relocate(u64_at(&ehdr, 24)?)?;
+    let phoff = u64_at(&ehdr, 32)?;
+    let phentsize = usize::from(u16_at(&ehdr, 54)?);
+    let phnum = usize::from(u16_at(&ehdr, 56)?);
+    if phentsize != saeos_elf::PHENT || phnum == 0 || phnum > 1024 {
+        return Err(Errno::ENOEXEC);
+    }
+    let ph_bytes = phnum.checked_mul(phentsize).ok_or(Errno::ENOEXEC)?;
+    if phoff
+        .checked_add(ph_bytes as u64)
+        .is_none_or(|end| end > file_len)
+    {
+        return Err(Errno::ENOEXEC);
+    }
+    let mut ph_buf = alloc::vec![0u8; ph_bytes];
+    let mut read_ph = 0;
+    while read_ph < ph_bytes {
+        match inode.read_at(phoff + read_ph as u64, &mut ph_buf[read_ph..])? {
+            0 => return Err(Errno::ENOEXEC),
+            n => read_ph += n,
+        }
+    }
+
+    let mut path: Option<alloc::string::String> = None;
+    let mut dynamic = None;
+    let mut segments: Vec<Segment> = Vec::new();
+    let mut phdr_vaddr = None;
+    for header in ph_buf.chunks_exact(phentsize) {
+        let kind = u32_at(header, 0)?;
+        let flags = u32_at(header, 4)?;
+        let offset = u64_at(header, 8)?;
+        let vaddr = u64_at(header, 16)?;
+        let file_size = u64_at(header, 32)?;
+        let mem_size = u64_at(header, 40)?;
+        match kind {
+            PT_INTERP => {
+                if interpreter || path.is_some() || !(2..=4096).contains(&file_size) {
+                    return Err(Errno::ENOEXEC);
+                }
+                if offset
+                    .checked_add(file_size)
+                    .is_none_or(|end| end > file_len)
+                {
+                    return Err(Errno::ENOEXEC);
+                }
+                let mut ibuf = alloc::vec![0u8; file_size as usize];
+                let mut got = 0;
+                while got < ibuf.len() {
+                    match inode.read_at(offset + got as u64, &mut ibuf[got..])? {
+                        0 => return Err(Errno::ENOEXEC),
+                        n => got += n,
+                    }
+                }
+                let name = core::ffi::CStr::from_bytes_with_nul(&ibuf)
+                    .ok()
+                    .and_then(|s| s.to_str().ok())
+                    .ok_or(Errno::ENOEXEC)?;
+                if !name.starts_with('/') {
+                    return Err(Errno::ENOEXEC);
+                }
+                path = Some(name.to_string());
+            }
+            PT_DYNAMIC => {
+                if dynamic.is_some()
+                    || file_size < 16
+                    || file_size % 16 != 0
+                    || file_size > mem_size
+                {
+                    return Err(Errno::ENOEXEC);
+                }
+                dynamic = Some((relocate(vaddr)?, offset, file_size));
+            }
+            PT_PHDR => phdr_vaddr = Some(relocate(vaddr)?),
+            PT_LOAD => {}
+            _ => continue,
+        }
+        if kind != PT_LOAD || mem_size == 0 {
+            continue;
+        }
+        let align = u64_at(header, 48)?;
+        if align > 1
+            && (!align.is_power_of_two() || vaddr % align != offset % align || bias % align != 0)
+        {
+            return Err(Errno::ENOEXEC);
+        }
+        let vaddr = relocate(vaddr)?;
+        let flags = SegmentFlags {
+            read: flags & PF_R != 0,
+            write: flags & PF_W != 0,
+            execute: flags & PF_X != 0,
+        };
+        let file_end = offset.checked_add(file_size).ok_or(Errno::ENOEXEC)?;
+        let mem_end = vaddr.checked_add(mem_size).ok_or(Errno::ENOEXEC)?;
+        if file_size > mem_size
+            || file_end > file_len
+            || vaddr % PAGE_SIZE != offset % PAGE_SIZE
+            || (flags.write && flags.execute)
+            || vaddr < PAGE_SIZE
+        {
+            return Err(Errno::ENOEXEC);
+        }
+        let start = vaddr & !(PAGE_SIZE - 1);
+        let end = mem_end
+            .checked_next_multiple_of(PAGE_SIZE)
+            .ok_or(Errno::ENOEXEC)?;
+        if end > user_top
+            || segments
+                .iter()
+                .any(|other| start < other.end && other.start < end)
+        {
+            return Err(Errno::ENOEXEC);
+        }
+        segments.try_reserve(1).map_err(|_| Errno::ENOMEM)?;
+        segments.push(Segment {
+            start,
+            end,
+            flags,
+            vaddr,
+            file_offset: offset,
+            file_size,
+            mem_size,
+        });
+    }
+    if segments.is_empty() {
+        return Err(Errno::ENOEXEC);
+    }
+    let executable = |address: u64| {
+        segments.iter().any(|segment| {
+            segment.flags.execute
+                && segment.vaddr <= address
+                && address < segment.vaddr + segment.mem_size
+        })
+    };
+    if !executable(entry) {
+        return Err(Errno::ENOEXEC);
+    }
+    let phdr_vaddr = phdr_vaddr
+        .or_else(|| {
+            segments
+                .iter()
+                .find(|segment| {
+                    segment.file_offset <= phoff
+                        && phoff + (phnum * saeos_elf::PHENT) as u64
+                            <= segment.file_offset + segment.file_size
+                })
+                .map(|segment| segment.vaddr + (phoff - segment.file_offset))
+        })
+        .unwrap_or(0);
+    if (bias != 0 || path.is_some()) && dynamic.is_none() {
+        return Err(Errno::ENOEXEC);
+    }
+    if let Some((address, offset, size)) = dynamic {
+        let covers = |addr: u64, off: u64, len: u64| {
+            segments.iter().any(|seg| {
+                seg.flags.read
+                    && off >= seg.file_offset
+                    && off
+                        .checked_add(len)
+                        .is_some_and(|end| end <= seg.file_offset + seg.file_size)
+                    && seg.vaddr + (off - seg.file_offset) == addr
+            })
+        };
+        if !phdr_vaddr.is_multiple_of(8)
+            || !covers(address, offset, size)
+            || !covers(phdr_vaddr, phoff, (phnum * saeos_elf::PHENT) as u64)
+        {
+            return Err(Errno::ENOEXEC);
+        }
+        if !interpreter && path.is_none() {
+            if size > 64 * 1024 {
+                return Err(Errno::ENOEXEC);
+            }
+            let mut dbuf = alloc::vec![0u8; size as usize];
+            let mut got = 0;
+            while got < dbuf.len() {
+                match inode.read_at(offset + got as u64, &mut dbuf[got..])? {
+                    0 => return Err(Errno::ENOEXEC),
+                    n => got += n,
+                }
+            }
+            let mut pie = false;
+            for tag in dbuf.chunks_exact(16) {
+                match u64_at(tag, 0)? {
+                    0 => break,
+                    1 => return Err(Errno::ENOEXEC),
+                    0x6ffffffb => pie = u64_at(tag, 8)? & 0x08000000 != 0,
+                    _ => {}
+                }
+            }
+            if !pie || bias == 0 {
+                return Err(Errno::ENOEXEC);
+            }
+        }
+    }
+    Ok((
+        LoadPlan {
+            entry,
+            phdr_vaddr,
+            phnum: phnum as u64,
+            segments,
+        },
+        path,
+    ))
+}
+
 impl LoadPlan {
     /// The bytes of page `page` (a page-aligned address inside `segment`)
     /// as loaded: file bytes where the segment has them, zero elsewhere.

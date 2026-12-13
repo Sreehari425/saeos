@@ -20,6 +20,7 @@ mod process_memory;
 mod pty;
 mod smp_stress;
 mod ssh;
+mod storage;
 mod tcp_pty;
 mod terminal_io;
 mod threads;
@@ -80,6 +81,9 @@ fn main(args: Args) -> i32 {
             return 0;
         }
         Some(b"vfio") => return vfio::run(args.get(2)),
+        Some(b"storage-write") => return storage::run_write(args.get(2)),
+        Some(b"storage-verify") => return storage::run_verify(args.get(2)),
+        Some(b"storage-bench") => return storage::run_bench(args.get(2)),
         Some(b"ssh-window") => return ssh::run(true),
         Some(b"ssh-relay") => return ssh::run(false),
         Some(b"terminal-io") => return terminal_io::run(),

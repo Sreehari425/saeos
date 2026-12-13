@@ -77,6 +77,26 @@ target = "/bin/mv"
 mode = 0o755
 
 [[file]]
+source = "target/x86_64-saeos/release/ln"
+target = "/bin/ln"
+mode = 0o755
+
+[[file]]
+source = "target/x86_64-saeos/release/mount"
+target = "/bin/mount"
+mode = 0o755
+
+[[file]]
+source = "target/x86_64-saeos/release/umount"
+target = "/bin/umount"
+mode = 0o755
+
+[[file]]
+source = "target/x86_64-saeos/release/sync"
+target = "/bin/sync"
+mode = 0o755
+
+[[file]]
 source = "target/x86_64-saeos/release/stat"
 target = "/bin/stat"
 mode = 0o755

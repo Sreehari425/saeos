@@ -21,7 +21,7 @@ use crate::fs::Errno;
 use crate::fs::credentials::Credentials;
 use crate::fs::inode::Inode;
 use crate::fs::ramfs::RamFile;
-use crate::mm::image::Image;
+use crate::mm::image::{Image, ImageSource};
 use crate::mm::paging::{AddressSpace, PageFlags, phys_to_virt};
 use crate::mm::uaccess::USER_TOP;
 use crate::mm::{PhysAddr, PhysFrame, VirtAddr, frame};
@@ -40,8 +40,8 @@ const STACK_WORKING_PAGES: u64 = 4;
 pub const USER_STACK_GUARD: u64 = USER_STACK_TOP - (USER_STACK_PAGES + 1) * PAGE;
 /// Bound the combined argument and environment data independently of stack size.
 const ARGUMENT_LIMIT: usize = 32 * 1024;
-/// Largest program file accepted.
-const MAX_PROGRAM_SIZE: u64 = 256 * 1024 * 1024;
+/// Largest program file accepted (2 GiB for demand-paged LLVM binaries).
+const MAX_PROGRAM_SIZE: u64 = 2 * 1024 * 1024 * 1024;
 
 pub(crate) fn eager_requested() -> bool {
     crate::cmdline::params().flag("saeos.exec.eager")
@@ -176,29 +176,49 @@ pub fn prepare_as(
         .as_any()
         .downcast_ref::<RamFile>()
         .map(RamFile::snapshot);
-    let fallback;
-    let file = if let Some(snapshot) = &snapshot {
-        snapshot.bytes()
-    } else {
-        fallback = read_program(inode.as_ref())?;
-        &fallback
-    };
-    if file.len() as u64 > MAX_PROGRAM_SIZE {
-        return Err(Errno::ENOEXEC);
-    }
-    let (plan, path_interp) = elf::program(file, USER_STACK_GUARD, false)?;
-    let interpreter = if let Some(name) = path_interp {
-        let inode = crate::fs::VFS.executable(name, credentials)?;
-        let source = inode
-            .as_any()
-            .downcast_ref::<RamFile>()
-            .ok_or(Errno::ENOEXEC)?
-            .snapshot();
-        if source.bytes().len() as u64 > MAX_PROGRAM_SIZE {
-            return Err(Errno::ENOEXEC);
+    let eager = eager_requested();
+    let mut fallback = Vec::new();
+    let (plan, path_interp): (elf::LoadPlan, Option<alloc::string::String>) =
+        if let Some(snapshot) = &snapshot {
+            if snapshot.bytes().len() as u64 > MAX_PROGRAM_SIZE {
+                return Err(Errno::ENOEXEC);
+            }
+            let (p, interp) = elf::program(snapshot.bytes(), USER_STACK_GUARD, false)?;
+            (p, interp.map(alloc::string::ToString::to_string))
+        } else if !eager {
+            if inode.stat().size > MAX_PROGRAM_SIZE {
+                return Err(Errno::ENOEXEC);
+            }
+            elf::program_from_inode(inode.as_ref(), USER_STACK_GUARD, false)?
+        } else {
+            fallback = read_program(inode.as_ref())?;
+            let (p, interp) = elf::program(&fallback, USER_STACK_GUARD, false)?;
+            (p, interp.map(alloc::string::ToString::to_string))
+        };
+    let interpreter = if let Some(name) = path_interp.as_deref() {
+        let interp_inode = crate::fs::VFS.executable(name, credentials)?;
+        if let Some(ram) = interp_inode.as_any().downcast_ref::<RamFile>() {
+            let source = ram.snapshot();
+            if source.bytes().len() as u64 > MAX_PROGRAM_SIZE {
+                return Err(Errno::ENOEXEC);
+            }
+            let (plan, _) = elf::program(source.bytes(), USER_STACK_GUARD, true)?;
+            Some(Image {
+                source: ImageSource::RamSnapshot(source),
+                plan,
+                shared: false,
+            })
+        } else {
+            if interp_inode.stat().size > MAX_PROGRAM_SIZE {
+                return Err(Errno::ENOEXEC);
+            }
+            let (plan, _) = elf::program_from_inode(interp_inode.as_ref(), USER_STACK_GUARD, true)?;
+            Some(Image {
+                source: ImageSource::Inode(interp_inode),
+                plan,
+                shared: false,
+            })
         }
-        let (plan, _) = elf::program(source.bytes(), USER_STACK_GUARD, true)?;
-        Some(Image { source, plan })
     } else {
         None
     };
@@ -233,16 +253,25 @@ pub fn prepare_as(
     let mut space = AddressSpace::new().map_err(|_| Errno::ENOMEM)?;
     let mut copied = 0;
     let mut frames = 0;
-    if let Some(snapshot) = snapshot.as_ref().filter(|_| !eager_requested()) {
+    if !eager {
+        let source = match snapshot {
+            Some(s) => ImageSource::RamSnapshot(s),
+            None => ImageSource::Inode(inode),
+        };
         space.bind_image(
             0,
             Arc::try_new(Image {
-                source: snapshot.clone(),
+                source,
                 plan,
+                shared: false,
             })
             .map_err(|_| Errno::ENOMEM)?,
         );
     } else {
+        let file = match &snapshot {
+            Some(s) => s.bytes(),
+            None => &fallback,
+        };
         for segment in &plan.segments {
             for page_address in (segment.start..segment.end).step_by(PAGE as usize) {
                 let (frame, page) = new_page()?;

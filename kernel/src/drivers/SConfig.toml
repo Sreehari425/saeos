@@ -76,6 +76,14 @@ feature = "e1000"
 help = "Enable the QEMU 82540EM driver and IPv4 networking. Uses procfs for interface and resolver configuration."
 
 [[option]]
+id = "virtio_blk"
+name = "VirtIO block storage"
+type = "bool"
+default = true
+feature = "virtio-blk"
+help = "Enable modern VirtIO PCI block devices (/dev/vda, GPT partitions)."
+
+[[option]]
 id = "virtio_rng"
 name = "VirtIO entropy"
 type = "bool"

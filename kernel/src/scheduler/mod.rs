@@ -117,6 +117,9 @@ pub fn waitqueue_snapshots() -> Vec<(u64, usize)> {
 /// context) may add an entry; wake paths, which can run in an interrupt
 /// handler, only update existing ones so they never allocate.
 fn record_waitqueue(queue: &WaitQueue, may_insert: bool) {
+    if queue.is_dynamic() {
+        return;
+    }
     let mut snapshots = WAIT_QUEUE_SNAPSHOT.lock();
     if let Some((_, length)) = snapshots.iter_mut().find(|(id, _)| *id == queue.id) {
         *length = queue.len();

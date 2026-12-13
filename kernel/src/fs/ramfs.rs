@@ -466,10 +466,38 @@ impl Inode for RamDir {
                 RamDir::new(&self.shared, self.this.clone(), permissions, mtime_ns)
             }
             // Device nodes live in devfs.
-            InodeKind::CharDevice | InodeKind::Socket | InodeKind::Pipe => {
+            InodeKind::CharDevice
+            | InodeKind::BlockDevice
+            | InodeKind::Symlink
+            | InodeKind::Socket
+            | InodeKind::Pipe => {
                 return Err(Errno::EINVAL);
             }
         };
+        entries.insert(name.to_string(), inode.clone());
+        self.mtime_ns.store(mtime_ns, Ordering::Relaxed);
+        Ok(inode)
+    }
+
+    fn symlink(
+        &self,
+        name: &str,
+        target: &str,
+        permissions: Permissions,
+    ) -> FsResult<Arc<dyn Inode>> {
+        check_name(name)?;
+        let mut entries = self.entries.lock();
+        if entries.contains_key(name) {
+            return Err(Errno::EEXIST);
+        }
+        let mtime_ns = self.shared.mtime_now();
+        let inode: Arc<dyn Inode> = Arc::new(RamSymlink {
+            ino: self.shared.allocate_ino(),
+            fs_id: self.shared.fs_id,
+            target: target.to_string(),
+            permissions: Mutex::new(permissions),
+            mtime_ns,
+        });
         entries.insert(name.to_string(), inode.clone());
         self.mtime_ns.store(mtime_ns, Ordering::Relaxed);
         Ok(inode)
@@ -589,6 +617,10 @@ impl Inode for RamDir {
         Ok(())
     }
 
+    fn cacheable_lookups(&self) -> bool {
+        true
+    }
+
     fn entries(&self) -> FsResult<Vec<DirEntry>> {
         Ok(self
             .entries
@@ -603,6 +635,44 @@ impl Inode for RamDir {
                 }
             })
             .collect())
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+struct RamSymlink {
+    ino: u64,
+    fs_id: u64,
+    target: String,
+    permissions: Mutex<Permissions>,
+    mtime_ns: u64,
+}
+
+impl Inode for RamSymlink {
+    fn stat(&self) -> Stat {
+        Stat {
+            ino: self.ino,
+            fs_id: self.fs_id,
+            kind: InodeKind::Symlink,
+            size: self.target.len() as u64,
+            nlink: 1,
+            mtime_ns: self.mtime_ns,
+            permissions: self.permissions(),
+        }
+    }
+
+    fn permissions(&self) -> Permissions {
+        *self.permissions.lock()
+    }
+
+    fn kind(&self) -> InodeKind {
+        InodeKind::Symlink
+    }
+
+    fn readlink(&self) -> FsResult<String> {
+        Ok(self.target.clone())
     }
 
     fn as_any(&self) -> &dyn Any {

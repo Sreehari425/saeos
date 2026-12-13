@@ -85,7 +85,7 @@ pub fn sleep_ms(milliseconds: u64) {
 ///
 /// Lock order: `queue`, then the scheduler. `condition` runs with neither
 /// held and must not block.
-pub fn wait_event(queue: &'static IrqSpinMutex<WaitQueue>, mut condition: impl FnMut() -> bool) {
+pub fn wait_event(queue: &IrqSpinMutex<WaitQueue>, mut condition: impl FnMut() -> bool) {
     wait_event_with(queue, || {
         if condition() {
             ControlFlow::Break(())
@@ -96,7 +96,7 @@ pub fn wait_event(queue: &'static IrqSpinMutex<WaitQueue>, mut condition: impl F
 }
 
 fn wait_event_with<T>(
-    queue: &'static IrqSpinMutex<WaitQueue>,
+    queue: &IrqSpinMutex<WaitQueue>,
     mut check: impl FnMut() -> ControlFlow<T, Option<u64>>,
 ) -> T {
     loop {
@@ -146,7 +146,7 @@ fn wait_event_with<T>(
 }
 
 /// Wake the longest-waiting task on `queue`. Safe from interrupt handlers.
-pub fn wake_one(queue: &'static IrqSpinMutex<WaitQueue>) -> Option<TaskId> {
+pub fn wake_one(queue: &IrqSpinMutex<WaitQueue>) -> Option<TaskId> {
     let mut queue = queue.lock();
     queue.note_wake();
     if queue.is_empty() {
@@ -158,7 +158,7 @@ pub fn wake_one(queue: &'static IrqSpinMutex<WaitQueue>) -> Option<TaskId> {
 }
 
 /// Wake every task on `queue`. Safe from interrupt handlers.
-pub fn wake_all(queue: &'static IrqSpinMutex<WaitQueue>) -> usize {
+pub fn wake_all(queue: &IrqSpinMutex<WaitQueue>) -> usize {
     let mut queue = queue.lock();
     queue.note_wake();
     if queue.is_empty() {

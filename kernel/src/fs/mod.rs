@@ -31,9 +31,12 @@
 //! also compiled into the host model (`tools/host-tests`) and tested there.
 
 pub mod block;
+pub mod cache;
 pub mod credentials;
+pub mod dcache;
 pub mod devfs;
 pub mod errno;
+pub mod ext2;
 pub mod file;
 pub mod initramfs;
 pub mod inode;

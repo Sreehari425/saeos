@@ -2,7 +2,7 @@
 
 use super::{PhysAddr, PhysFrame, frame, paging::phys_to_virt};
 use crate::exec::elf::{LoadPlan, PAGE_SIZE};
-use crate::fs::{Errno, ramfs::FileSnapshot};
+use crate::fs::{Errno, Inode, ext2::Ext2Inode, ramfs::FileSnapshot};
 use crate::perf;
 use crate::sync::IrqSpinMutex;
 use alloc::{sync::Arc, vec::Vec};
@@ -174,10 +174,18 @@ pub(crate) fn invalidate(generation: u64) {
     }
 }
 
+pub enum ImageSource {
+    RamSnapshot(Arc<FileSnapshot>),
+    Inode(Arc<dyn Inode>),
+}
+
 pub struct Image {
-    pub source: Arc<FileSnapshot>,
-    /// The ELF load plan validated against this source.
+    pub source: ImageSource,
+    /// The ELF load plan (or single-segment mmap plan) validated against this source.
     pub plan: LoadPlan,
+    /// True for `MAP_SHARED` file mappings (writable pages map directly to the
+    /// shared page-cache frame rather than copy-on-write).
+    pub shared: bool,
 }
 
 impl Image {
@@ -198,43 +206,89 @@ impl Image {
             perf::EXEC_FRAMES.add(1);
             return Ok((frame, false));
         }
-        let key = Key {
-            generation: self.source.id(),
-            page: (segment.file_offset & !(PAGE_SIZE - 1)) + (address - segment.start),
-            first: segment.vaddr.saturating_sub(address) as u16,
-            end: (segment.vaddr + segment.file_size - address).min(PAGE_SIZE) as u16,
-        };
-        if let Some(frame) = CACHE
-            .lock()
-            .set(key)
-            .and_then(|set| set.find(key)?.retain())
-        {
-            perf::HITS.add(1);
-            return Ok((frame, true));
+
+        let file_page = (segment.file_offset & !(PAGE_SIZE - 1)) + (address - segment.start);
+        let first = segment.vaddr.saturating_sub(address) as usize;
+        let end = (segment.vaddr + segment.file_size - address).min(PAGE_SIZE) as usize;
+
+        match &self.source {
+            ImageSource::RamSnapshot(snapshot) => {
+                let key = Key {
+                    generation: snapshot.id(),
+                    page: file_page,
+                    first: first as u16,
+                    end: end as u16,
+                };
+                if let Some(frame) = CACHE
+                    .lock()
+                    .set(key)
+                    .and_then(|set| set.find(key)?.retain())
+                {
+                    perf::HITS.add(1);
+                    return Ok((frame, !self.shared));
+                }
+                perf::MISSES.add(1);
+                let frame = frame::alloc_frame_zeroed().ok_or(Errno::ENOMEM)?;
+                perf::EXEC_FRAMES.add(1);
+                let page = unsafe { &mut *(phys_to_virt(PhysAddr(frame.0)).0 as *mut [u8; 4096]) };
+                let copied = segment.copy_file_bytes(snapshot.bytes(), address, page);
+                perf::EXEC_BYTES.add(copied as u64);
+                Ok(self.publish(snapshot, key, frame))
+            }
+            ImageSource::Inode(inode) => {
+                // Unified PageCache fast path for full aligned pages on EXT2:
+                // share the PageCache's own PhysFrame directly (zero double-buffering).
+                if first == 0
+                    && (end == PAGE_SIZE as usize || self.shared)
+                    && let Some(ext2) = inode.as_any().downcast_ref::<Ext2Inode>()
+                {
+                    let page_idx = file_page / PAGE_SIZE;
+                    let cached_page = if self.shared && segment.flags.write {
+                        ext2.get_page_writable(page_idx)?
+                    } else {
+                        ext2.get_page(page_idx)?
+                    };
+                    if let Some(frame) = cached_page.retain_phys_frame() {
+                        perf::HITS.add(1);
+                        return Ok((frame, !self.shared));
+                    }
+                }
+                // Partial edge page (e.g. `.data`/`.bss` boundary) or non-ext2 inode:
+                // populate a private frame via `read_at`.
+                let frame = frame::alloc_frame_zeroed().ok_or(Errno::ENOMEM)?;
+                perf::EXEC_FRAMES.add(1);
+                let page = unsafe { &mut *(phys_to_virt(PhysAddr(frame.0)).0 as *mut [u8; 4096]) };
+                let mut filled = 0usize;
+                let want = end.saturating_sub(first);
+                let read_off = file_page + first as u64;
+                while filled < want {
+                    match inode.read_at(read_off + filled as u64, &mut page[first + filled..end])? {
+                        0 => break,
+                        n => filled += n,
+                    }
+                }
+                perf::EXEC_BYTES.add(filled as u64);
+                Ok((frame, false))
+            }
         }
-        perf::MISSES.add(1);
-        let frame = frame::alloc_frame_zeroed().ok_or(Errno::ENOMEM)?;
-        perf::EXEC_FRAMES.add(1);
-        // This frame is private until the cache publishes it below.
-        let page = unsafe { &mut *(phys_to_virt(PhysAddr(frame.0)).0 as *mut [u8; 4096]) };
-        let copied = segment.copy_file_bytes(self.source.bytes(), address, page);
-        perf::EXEC_BYTES.add(copied as u64);
-        Ok(self.publish(key, frame))
     }
 
-    fn publish(&self, key: Key, frame: PhysFrame) -> (PhysFrame, bool) {
+    fn publish(
+        &self,
+        snapshot: &Arc<FileSnapshot>,
+        key: Key,
+        frame: PhysFrame,
+    ) -> (PhysFrame, bool) {
         let mut cache = CACHE.lock();
         let Some(set) = cache.set(key) else {
             return (frame, false);
         };
         if let Some(entry) = set.find(key) {
-            // Another CPU filled this page while we wrote the private frame.
             if let Some(shared) = entry.retain() {
                 drop(cache);
                 frame::free_frame(frame);
-                return (shared, true);
+                return (shared, !self.shared);
             }
-            // A saturated reference count can use the private frame.
             return (frame, false);
         }
         if frame::frame_get(frame).is_err() {
@@ -245,12 +299,12 @@ impl Image {
             frame,
             referenced: true,
         });
-        self.source.mark_cached();
+        snapshot.mark_cached();
         drop(cache);
         if let Some(victim) = victim {
             frame::free_frame(victim);
         }
-        (frame, true)
+        (frame, !self.shared)
     }
 }
 
@@ -283,7 +337,8 @@ pub(crate) fn cache_test() -> bool {
     let generation = source.id();
     let base = 0x400000;
     let image = Image {
-        source,
+        source: ImageSource::RamSnapshot(source),
+        shared: false,
         plan: LoadPlan {
             entry: base,
             phdr_vaddr: 0,

@@ -4,6 +4,7 @@
 //! as files; `/dev/dsp` and `/dev/fb0` hand each open its own inode
 //! (`sound/mod.rs`, `drivers/fb.rs`).
 
+use super::block::{BlockDevice, registered_devices};
 use super::credentials::{Credentials, Permissions};
 use super::errno::{Errno, FsResult};
 use super::file::OpenFlags;
@@ -347,6 +348,17 @@ impl DevFs {
         let pts = PtyDirectory::new(fs_id, sessions);
         nodes.push(("ptmx".to_string(), Arc::new(PtyMux::new(pts.clone()))));
         nodes.push(("pts".to_string(), pts));
+        for (idx, (name, device)) in registered_devices().into_iter().enumerate() {
+            nodes.push((
+                name,
+                Arc::new(BlockDeviceNode {
+                    ino: (1u64 << 35) + idx as u64,
+                    fs_id,
+                    device,
+                    permissions: Mutex::new(Permissions::root(0o600)),
+                }),
+            ));
+        }
         Arc::new(Self {
             root: Arc::new(DeviceDirectory {
                 ino: 1,
@@ -354,6 +366,116 @@ impl DevFs {
                 nodes,
             }),
         })
+    }
+}
+
+struct BlockDeviceNode {
+    ino: u64,
+    fs_id: u64,
+    device: Arc<dyn BlockDevice>,
+    permissions: Mutex<Permissions>,
+}
+
+impl Inode for BlockDeviceNode {
+    fn stat(&self) -> Stat {
+        Stat {
+            ino: self.ino,
+            fs_id: self.fs_id,
+            kind: InodeKind::BlockDevice,
+            size: self.device.capacity_bytes(),
+            nlink: 1,
+            mtime_ns: 0,
+            permissions: self.permissions(),
+        }
+    }
+
+    fn permissions(&self) -> Permissions {
+        *self.permissions.lock()
+    }
+
+    fn update_permissions(
+        &self,
+        change: &dyn Fn(&mut Permissions) -> FsResult<()>,
+    ) -> FsResult<()> {
+        change(&mut self.permissions.lock())
+    }
+
+    fn kind(&self) -> InodeKind {
+        InodeKind::BlockDevice
+    }
+
+    fn seekable(&self) -> bool {
+        true
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> FsResult<usize> {
+        let cap = self.device.capacity_bytes();
+        if offset >= cap || buf.is_empty() {
+            return Ok(0);
+        }
+        let to_read = (buf.len() as u64).min(cap - offset) as usize;
+        let bs = self.device.block_size();
+        if (offset as usize).is_multiple_of(bs) && to_read.is_multiple_of(bs) {
+            self.device
+                .read_blocks(offset / bs as u64, &mut buf[..to_read])?;
+            return Ok(to_read);
+        }
+        let mut scratch = alloc::vec![0u8; bs];
+        let mut done = 0usize;
+        while done < to_read {
+            let pos = offset + done as u64;
+            let lba = pos / bs as u64;
+            let off_in_blk = (pos % bs as u64) as usize;
+            let take = (bs - off_in_blk).min(to_read - done);
+            self.device.read_block(lba, &mut scratch)?;
+            buf[done..done + take].copy_from_slice(&scratch[off_in_blk..off_in_blk + take]);
+            done += take;
+        }
+        Ok(to_read)
+    }
+
+    fn write_at(&self, offset: u64, buf: &[u8]) -> FsResult<usize> {
+        if self.device.is_read_only() {
+            return Err(Errno::EROFS);
+        }
+        let cap = self.device.capacity_bytes();
+        if offset >= cap || buf.is_empty() {
+            return Ok(0);
+        }
+        let to_write = (buf.len() as u64).min(cap - offset) as usize;
+        let bs = self.device.block_size();
+        if (offset as usize).is_multiple_of(bs) && to_write.is_multiple_of(bs) {
+            self.device
+                .write_blocks(offset / bs as u64, &buf[..to_write])?;
+            return Ok(to_write);
+        }
+        let mut scratch = alloc::vec![0u8; bs];
+        let mut done = 0usize;
+        while done < to_write {
+            let pos = offset + done as u64;
+            let lba = pos / bs as u64;
+            let off_in_blk = (pos % bs as u64) as usize;
+            let take = (bs - off_in_blk).min(to_write - done);
+            if take < bs {
+                self.device.read_block(lba, &mut scratch)?;
+            }
+            scratch[off_in_blk..off_in_blk + take].copy_from_slice(&buf[done..done + take]);
+            self.device.write_block(lba, &scratch)?;
+            done += take;
+        }
+        Ok(to_write)
+    }
+
+    fn sync(&self, _data_only: bool) -> FsResult<()> {
+        self.device.flush()
+    }
+
+    fn as_block_device(&self) -> Option<Arc<dyn BlockDevice>> {
+        Some(self.device.clone())
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
     }
 }
 

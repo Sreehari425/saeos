@@ -7,6 +7,7 @@
 //! for an inode that does not support it, so each filesystem implements only
 //! what it supports.
 
+use super::block::BlockDevice;
 use super::credentials::{Credentials, Permissions};
 use super::errno::{Errno, FsResult};
 use super::file::OpenFlags;
@@ -37,6 +38,8 @@ pub enum InodeKind {
     File,
     Directory,
     CharDevice,
+    BlockDevice,
+    Symlink,
     Socket,
     Pipe,
 }
@@ -133,6 +136,43 @@ pub trait Inode: Send + Sync + Any {
         Err(Errno::ENOTDIR)
     }
 
+    /// Create a symbolic link named `name` pointing to `target`.
+    fn symlink(
+        &self,
+        _name: &str,
+        _target: &str,
+        _permissions: Permissions,
+    ) -> FsResult<Arc<dyn Inode>> {
+        Err(Errno::EOPNOTSUPP)
+    }
+
+    /// Read the target path of a symbolic link.
+    fn readlink(&self) -> FsResult<String> {
+        Err(Errno::EINVAL)
+    }
+
+    /// Create a hard link named `name` in this directory pointing to `target`
+    /// (which the VFS guarantees is on the same filesystem).
+    fn link(&self, _name: &str, _target: &Arc<dyn Inode>) -> FsResult<()> {
+        Err(Errno::EOPNOTSUPP)
+    }
+
+    /// Flush dirty file data (and metadata when `data_only` is false) to stable storage.
+    fn sync(&self, _data_only: bool) -> FsResult<()> {
+        Ok(())
+    }
+
+    /// Underlying block device if this inode is a block device node.
+    fn as_block_device(&self) -> Option<Arc<dyn BlockDevice>> {
+        None
+    }
+
+    /// Whether positive and negative directory lookups on this directory may
+    /// be cached in the VFS dentry cache.
+    fn cacheable_lookups(&self) -> bool {
+        false
+    }
+
     /// Whether `lseek` works: files and directories, not streams. A device
     /// that is memory (`/dev/fb0`) says yes.
     fn seekable(&self) -> bool {
@@ -219,6 +259,16 @@ pub trait FileSystem: Send + Sync {
     /// Whether to report this filesystem as a read-only mount.
     fn is_read_only(&self) -> bool {
         false
+    }
+
+    /// Flush all dirty data and metadata for this filesystem to stable storage.
+    fn sync(&self) -> FsResult<()> {
+        Ok(())
+    }
+
+    /// Flush all dirty state and mark the filesystem cleanly unmounted.
+    fn unmount(&self) -> FsResult<()> {
+        self.sync()
     }
 }
 

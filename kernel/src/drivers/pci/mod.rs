@@ -215,6 +215,12 @@ mod kernel {
             matches: crate::drivers::xhci::matches,
             probe: crate::drivers::xhci::probe,
         },
+        #[cfg(feature = "virtio-blk")]
+        PciDriver {
+            name: "virtio-blk",
+            matches: crate::drivers::virtio_blk::matches,
+            probe: crate::drivers::virtio_blk::probe,
+        },
         #[cfg(feature = "virtio-gpu")]
         PciDriver {
             name: "virtio-gpu",
