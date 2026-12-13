@@ -1,3 +1,6 @@
+#ifdef UNRELATED
+int unrelated(void) { return 1; }
+#endif
 #ifdef UNRESOLVED
 extern void missing(void);
 void broken(void) { missing(); }

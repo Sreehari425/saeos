@@ -27,6 +27,8 @@ pub fn headers(bytes: &[u8]) -> Option<&[[u8; PHENT]]> {
     Some(bytes.get(start..)?.get(..count * PHENT)?.as_chunks().0)
 }
 
+pub const RUNTIME_VERSION: usize = 2;
+
 /// Private interface passed by the interpreter to Scrt1 in rdx.
 #[repr(C)]
 pub struct Runtime {
@@ -37,7 +39,7 @@ pub struct Runtime {
     pub release_tls: extern "C" fn(usize),
     pub tls: extern "C" fn(usize, usize) -> usize,
     pub open: extern "C" fn(*const u8, i32, usize, *mut u8) -> usize,
-    pub symbol: extern "C" fn(usize, *const u8, *mut u8) -> usize,
+    pub symbol: extern "C" fn(usize, *const u8, usize, *mut u8) -> usize,
     pub close: extern "C" fn(usize, *mut u8) -> i32,
     pub live_allocations: extern "C" fn() -> usize,
     pub pin: extern "C" fn(usize, bool),

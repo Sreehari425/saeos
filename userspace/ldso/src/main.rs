@@ -201,9 +201,9 @@ extern "C" fn open(name: *const u8, flags: i32, caller: usize, error: *mut u8) -
     }
     id
 }
-extern "C" fn symbol(handle: usize, name: *const u8, error: *mut u8) -> usize {
+extern "C" fn symbol(handle: usize, name: *const u8, caller: usize, error: *mut u8) -> usize {
     let mut guard = Guard::lock();
-    let result = string(name).and_then(|s| guard.state().lookup(handle, &s));
+    let result = string(name).and_then(|s| guard.state().lookup(handle, &s, caller));
     match result {
         Ok((id, offset)) if id != 0 => tls::address(id, offset),
         other => report(other.map(|(_, v)| v), error),
@@ -284,7 +284,7 @@ extern "C" fn finish() {
 }
 #[unsafe(no_mangle)]
 static API: Runtime = Runtime {
-    version: 1,
+    version: saeos_elf::RUNTIME_VERSION,
     init: initialize,
     fini: finish,
     alloc_tls: tls::allocate,
@@ -304,10 +304,12 @@ extern "C" fn boot(stack: *mut u64, base: usize) -> usize {
     let mut env = info.envp;
     state.secure = info.aux(23) == Some(1);
     while !state.secure && unsafe { !(*env).is_null() } {
-        if let Ok(s) = string(unsafe { *env })
-            && let Some(path) = s.strip_prefix("LD_LIBRARY_PATH=")
-        {
-            state.search = path.into()
+        if let Ok(s) = string(unsafe { *env }) {
+            if let Some(path) = s.strip_prefix("LD_LIBRARY_PATH=") {
+                state.search = path.into()
+            } else if let Some(list) = s.strip_prefix("LD_PRELOAD=") {
+                state.preload(list, false);
+            }
         }
         env = unsafe { env.add(1) };
     }

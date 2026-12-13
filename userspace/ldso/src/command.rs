@@ -3,8 +3,7 @@ use super::*;
 use object::{Object, Program};
 use startinfo::StartInfo;
 
-const USAGE: &str =
-    "usage: ld-saeos-x86_64.so.1 [--list] [--library-path PATH] [--] PROGRAM [ARGS...]";
+const USAGE: &str = "usage: ld-saeos-x86_64.so.1 [--list] [--library-path PATH] [--preload LIST] [--] PROGRAM [ARGS...]";
 
 pub fn run(
     state: &mut State,
@@ -30,6 +29,10 @@ pub fn run(
         loop {
             match arg(index)?.as_str() {
                 "--list" => list = true,
+                "--preload" => {
+                    index += 1;
+                    state.preload(&arg(index)?, true);
+                }
                 "--library-path" => {
                     index += 1;
                     let path = arg(index)?;
@@ -45,7 +48,7 @@ pub fn run(
                     output(1, USAGE);
                     output(
                         1,
-                        "\n  --list               List dependencies without running PROGRAM\n  --library-path PATH  Use colon-separated PATH instead of LD_LIBRARY_PATH\n",
+                        "\n  --list               List dependencies without running PROGRAM\n  --library-path PATH  Use colon-separated PATH instead of LD_LIBRARY_PATH\n  --preload LIST       Load colon- or space-separated libraries for this run\n",
                     );
                     exit(0)
                 }

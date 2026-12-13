@@ -35,7 +35,7 @@ static int dynamic_lua(char *url)
     if (source("physics.c", "int simulate(int n) { return n * 2; }\n") ||
         RUN("cc", "-fPIC", "-shared", "physics.c", "-o", "new.so") ||
         rename("new.so", "libphysics.so") ||
-        RUN("./lua", "-e", "assert(require('game').simulate(100)==200)"))
+        RUN("./lua", "-e", "local g=require('game'); assert(g.simulate(100)==200 and g.simulate(100)==200)"))
         return 10;
     puts("saeos dynamic Lua plugins PASS");
     return 0;

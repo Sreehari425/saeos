@@ -69,7 +69,7 @@ pub struct Program {
 }
 
 #[derive(PartialEq)]
-pub enum Mode {
+enum Mode {
     Library,
     Inspect,
     Program,
@@ -85,7 +85,6 @@ pub struct Object {
     tags: Vec<[usize; 2]>,
     pub deps: Vec<usize>,
     pub bindings: Vec<usize>,
-    pub global: bool,
     pub refs: usize,
     pub pins: usize,
     pub tls_offset: usize,
@@ -147,7 +146,7 @@ impl Object {
     }
 
     pub fn program(path: String) -> Result<Program> {
-        let (object, bytes) = Self::map(path, 1, Mode::Program)?;
+        let (object, bytes) = Self::required(path, Mode::Program)?;
         let entry = usize::from_le_bytes(saeos_elf::field(&bytes, 24).ok_or(BAD)?);
         let offset = usize::from_le_bytes(saeos_elf::field(&bytes, 32).ok_or(BAD)?);
         let phnum = object.headers.len();
@@ -176,28 +175,41 @@ impl Object {
         })
     }
 
-    pub fn load(path: String, id: usize, mode: Mode) -> Result<Self> {
-        Self::map(path, id, mode).map(|(obj, _)| obj)
+    pub fn inspect(path: String) -> Result<Self> {
+        Self::required(path, Mode::Inspect).map(|(obj, _)| obj)
     }
 
-    fn map(path: String, id: usize, mode: Mode) -> Result<(Self, Vec<u8>)> {
+    pub fn library(path: String, id: usize) -> Result<Option<Self>> {
+        Ok(Self::map(path, id, Mode::Library)?.map(|(obj, _)| obj))
+    }
+
+    fn required(path: String, mode: Mode) -> Result<(Self, Vec<u8>)> {
+        Self::map(path.clone(), 1, mode)?.ok_or_else(|| format!("cannot open {path}"))
+    }
+
+    // None means the file could not be read. Invalid ELF is always an error,
+    // even for optional environment preloads.
+    fn map(path: String, id: usize, mode: Mode) -> Result<Option<(Self, Vec<u8>)>> {
         let mut name = path.as_bytes().to_vec();
         name.push(0);
         let fd = call(2, name.as_ptr() as usize, 0, 0);
         if fd < 0 {
-            return Err(format!("cannot open {path}"));
+            return Ok(None);
         }
         let file = File(fd as usize);
         let mut stat = [0usize; 18];
-        if call(5, file.0, stat.as_mut_ptr() as usize, 0) != 0
-            || stat[6] < 64
-            || stat[6] > 512 * 1024 * 1024
-        {
+        if call(5, file.0, stat.as_mut_ptr() as usize, 0) != 0 {
+            return Ok(None);
+        }
+        if stat[6] < 64 || stat[6] > 512 * 1024 * 1024 {
             return Err(BAD.into());
         }
         let mut bytes = vec![0u8; stat[6].min(8192)];
-        let n = call(0, file.0, bytes.as_mut_ptr() as usize, bytes.len()) as usize;
-        let headers = parse_headers(bytes.get(..n).ok_or(BAD)?)?;
+        let n = call(0, file.0, bytes.as_mut_ptr() as usize, bytes.len());
+        if n < 0 {
+            return Ok(None);
+        }
+        let headers = parse_headers(bytes.get(..n as usize).ok_or(BAD)?)?;
         let executable = bytes[16..18] == [2, 0];
         if bytes[16..18] != [3, 0] && !(mode != Mode::Library && executable) {
             return Err("expected shared object".into());
@@ -271,7 +283,7 @@ impl Object {
             }
         }
         let obj = Self::new(id, path, (stat[0], stat[1]), base, headers, Some(mapping))?;
-        Ok((obj, bytes))
+        Ok(Some((obj, bytes)))
     }
     fn new(
         id: usize,
@@ -291,7 +303,6 @@ impl Object {
             tags: Vec::new(),
             deps: Vec::new(),
             bindings: Vec::new(),
-            global: false,
             refs: 0,
             pins: 0,
             tls_offset: 0,

@@ -61,6 +61,33 @@ closing the final handle. A library stays resident while another live object
 depends on it or a registered destructor needs it. IFUNC, versioned symbols,
 packed relocations, TLSDESC and text relocations are unsupported.
 
+### Preloading and symbol lookup
+
+Use `LD_PRELOAD` in Bash to load libraries before ordinary dependencies.
+Use `/lib/ld.so --preload LIST PROGRAM` to limit the override to one launch.
+The command-line option leaves the environment unchanged, so a subsequent
+`execve` only inherits preloads supplied through the environment. Both
+`ldd FILE` and `--list` show preloads without running their constructors.
+
+Separate names with colons or ASCII whitespace. Quote literal `$ORIGIN` to
+refer to the main executable's directory. Bare names use the regular search
+path. A missing environment preload produces a warning. A missing explicit
+preload, malformed library, missing dependency or unresolved required import
+stops startup with status 127. Secure execution ignores both preload sources.
+
+The executable's exported definitions come first, followed by environment
+preloads, repeated `--preload` lists in order, breadth-first startup dependencies
+and later global libraries. Preloads stay mapped for the process lifetime.
+Static programs and internally bound calls, including libc's `-Bsymbolic`
+references, bypass interposition.
+
+In a wrapper, use `dlsym(RTLD_NEXT, "name")` from `<dlfcn.h>` to find the next
+visible definition after the calling library. Check `dlerror()` on failure.
+A global wrapper cannot search unrelated local plugins. A local caller can
+continue within its load group. Explicit handles still search the named
+object and its dependencies. Install the loader and shared libc together
+because caller-aware lookup requires private runtime ABI version 2.
+
 ## Lua
 
 From a writable guest directory such as `/home/sae`, run
@@ -87,6 +114,22 @@ print(game.simulate(100))  -- 101
 print(game.simulate(100))  -- 102
 ```
 
+The bootstrap also builds two overrides. Exit Lua and try these from Bash in
+`lua-native`. Each command runs the same plugin twice in a fresh process.
+
+```sh
+demo='local g=require("game"); print(g.simulate(100)); print(g.simulate(100))'
+LD_PRELOAD=./override.so ./lua -e "$demo"                      # 9001, 9001
+LD_PRELOAD=./wrapper.so ./lua -e "$demo"                       # 9001, 9002
+/lib/ld.so --preload ./wrapper.so:./override.so ./lua -e "$demo" # 17901, 17901
+/lib/ld.so --list --preload ./wrapper.so ./lua
+./lua -e "$demo"                                               # 101, 102
+```
+
+`override.so` returns a constant. `wrapper.so` adds 8900 to the result from
+`RTLD_NEXT`. Its explicit dependency on `libphysics.so` makes the original
+available at startup even though Lua loads `game.so` locally.
+
 For a static Lua build in the guest, run the following commands.
 
 ```sh
@@ -111,7 +154,8 @@ guest retrieves the pinned archive from the local HTTPS fixture and builds
 Lua's `require` to load the plugin and verifies a replacement library in a new
 process. The test runs `userspace/c-sdk/lua.sh` with the fixture URL and CA,
 then checks system installation and replacement in `userspace/c-sdk/dynamic-lua.h`.
-`make dynamic-test` also runs the host ELF tests, static SDK tests, dynamic
+`make ldso-preload-test` and `make rtld-next-test` share the BIOS and UEFI
+loader suite. `make dynamic-test` also runs the host ELF tests, static SDK tests, dynamic
 runtime checks, and 10,000 launch and plugin reload cycles.
 
 Lua 5.4.9 is distributed under the [Lua license](https://www.lua.org/license.html).

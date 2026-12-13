@@ -1,7 +1,30 @@
-//! Pure relocation arithmetic and constructor ordering, shared with host tests.
+//! Loader policy and relocation arithmetic shared with host tests.
 #![no_std]
 extern crate alloc;
 use alloc::vec::Vec;
+
+/// Both command-line and environment preloads pass the same secure-mode gate.
+pub fn preload_names(list: &str, secure: bool) -> impl Iterator<Item = &str> {
+    list.split(|c: char| c == ':' || c.is_ascii_whitespace() || c == '\x0b')
+        .filter(move |name| !secure && !name.is_empty())
+}
+
+/// The global prefix precedes the local group during relocation. A global
+/// caller can only continue in that prefix. A local caller skips the prefix
+/// entirely, including duplicates appearing later in its dependency graph.
+pub fn next_scope(globals: &[usize], local: &[usize], caller: usize) -> Option<Vec<usize>> {
+    if let Some(pos) = globals.iter().position(|&id| id == caller) {
+        return Some(globals[pos + 1..].to_vec());
+    }
+    let pos = local.iter().position(|&id| id == caller)?;
+    Some(
+        local[pos + 1..]
+            .iter()
+            .copied()
+            .filter(|id| !globals.contains(id))
+            .collect(),
+    )
+}
 
 /// RELA addends represent signed machine words. The x86_64 ABI uses modular
 /// arithmetic, in particular for offsets below the variant II thread pointer.
@@ -50,6 +73,26 @@ pub fn init_order<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_after_caller() {
+        let global = &[1, 4, 2];
+        let local = &[7, 3, 4, 6];
+        assert_eq!(next_scope(global, local, 4).unwrap(), [2]);
+        assert_eq!(next_scope(global, local, 3).unwrap(), [6]);
+        assert!(next_scope(global, local, 2).unwrap().is_empty());
+        assert!(next_scope(global, local, 5).is_none());
+    }
+
+    #[test]
+    fn preload_policy() {
+        let list = " :a.so:: b.so\t./c.so\n";
+        assert_eq!(
+            preload_names(list, false).collect::<Vec<_>>(),
+            ["a.so", "b.so", "./c.so"]
+        );
+        assert_eq!(preload_names(list, true).count(), 0);
+    }
 
     #[test]
     fn cycles_diamonds_and_live_dependencies() {

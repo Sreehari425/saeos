@@ -59,6 +59,7 @@ static inline int catclose(nl_catd cat) { (void)cat; return -1; }",
             pre_decls: "typedef struct { const char *dli_fname; void *dli_fbase; const char *dli_sname; void *dli_saddr; } Dl_info;\n#define RTLD_LAZY 1\n#define RTLD_NOW 2\n#define RTLD_GLOBAL 0x100\n#define RTLD_LOCAL 0",
             mid_macros: "\
 #define RTLD_DEFAULT ((void *)0)
+#define RTLD_NEXT ((void *)-1)
 #ifdef __SAEOS_DYNAMIC__
 void *dlopen(const char *, int);
 void *dlsym(void *, const char *);

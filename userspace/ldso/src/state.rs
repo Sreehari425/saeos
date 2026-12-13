@@ -5,9 +5,13 @@ pub struct State {
     pub objects: Vec<Object>,
     pub search: String,
     pub secure: bool,
+    preloads: Vec<(String, bool)>,
     pub preinitialized: bool,
     pub order: Vec<usize>,
     initialized: Vec<usize>,
+    // Promotion order can differ from mapping order.
+    globals: Vec<usize>,
+    local_roots: Vec<usize>,
     pub generation: usize,
     pub static_size: usize,
     pub align: usize,
@@ -26,11 +30,19 @@ impl State {
     pub fn get_mut(&mut self, id: usize) -> &mut Object {
         self.objects.iter_mut().find(|o| o.id == id).unwrap()
     }
+    pub fn preload(&mut self, list: &str, required: bool) {
+        self.preloads
+            .extend(ldso::preload_names(list, self.secure).map(|name| (name.into(), required)));
+    }
     fn resolve(&mut self, name: &str, parent: usize) -> Result<usize> {
+        self.try_resolve(name, parent)?
+            .ok_or_else(|| format!("missing library {name}"))
+    }
+    fn try_resolve(&mut self, name: &str, parent: usize) -> Result<Option<usize>> {
         if !name.contains('/') {
             for obj in &self.objects {
                 if obj.tag(14) != 0 && obj.text(obj.tag(14))? == name {
-                    return Ok(obj.id);
+                    return Ok(Some(obj.id));
                 }
             }
         }
@@ -67,22 +79,20 @@ impl State {
         }
         for path in paths {
             if let Some(obj) = self.objects.iter().find(|o| o.path == path) {
-                return Ok(obj.id);
+                return Ok(Some(obj.id));
             }
             let id = self.generation + 1;
-            let obj = match Object::load(path, id, object::Mode::Library) {
-                Ok(obj) => obj,
-                Err(e) if e.starts_with("cannot open ") => continue,
-                Err(e) => return Err(e),
+            let Some(obj) = Object::library(path, id)? else {
+                continue;
             };
             if let Some(existing) = self.objects.iter().find(|o| o.identity == obj.identity) {
-                return Ok(existing.id);
+                return Ok(Some(existing.id));
             }
             self.generation = id;
             self.objects.push(obj);
-            return Ok(id);
+            return Ok(Some(id));
         }
-        Err(format!("missing library {name}"))
+        Ok(None)
     }
     fn dependencies(&mut self, mut pos: usize) -> Result<()> {
         while pos < self.objects.len() {
@@ -95,10 +105,31 @@ impl State {
         }
         Ok(())
     }
+    fn discover(&mut self, main: Object) -> Result<()> {
+        self.objects.push(main);
+        // Seed the BFS queue before resolving any DT_NEEDED. Treat preloads
+        // as leading main dependencies for the existing postorder init walk.
+        for (name, required) in core::mem::take(&mut self.preloads) {
+            let origin = self.objects[0].path.rsplit_once('/').map_or(".", |v| v.0);
+            let path = name.replace("${ORIGIN}", origin).replace("$ORIGIN", origin);
+            match self.try_resolve(&path, 1)? {
+                Some(id) => {
+                    let deps = &mut self.objects[0].deps;
+                    if !deps.contains(&id) {
+                        deps.push(id);
+                    }
+                }
+                None if required => return Err(format!("missing preload {path}")),
+                None => output(
+                    2,
+                    &format!("ld-saeos: warning: cannot open preload {path}, ignoring\n"),
+                ),
+            }
+        }
+        self.dependencies(0)
+    }
     pub fn inspect(&mut self, path: String) -> Result<()> {
-        self.objects
-            .push(Object::load(path, 1, object::Mode::Inspect)?);
-        self.dependencies(0)?;
+        self.discover(Object::inspect(path)?)?;
         for o in &self.objects[1..] {
             let name = if o.tag(14) != 0 {
                 o.text(o.tag(14))?
@@ -110,10 +141,9 @@ impl State {
         Ok(())
     }
     pub fn start(&mut self, main: Object) -> Result<()> {
-        self.objects.push(main);
-        self.dependencies(0)?;
+        self.discover(main)?;
         for obj in &mut self.objects {
-            obj.global = true;
+            self.globals.push(obj.id);
             obj.pins = 1;
             if let Some(h) = obj.tls() {
                 let align = h.align.max(1);
@@ -129,11 +159,7 @@ impl State {
             return Err("invalid dlopen flags".into());
         }
         let first = self.objects.len();
-        let parent = self
-            .objects
-            .iter()
-            .find(|obj| obj.contains(caller.saturating_sub(1), 1, 1))
-            .map_or(1, |obj| obj.id);
+        let parent = self.caller_id(caller).unwrap_or(1);
         let root = self.resolve(&path, parent)?;
         if let Err(e) = self
             .dependencies(first)
@@ -144,8 +170,13 @@ impl State {
         }
         if flags & 256 != 0 {
             for id in self.scope(root) {
-                self.get_mut(id).global = true
+                if !self.globals.contains(&id) {
+                    self.globals.push(id);
+                }
             }
+            self.local_roots.retain(|id| !self.globals.contains(id));
+        } else if !self.globals.contains(&root) && !self.local_roots.contains(&root) {
+            self.local_roots.push(root);
         }
         self.get_mut(root).refs += 1;
         Ok(root)
@@ -163,12 +194,27 @@ impl State {
         }
         ids
     }
-    fn globals(&self) -> Vec<usize> {
+    fn caller_id(&self, pc: usize) -> Option<usize> {
         self.objects
             .iter()
-            .filter(|o| o.global)
-            .map(|o| o.id)
-            .collect()
+            .find(|obj| obj.contains(pc.saturating_sub(1), 1, 1))
+            .map(|obj| obj.id)
+    }
+    fn next_scope(&self, pc: usize) -> Result<Vec<usize>> {
+        let caller = self.caller_id(pc).ok_or("unknown RTLD_NEXT caller")?;
+        if let Some(scope) = ldso::next_scope(&self.globals, &[], caller) {
+            return Ok(scope);
+        }
+        // Prefer the first surviving group that loaded this object. Derive
+        // membership from live edges so closing a group cannot leave stale IDs.
+        for &root in &self.local_roots {
+            if let Some(scope) = ldso::next_scope(&self.globals, &self.scope(root), caller) {
+                return Ok(scope);
+            }
+        }
+        // A callback pin can outlive the handle that loaded its dependency.
+        ldso::next_scope(&self.globals, &self.scope(caller), caller)
+            .ok_or_else(|| "invalid local scope".into())
     }
     fn find(&self, scope: &[usize], name: &str, skip: usize) -> Result<Option<(usize, Symbol)>> {
         for &id in scope {
@@ -190,9 +236,11 @@ impl State {
             self.get(id).base.wrapping_add(s.value)
         }
     }
-    pub fn lookup(&self, handle: usize, name: &str) -> Result<(usize, usize)> {
-        let ids = if handle <= 1 {
-            self.globals()
+    pub fn lookup(&self, handle: usize, name: &str, caller: usize) -> Result<(usize, usize)> {
+        let ids = if handle == usize::MAX {
+            self.next_scope(caller)?
+        } else if handle <= 1 {
+            self.globals.clone()
         } else if self.objects.iter().any(|o| o.id == handle && o.refs > 0) {
             self.scope(handle)
         } else {
@@ -256,7 +304,7 @@ impl State {
         Ok(owner)
     }
     fn link(&mut self, first: usize, root: usize) -> Result<()> {
-        let mut scope = self.globals();
+        let mut scope = self.globals.clone();
         if first != 0 {
             scope.extend(self.scope(root))
         }
@@ -348,6 +396,8 @@ impl State {
         let live = self.live();
         self.objects.retain(|o| live.contains(&o.id));
         self.order.retain(|id| live.contains(id));
+        self.globals.retain(|id| live.contains(id));
+        self.local_roots.retain(|id| live.contains(id));
         self.generation += 1;
     }
 }

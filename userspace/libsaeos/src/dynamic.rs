@@ -22,7 +22,7 @@ unsafe extern "C" fn __saeos_dynamic_start(
     table: *mut Runtime,
 ) -> ! {
     API.store(table, Ordering::Release);
-    if api().version != 1 {
+    if api().version != saeos_elf::RUNTIME_VERSION {
         crate::raw::exit_now(127)
     }
     let info = unsafe { crate::start::init(stack) };
@@ -76,8 +76,13 @@ extern "C" fn open_from(path: *const u8, flags: i32, caller: usize) -> usize {
     value
 }
 #[unsafe(no_mangle)]
-extern "C" fn dlsym(handle: usize, symbol: *const u8) -> usize {
-    let value = (api().symbol)(handle, symbol, error_buffer());
+#[unsafe(naked)]
+extern "C" fn dlsym(_handle: usize, _symbol: *const u8) -> usize {
+    // RTLD_NEXT is relative to the object containing the call instruction.
+    core::arch::naked_asm!("mov rdx, [rsp]", "jmp {}", sym symbol_from);
+}
+extern "C" fn symbol_from(handle: usize, symbol: *const u8, caller: usize) -> usize {
+    let value = (api().symbol)(handle, symbol, caller, error_buffer());
     if value == 0 {
         unsafe { PENDING = true }
     }

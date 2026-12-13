@@ -56,3 +56,23 @@ mode = 0o755
 source = "../../target/saeos-sdk/tests/plugin.so"
 target = "/extra/late.so"
 mode = 0o755
+
+[[file]]
+source = "../../target/saeos-sdk/tests/preload"
+target = "/test/preload"
+mode = 0o755
+
+[[file]]
+source = "../../target/saeos-sdk/tests/one.so"
+target = "/test/one.so"
+mode = 0o755
+
+[[file]]
+source = "../../target/saeos-sdk/tests/two.so"
+target = "/test/two.so"
+mode = 0o755
+
+[[file]]
+source = "../../target/saeos-sdk/tests/local.so"
+target = "/test/local.so"
+mode = 0o755

@@ -106,7 +106,41 @@ static void loader(char **args, char **env, int expected)
         _exit(126);
     }
     int status;
-    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == expected);
+    CHECK(waitpid(pid, &status, 0) == pid);
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != expected)
+        printf("loader %s %s status %d expected exit %d\n", args[0], args[1], status, expected);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == expected);
+}
+
+static void preload_commands(int stress)
+{
+    char *empty[] = {NULL};
+    char *run[] = {"PRELOAD_TEST=yes", NULL};
+    char *env[] = {"PRELOAD_TEST=yes", "LD_LIBRARY_PATH=/test",
+                   "LD_PRELOAD=/missing.so:$ORIGIN/one.so  one.so::two.so", NULL};
+    loader((char *[]){"/test/preload", stress ? "stress" : "env", NULL}, env, 0);
+    loader((char *[]){"/lib/ld.so", "--preload", "/test/one.so", "--preload",
+           "/test/two.so", "/test/preload", "direct", NULL}, run, 0);
+    loader((char *[]){"/lib/ld.so", "--preload", "/test/one.so", "/test/preload", "reverse", NULL},
+           (char *[]){"PRELOAD_TEST=yes", "LD_PRELOAD=/test/two.so", NULL}, 0);
+    loader((char *[]){"/bin/ldd", "/test/preload", NULL},
+           (char *[]){"LD_PRELOAD=/test/one.so", NULL}, 0);
+    loader((char *[]){"/lib/ld.so", "--list", "--preload", "/test/one.so", "/test/preload", NULL}, empty, 0);
+    loader((char *[]){"/lib/ld.so", "--preload", "/missing.so", "/test/preload", "clean", NULL}, empty, 127);
+    loader((char *[]){"/test/preload", "clean", NULL}, (char *[]){"LD_PRELOAD=/lib/malformed.so", NULL}, 127);
+    loader((char *[]){"/test/preload", "clean", NULL}, (char *[]){"LD_PRELOAD=/lib/broken.so", NULL}, 127);
+
+    for (int i = 0; i < 3; ++i) {
+        void *group = dlopen("/test/local.so", RTLD_NOW);
+        void *other = dlopen("/lib/plugin.so", RTLD_NOW);
+        CHECK(group && other && dlsym(other, "unrelated"));
+        int (*local)(void) = dlsym(group, "tick");
+        CHECK(local && local() == 142);
+        CHECK(dlopen("/test/local.so", RTLD_GLOBAL | RTLD_NOW) == group);
+        CHECK(local() == 143 && !dlclose(group) && !dlclose(group) && !dlclose(other));
+        CHECK(!dlsym(RTLD_DEFAULT, "tick") && dlerror());
+    }
+    puts("RTLD_NEXT local scope PASS");
 }
 
 static void commands(void)
@@ -139,6 +173,7 @@ int main(int argc, char **argv)
         return 0;
     }
     commands();
+    preload_commands(argc > 1 && !strcmp(argv[1], "stress"));
     spawn("sharing");
     pid_t writer = fork();
     CHECK(writer >= 0);

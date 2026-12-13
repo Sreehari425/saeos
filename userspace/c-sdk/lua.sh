@@ -53,6 +53,46 @@ cc -fPIC -shared game.c -I"$src" -L. -lphysics -llua '-Wl,-rpath,$ORIGIN' -o gam
 ldd ./game.so
 ./luac -v
 ./lua -v -e 'local g=require("game"); assert(g==require("game")); assert(g.simulate(100)==101 and g.simulate(100)==102)'
+echo 'Building the physics replacement and RTLD_NEXT wrapper'
+cat > override.c <<'C'
+int simulate(int n) { (void)n; return 9001; }
+C
+cat > wrapper.c <<'C'
+#include <dlfcn.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+int simulate(int n)
+{
+    int (*next)(int) = dlsym(RTLD_NEXT, "simulate");
+    if (!next) {
+        fprintf(stderr, "wrapper.so: %s\n", dlerror());
+        exit(1);
+    }
+    return next(n) + 8900;
+}
+C
+cc -fPIC -shared override.c -o override.so
+# Lua opens game.so locally. Keep the original in the wrapper's startup scope.
+cc -fPIC -shared wrapper.c -L. -Wl,--no-as-needed -lphysics -ldl '-Wl,-rpath,$ORIGIN' -o wrapper.so
+
+check_physics() {
+    local first=$1 second=$2
+    shift 2
+    "$@" -e "local g=require('game'); assert(g.simulate(100)==$first and g.simulate(100)==$second)"
+}
+LD_PRELOAD=./override.so check_physics 9001 9001 ./lua
+LD_PRELOAD=./wrapper.so check_physics 9001 9002 ./lua
+check_physics 9001 9001 /lib/ld.so --preload ./override.so ./lua
+check_physics 9001 9002 /lib/ld.so --preload ./wrapper.so ./lua
+check_physics 17901 17901 /lib/ld.so --preload ./wrapper.so:./override.so ./lua
+check_physics 101 102 ./lua
+echo 'saeos Lua preload demos PASS'
 echo 'Lua and game.so passed. Run these commands to start Lua:'
 echo 'cd lua-native'
 echo './lua'
+echo 'Or try either demo from lua-native:'
+echo '/lib/ld.so --preload ./override.so ./lua'
+echo '/lib/ld.so --preload ./wrapper.so ./lua'
+echo 'At the Lua prompt, repeat this line to compare the results:'
+echo 'print(require("game").simulate(100))'
