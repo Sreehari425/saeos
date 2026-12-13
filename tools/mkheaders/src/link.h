@@ -12,6 +12,7 @@ struct r_debug {
     enum { RT_CONSISTENT, RT_ADD, RT_DELETE } r_state;
     Elf64_Addr r_ldbase;
 };
+struct r_debug_extended { struct r_debug base; struct r_debug_extended *r_next; };
 struct dl_phdr_info {
     Elf64_Addr dlpi_addr;
     const char *dlpi_name;
@@ -22,9 +23,14 @@ struct dl_phdr_info {
     void *dlpi_tls_data;
 };
 typedef int (*saeos_phdr_callback)(struct dl_phdr_info *, size_t, void *);
+typedef int (*saeos_namespace_callback)(Lmid_t, struct link_map *, void *);
 #ifdef __SAEOS_DYNAMIC__
+int dl_iterate_namespaces(saeos_namespace_callback, void *);
 int dl_iterate_phdr(saeos_phdr_callback, void *);
 #else
+static inline int dl_iterate_namespaces(saeos_namespace_callback cb, void *p) {
+    (void)cb; (void)p; return -1;
+}
 static inline int dl_iterate_phdr(saeos_phdr_callback cb, void *p) {
     (void)cb; (void)p; return -1;
 }

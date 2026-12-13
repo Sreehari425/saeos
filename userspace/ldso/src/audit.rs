@@ -6,7 +6,7 @@ use core::cell::{Cell, UnsafeCell};
 use object::{Object, Symbol};
 use saeos_elf::link::*;
 
-static ENABLED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+pub static ENABLED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 const RESERVE: usize = 16 << 20;
 const ALIGN: usize = 1 << 20;
 pub fn active(default: *mut State) -> *mut State {
@@ -21,8 +21,9 @@ pub fn active(default: *mut State) -> *mut State {
 
 #[derive(Default)]
 pub struct Registry {
+    pub lmid: usize,
     pub requests: Vec<(String, bool)>,
-    pub modules: Vec<Module>,
+    pub modules: Vec<alloc::rc::Rc<Module>>,
     rejected: usize,
     bootstrap_ns: u64,
     callback_ns: Cell<u64>,
@@ -129,7 +130,8 @@ impl State {
     }
     fn auditor(&mut self, path: &str, stack: *mut u64, tp: usize) -> Result<()> {
         let mut ns = State::new();
-        ns.namespace = self.audit.modules.len() + 1;
+        ns.auditor = true;
+        ns.namespace = usize::MAX - self.audit.modules.len();
         ns.static_size = self.static_size;
         ns.align = self.align;
         ns.search = self.search.clone();
@@ -208,12 +210,12 @@ impl State {
                 module.state().namespace
             ),
         );
-        self.audit.modules.push(module);
+        self.audit.modules.push(alloc::rc::Rc::new(module));
         Ok(())
     }
 }
 
-fn function(o: &Object, name: &str) -> Result<Option<usize>> {
+pub fn function(o: &Object, name: &str) -> Result<Option<usize>> {
     let Some((_, s)) = o.find(
         &object::Query::new(name, None),
         false,
@@ -242,11 +244,11 @@ pub fn bootstrap(s: &mut State, main: &mut Object, stack: *mut u64) -> Result<us
     if s.static_size > RESERVE {
         return Err("main TLS exceeds audit reserve".into());
     }
-    let base = anonymous(RESERVE + ALIGN + 64, 3);
+    let base = anonymous(RESERVE + tls::RESERVE + ALIGN + 64, 3);
     if base == 0 {
         return Err("cannot reserve audit TLS".into());
     }
-    let tp = (base + RESERVE).next_multiple_of(ALIGN);
+    let tp = (base + RESERVE + tls::RESERVE).next_multiple_of(ALIGN);
     unsafe { *(tp as *mut usize) = tp }
     if call(158, 0x1002, tp, 0) != 0 {
         return Err("cannot install audit TLS".into());
@@ -285,7 +287,7 @@ impl Registry {
             });
             let c = o.public.cookies.last_mut().unwrap();
             if let Some(f) = m.open {
-                c.flags = m.call(d, self, || f(map, 0, c.word.get()));
+                c.flags = m.call(d, self, || f(map, self.lmid, c.word.get()));
                 inc(&self.opens);
             }
         }

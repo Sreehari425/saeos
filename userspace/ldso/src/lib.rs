@@ -94,7 +94,7 @@ pub fn valid_plt0(code: &[u8], start: usize, got: usize) -> bool {
         && (start + 12).checked_add_signed(disp(&code[8..12])) == Some(got + 16)
 }
 
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 pub struct Policy {
     pub secure: bool,
     pub now: bool,
@@ -185,4 +185,35 @@ fn auditor_policy() {
     assert_eq!(audit_names("a::b", false).collect::<Vec<_>>(), ["a", "b"]);
     assert_eq!(audit_names("a:b", true).count(), 0);
     assert!(audit_version(1) && audit_version(2) && !audit_version(0) && !audit_version(3));
+}
+
+/// First fit in sorted half-open ranges of Variant II TLS offsets.
+pub fn static_slot(
+    base: usize,
+    reserve: usize,
+    size: usize,
+    align: usize,
+    ranges: &[(usize, usize)],
+) -> Option<(usize, usize)> {
+    if size == 0 || !align.is_power_of_two() {
+        return None;
+    }
+    let mut start = base;
+    for (i, &(lo, hi)) in ranges.iter().enumerate() {
+        let end = start.checked_add(size)?.checked_next_multiple_of(align)?;
+        if end <= lo {
+            return Some((i, end));
+        }
+        start = hi;
+    }
+    let end = start.checked_add(size)?.checked_next_multiple_of(align)?;
+    (end <= base.checked_add(reserve)?).then_some((ranges.len(), end))
+}
+#[test]
+fn late_tls_ranges() {
+    assert_eq!(static_slot(17, 64, 9, 16, &[]), Some((0, 32)));
+    assert_eq!(static_slot(17, 64, 9, 16, &[(23, 32)]), Some((1, 48)));
+    assert_eq!(static_slot(17, 64, 9, 16, &[(39, 48)]), Some((0, 32)));
+    assert_eq!(static_slot(17, 64, 65, 1, &[]), None);
+    assert_eq!(static_slot(17, 64, usize::MAX, 8, &[]), None);
 }

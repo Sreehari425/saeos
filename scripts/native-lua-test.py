@@ -62,7 +62,7 @@ def main():
         image = work / "native-test.cpio"
         dev = root / "target/dev-image.toml"
         historical = os.environ.get("LDSO_HISTORICAL")
-        if historical not in (None, "v12", "v13"):
+        if historical not in (None, "v12", "v13", "v14"):
             raise ValueError("invalid historical loader")
         if historical:
             # Keep the kernel, compiler, guest settings and benchmark driver identical.
@@ -98,8 +98,13 @@ def main():
                 if historical != "v12":
                     env["QEMU_TEST_EXPECT"] += "\nsaeos Lua ABI versions PASS"
                 if not historical:
+                    env["QEMU_TEST_EXPECT"] += "\nsaeos Lua namespaces PASS"
+                if historical in (None,"v14"):
                     env["QEMU_TEST_EXPECT"] += "\nsaeos Lua auditing and introspection PASS"
-            if os.environ.get("LDSO_BENCH"):
+            if os.environ.get("NAMESPACE_BENCH"):
+                env["QEMU_TEST_EXPECT"] += "\nnamespace benchmark suite PASS"
+                env["QEMU_TEST_TIMEOUT"] = "2400"
+            elif os.environ.get("LDSO_BENCH"):
                 env["QEMU_TEST_EXPECT"] += "\nldso-bench PASS"
                 env["QEMU_TEST_TIMEOUT"] = "1800"
             try:

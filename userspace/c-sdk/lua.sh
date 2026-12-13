@@ -293,3 +293,37 @@ echo 'From lua-native run LD_AUDIT=./audit.so ./lua-lazy'
 echo 'loader=require("loader"); loader.modules()'
 echo 'game=require("game"); print(game.simulate(100)); loader.modules()'
 echo 'For redirection run /lib/ld.so --audit ./redirect.so ./lua'
+
+echo 'Building independent Lua namespaces'
+(
+mkdir namespaces
+cd namespaces
+mkdir legacy modern current nested
+bridge() {
+    cc -O2 -fPIC -shared -I"../$src" "$dev/lua-namespace.c" "$@" ../liblua.so.5.4 -ldl
+}
+bridge '-Wl,-rpath,$ORIGIN/..' -o namespace.so
+bridge -DBRIDGE '-Wl,-rpath,$ORIGIN/../..' -o nested/runtime.so
+cc -shared -fPIC ../physics.c -o libphysics.so
+echo 'int engine(int n){return n+1;} int simulate(int n){return engine(n);}' > legacy.c
+echo 'int engine(int n){return n*2;} int simulate(int n){return engine(n);}' > modern.c
+cat > game.c <<'C'
+#include <dlfcn.h>
+extern int engine(int);
+int simulate(int n){return engine(n);}
+void *local_lookup(void){return dlsym(RTLD_DEFAULT,"engine");}
+C
+for kind in legacy modern; do
+    cc -shared -fPIC "$kind.c" -Wl,-soname,libphysics.so.1 -o "$kind/libphysics.so.1"
+    cc -shared -fPIC game.c "$kind/libphysics.so.1" '-Wl,-z,lazy,-rpath,$ORIGIN' -o "$kind/game.so"
+done
+cc -shared -fPIC game.c legacy/libphysics.so.1 '-Wl,-rpath,$ORIGIN' -o current/game.so
+bridge -DNATIVE legacy/libphysics.so.1 '-Wl,-rpath,$ORIGIN/../..' -o nested/native.so
+cat "$dev/namespace-demo.lua" > demo.lua
+../lua demo.lua
+LD_AUDIT=../counter.so ../lua-lazy demo.lua
+echo 'saeos Lua namespaces PASS'
+echo 'From lua-native run cd namespaces and then ../lua demo.lua'
+echo 'Or run LD_DEBUG=namespaces ../lua'
+echo 'a=require("namespace").lua(); a:execute("counter=42"); print(a:eval("counter")); a:close()'
+)

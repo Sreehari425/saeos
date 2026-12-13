@@ -55,6 +55,7 @@ impl State {
         self.interpreter = Some(Box::new(Object::interpreter(base)?));
         *self.rendezvous = Rendezvous {
             version: 1,
+            next: 0,
             map: 0,
             brk: _dl_debug_state as *const () as usize,
             state: 0,
@@ -63,7 +64,7 @@ impl State {
         main.install_debug((&raw mut *self.rendezvous) as usize)
     }
     pub fn transition(&mut self, phase: i32) {
-        if self.namespace == 0 {
+        if !self.auditor {
             unsafe { ptr::write_volatile(&raw mut self.rendezvous.state, phase) }
             _dl_debug_state()
         }
@@ -148,6 +149,7 @@ pub extern "C" fn address(a: usize, out: *mut usize, extra: *mut usize, flag: i3
         return 0;
     }
     let mut g = Guard::lock();
+    let _target = namespace::address(&mut g, a);
     let state = g.state();
     state.debug.inspections += 1;
     let Some(o) = state.images().find(|o| o.contains(a, 1, 0)) else {
@@ -165,16 +167,19 @@ pub extern "C" fn address(a: usize, out: *mut usize, extra: *mut usize, flag: i3
 }
 pub extern "C" fn info(handle: usize, request: i32, out: *mut usize, error: *mut u8) -> i32 {
     let mut g = Guard::lock();
+    let _target = namespace::handle(&mut g, handle);
     let state = g.state();
     state.debug.inspections += 1;
     let result = (|| -> Result<i32> {
         if out.is_null() {
             return Err("null dlinfo output".into());
         }
+        let scope = handle == state.global_handle && state.global_refs > 0;
+        let handle = if scope { state.objects[0].id } else { handle };
         let obj = state
             .objects
             .iter()
-            .find(|o| o.id == handle && (handle == 1 || o.refs > 0))
+            .find(|o| o.id == handle && (scope || handle == 1 || o.refs > 0))
             .ok_or("invalid dlinfo handle")?;
         let value = match request {
             1 => state.namespace,
@@ -265,7 +270,7 @@ pub extern "C" fn iterate(cb: IteratorFn, data: usize) -> i32 {
         o.pins -= 1;
         release |= o.pins == 0 && o.refs == 0;
     }
-    if release && state.namespace == 0 {
+    if release && !state.auditor {
         collect(false)
     }
     result

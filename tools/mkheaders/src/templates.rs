@@ -61,7 +61,8 @@ static inline int catclose(nl_catd cat) { (void)cat; return -1; }",
             pre_decls: "typedef struct { const char *dli_fname; void *dli_fbase; const char *dli_sname; void *dli_saddr; } Dl_info;\n#define RTLD_LAZY 1\n#define RTLD_NOW 2\n#define RTLD_GLOBAL 0x100\n#define RTLD_LOCAL 0",
             mid_macros: "\
 typedef long Lmid_t;
-#define LM_ID_BASE 0
+#define LM_ID_BASE 0L
+#define LM_ID_NEWLM (-1L)
 #define RTLD_DL_SYMENT 1
 #define RTLD_DL_LINKMAP 2
 #define RTLD_DI_LMID 1
@@ -75,6 +76,7 @@ typedef long Lmid_t;
 #ifdef __SAEOS_DYNAMIC__
 void *dlopen(const char *, int);
 void *dlsym(void *, const char *);
+void *dlmopen(Lmid_t, const char *, int);
 void *dlvsym(void *, const char *, const char *);
 int dlclose(void *);
 char *dlerror(void);
@@ -83,6 +85,7 @@ int dladdr1(const void *, Dl_info *, void **, int);
 int dlinfo(void *, int, void *);
 #else
 static inline void *dlopen(const char *path, int flags) { (void)path; (void)flags; return (void *)0; }\n\
+static inline void *dlmopen(Lmid_t n,const char *p,int f) { (void)n;(void)p;(void)f;return (void *)0; }
 static inline void *dlvsym(void *h, const char *s, const char *v) { (void)h; (void)s; (void)v; return (void *)0; }
 static inline void *dlsym(void *handle, const char *name) { (void)handle; (void)name; return (void *)0; }\n\
 static inline int dlclose(void *handle) { (void)handle; return -1; }\n\

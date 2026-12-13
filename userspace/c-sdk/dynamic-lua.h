@@ -35,6 +35,14 @@ static int dynamic_lua(char *url)
     benchmark_lua();
 #endif
 #endif
+#ifdef NAMESPACE_BENCH
+    if (chdir("namespaces") ||
+        RUN("cc", "-O2", "/usr/share/saeos-dev/namespace-bench.c", "-o", "bench") ||
+        RUN("/bin/bash", "-ec", "./bench eager; ./bench lazy; LD_BIND_NOT=1 ./bench uncached; "
+            "LD_AUDIT=../count.so ./bench audited; LD_AUDIT=../count.so LD_DEBUG=statistics ./bench diagnostics") ||
+        chdir("..")) return 13;
+    puts("namespace benchmark suite PASS");
+#endif
     /* Also check the system SDK layout for a new client of guest-built Lua. */
     if (install_file("liblua.so.5.4", "/usr/lib/liblua.so.5.4") ||
         source("/usr/lib/liblua.so", "INPUT ( /usr/lib/liblua.so.5.4 )\n") ||

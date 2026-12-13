@@ -284,7 +284,13 @@ pub(crate) fn spawn_c(
         unsafe { *(*state.cast::<JoinState<usize>>()).result.get() = Some(value) };
     }
     spawn_inner(
-        move || start(arg as *mut core::ffi::c_void) as usize,
+        move || {
+            #[cfg(feature = "shared-libc")]
+            unsafe {
+                crate::dynamic::ENTRY = start as usize;
+            }
+            start(arg as *mut core::ffi::c_void) as usize
+        },
         Some(publish),
     )
 }

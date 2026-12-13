@@ -16,7 +16,7 @@ static CONTEXT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsiz
 struct Namespace(usize);
 fn enter() -> Option<Namespace> {
     let ctx = CONTEXT.load(Ordering::Relaxed);
-    if ctx == 0 {
+    if ctx == 0 && api().version < 5 {
         return None;
     }
     let old: usize;
@@ -106,13 +106,22 @@ unsafe extern "C" fn __saeos_dynamic_start(
     table: *mut Runtime,
 ) {
     if stack.is_null() && main.is_none() && PRIVATE.load(Ordering::Acquire) {
+        if api().version >= 5 {
+            crate::c_std::run_exit_handlers();
+            if table.is_null() {
+                return;
+            }
+            unsafe {
+                crate::c_stdio::fflush(ptr::null_mut());
+            }
+        }
         unsafe { crate::allocator::release_private() }
         return;
     }
     API.store(table, Ordering::Release);
     if !matches!(
         api().version,
-        saeos_elf::RUNTIME_VERSION | saeos_elf::RUNTIME_V3 | saeos_elf::RUNTIME_V2
+        saeos_elf::RUNTIME_VERSION | 4 | saeos_elf::RUNTIME_V3 | saeos_elf::RUNTIME_V2
     ) {
         crate::raw::exit_now(127)
     }
@@ -123,8 +132,37 @@ unsafe extern "C" fn __saeos_dynamic_start(
         CONTEXT.store(ctx, Ordering::Release);
         PRIVATE.store(true, Ordering::Release);
     }
+    if let Some(v) = v5() {
+        let p = (v.services)(if main.is_some() {
+            &SERVICES
+        } else {
+            ptr::null()
+        });
+        if main.is_none() {
+            BASE.store(p.cast_mut(), Ordering::Release);
+        }
+    }
     let info = unsafe { crate::start::init(stack) };
-    let Some(main) = main else { return };
+    let Some(main) = main else {
+        // Copy the current C environment into this instance's private heap.
+        if let Some(base) = services() {
+            let mut cursor = (base.environment)();
+            let mut entries = alloc::vec::Vec::new();
+            unsafe {
+                while !cursor.is_null() && !(*cursor).is_null() {
+                    let value = crate::c_std::strdup(*cursor);
+                    if value.is_null() {
+                        break;
+                    }
+                    entries.push(value);
+                    cursor = cursor.add(1);
+                }
+                entries.push(ptr::null_mut());
+                crate::c::environ = entries.leak().as_mut_ptr();
+            }
+        }
+        return;
+    };
     (api().init)();
     if let Some(t) = v4() {
         (t.preinit)()
@@ -242,6 +280,9 @@ static mut DESTRUCTORS: alloc::vec::Vec<(Destructor, *mut c_void)> = alloc::vec:
 
 #[unsafe(no_mangle)]
 extern "C" fn __cxa_thread_atexit(handler: Destructor, arg: *mut c_void, _dso: *mut c_void) -> i32 {
+    if let Some(base) = services() {
+        return (base.destructor)(handler, arg, _dso);
+    }
     let list = unsafe { &mut *(&raw mut DESTRUCTORS) };
     if list.try_reserve(1).is_err() {
         return -1;
@@ -258,8 +299,82 @@ pub fn cleanup() {
             (api().pin)(handler as usize, false);
         }
         (*list).shrink_to_fit();
+        if ENTRY != 0 {
+            let entry = ENTRY;
+            ENTRY = 0;
+            (api().pin)(entry, false);
+        }
         let tp: usize;
         core::arch::asm!("mov {}, fs:[0]",out(reg) tp,options(nostack,readonly));
         (api().release_tls)(tp);
     }
+}
+
+use crate::c_pthread as pthread;
+use saeos_elf::link::{NamespaceFn, RuntimeV5, ThreadServices};
+static SERVICES: ThreadServices = ThreadServices {
+    create: pthread::pthread_create,
+    join: pthread::pthread_join,
+    exit: pthread::pthread_exit,
+    key: pthread::pthread_key_create,
+    delete: pthread::pthread_key_delete,
+    get: pthread::pthread_getspecific,
+    set: pthread::pthread_setspecific,
+    destructor: __cxa_thread_atexit,
+    environment,
+    terminate: crate::c::exit,
+};
+static BASE: AtomicPtr<ThreadServices> = AtomicPtr::new(ptr::null_mut());
+pub(crate) fn services() -> Option<&'static ThreadServices> {
+    unsafe { BASE.load(Ordering::Acquire).as_ref() }
+}
+#[thread_local]
+pub(crate) static mut ENTRY: usize = 0;
+
+extern "C" fn environment() -> *mut *mut c_char {
+    unsafe { crate::c::environ }
+}
+pub(crate) fn own_exit(pc: usize) {
+    if let Some(v) = v5() {
+        (v.own_exit)(pc)
+    }
+}
+fn v5() -> Option<&'static RuntimeV5> {
+    if api().version < 5 {
+        return None;
+    }
+    Some(unsafe { &*API.load(Ordering::Acquire).cast::<RuntimeV5>() })
+}
+fn unavailable() -> i32 {
+    let msg = b"namespace operations require loader ABI 5\0";
+    unsafe {
+        ptr::copy_nonoverlapping(msg.as_ptr(), error_buffer(), msg.len());
+        PENDING = true;
+    }
+    -1
+}
+#[unsafe(no_mangle)]
+#[unsafe(naked)]
+extern "C" fn dlmopen(_ns: isize, _path: *const u8, _flags: i32) -> usize {
+    core::arch::naked_asm!("mov rcx, [rsp]", "jmp {}",sym namespace_from);
+}
+extern "C" fn namespace_from(ns: isize, path: *const u8, flags: i32, caller: usize) -> usize {
+    let _ctx = enter();
+    let Some(v) = v5() else {
+        unavailable();
+        return 0;
+    };
+    let r = (v.open_ns)(ns, path, flags, caller, error_buffer());
+    if r == 0 {
+        unsafe { PENDING = true }
+    }
+    r
+}
+#[unsafe(no_mangle)]
+extern "C" fn dl_iterate_namespaces(cb: Option<NamespaceFn>, data: usize) -> i32 {
+    let _ctx = enter();
+    let (Some(v), Some(f)) = (v5(), cb) else {
+        return unavailable();
+    };
+    (v.enumerate)(f, data)
 }

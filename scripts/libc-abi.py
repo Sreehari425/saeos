@@ -7,7 +7,7 @@ lib = Path(sys.argv[1])
 compat = lib.parent / "compat/v1.2"
 compat.mkdir(parents=True, exist_ok=True)
 nodes = {}
-abis = ("SAEOS_1.0", "SAEOS_1.1", "SAEOS_1.2")
+abis = ("SAEOS_1.0", "SAEOS_1.1", "SAEOS_1.2", "SAEOS_1.3")
 for abi in abis:
     names = (Path("userspace/c-sdk") / abi).read_text().splitlines()
     for name in names:
@@ -31,7 +31,7 @@ if "--audit" not in sys.argv:
     for parent, abi in zip(abis, abis[1:]):
         script += abi + " { global:\n" + exports(k for k in nodes if nodes[k] == abi)
         script += "} " + parent + ";\n"
-    (lib / "libc.map").write_text(script + "SAEOS_RUNTIME_3 {};\nSAEOS_RUNTIME_4 {};\n")
+    (lib / "libc.map").write_text(script + "SAEOS_RUNTIME_3 {};\nSAEOS_RUNTIME_4 {};\nSAEOS_RUNTIME_5 {};\n")
 else:
     for directory, expected in [(lib, {f"{k}@@{v}" for k, v in nodes.items()}),
                                 (compat, set(baseline))]:
@@ -41,7 +41,7 @@ else:
         if diff:
             sys.exit(f"{obj}: unexpected ABI difference {sorted(diff)}")
         versions = subprocess.check_output(["readelf", "-WV", obj], text=True)
-        if directory == lib and not all(f"SAEOS_RUNTIME_{i}" in versions for i in (3, 4)):
+        if directory == lib and not all(f"SAEOS_RUNTIME_{i}" in versions for i in (3, 4, 5)):
             sys.exit("missing ABI capability")
         if directory == compat and "No version information" not in versions:
             sys.exit("compatibility libc must be unversioned")

@@ -338,6 +338,11 @@ pub unsafe extern "C" fn pthread_key_create(
     p: *mut pthread_key_t,
     d: Option<extern "C" fn(*mut c_void)>,
 ) -> c_int {
+    #[cfg(feature = "shared-libc")]
+    if let Some(base) = crate::dynamic::services() {
+        return unsafe { (base.key)(p, d) };
+    }
+
     let destructor = if let Some(callback) = d {
         #[cfg(feature = "shared-libc")]
         (crate::dynamic::api().pin)(callback as usize, true);
@@ -363,6 +368,11 @@ pub unsafe extern "C" fn pthread_key_create(
 }
 #[c_api(header = "pthread.h")]
 pub extern "C" fn pthread_key_delete(id: pthread_key_t) -> c_int {
+    #[cfg(feature = "shared-libc")]
+    if let Some(base) = crate::dynamic::services() {
+        return (base.delete)(id);
+    }
+
     let mut k = KEYS.lock();
     let Some(i) = k.1.iter().position(|k| k.id == id) else {
         return 22;
@@ -374,6 +384,11 @@ pub extern "C" fn pthread_key_delete(id: pthread_key_t) -> c_int {
 }
 #[c_api(header = "pthread.h")]
 pub extern "C" fn pthread_getspecific(id: pthread_key_t) -> *mut c_void {
+    #[cfg(feature = "shared-libc")]
+    if let Some(base) = crate::dynamic::services() {
+        return (base.get)(id);
+    }
+
     if !KEYS.lock().1.iter().any(|k| k.id == id) {
         return ptr::null_mut();
     }
@@ -382,6 +397,11 @@ pub extern "C" fn pthread_getspecific(id: pthread_key_t) -> *mut c_void {
 }
 #[c_api(header = "pthread.h")]
 pub extern "C" fn pthread_setspecific(id: pthread_key_t, value: *const c_void) -> c_int {
+    #[cfg(feature = "shared-libc")]
+    if let Some(base) = crate::dynamic::services() {
+        return (base.set)(id, value);
+    }
+
     let keys = KEYS.lock();
     if !keys.1.iter().any(|k| k.id == id) {
         return 22;
@@ -431,9 +451,18 @@ pub unsafe extern "C" fn pthread_create(
     start: extern "C" fn(*mut c_void) -> *mut c_void,
     arg: *mut c_void,
 ) -> c_int {
+    #[cfg(feature = "shared-libc")]
+    if let Some(base) = crate::dynamic::services() {
+        return unsafe { (base.create)(p, a, start, arg) };
+    }
+
     if !a.is_null() && unsafe { *a } != 0 {
         return 95;
     }
+    #[cfg(feature = "shared-libc")]
+    let mut entry = EntryPin(start as usize);
+    #[cfg(feature = "shared-libc")]
+    (crate::dynamic::api().pin)(entry.0, true);
     let mut threads = THREADS.lock();
     if threads.try_reserve(1).is_err() {
         return 12;
@@ -442,6 +471,10 @@ pub unsafe extern "C" fn pthread_create(
     match thread::spawn_c(start, arg) {
         Ok(h) => {
             let id = h.tid() as usize;
+            #[cfg(feature = "shared-libc")]
+            {
+                entry.0 = 0;
+            }
             threads.push((id, h));
             unsafe { p.write(id) };
             0
@@ -451,6 +484,11 @@ pub unsafe extern "C" fn pthread_create(
 }
 #[c_api(header = "pthread.h")]
 pub unsafe extern "C" fn pthread_join(id: pthread_t, result: *mut *mut c_void) -> c_int {
+    #[cfg(feature = "shared-libc")]
+    if let Some(base) = crate::dynamic::services() {
+        return unsafe { (base.join)(id, result) };
+    }
+
     if id == pthread_self() {
         return 35;
     }
@@ -554,10 +592,26 @@ pub unsafe extern "C" fn pthread_attr_setdetachstate(p: *mut pthread_attr_t, v: 
 
 #[c_api(header = "pthread.h")]
 pub extern "C" fn pthread_exit(value: *mut c_void) -> ! {
+    #[cfg(feature = "shared-libc")]
+    if let Some(base) = crate::dynamic::services() {
+        (base.exit)(value)
+    }
+
     thread::exit_c(value as usize)
 }
 
 #[c_api(header = "pthread.h")]
 pub extern "C" fn pthread_detach(_thread: pthread_t) -> c_int {
     crate::errno::Errno::ENOTSUP.0
+}
+
+#[cfg(feature = "shared-libc")]
+struct EntryPin(usize);
+#[cfg(feature = "shared-libc")]
+impl Drop for EntryPin {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            (crate::dynamic::api().pin)(self.0, false)
+        }
+    }
 }

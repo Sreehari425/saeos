@@ -1182,8 +1182,12 @@ ldso-audit-bench: initramfs-dev $(LUA_DISTFILE)
 ldso-perf-v12-test: initramfs-dev $(LUA_DISTFILE) target/v12/.built target/v13/.built
 	+python3 scripts/ldso-perf.py $(MAKE) --legacy
 
-ldso-perf-test: initramfs-dev $(LUA_DISTFILE) target/v13/.built
+ldso-perf-test: initramfs-dev $(LUA_DISTFILE) target/v14/.built
 	+python3 scripts/ldso-perf.py $(MAKE)
+
+.PHONY: ldso-namespace-bench
+ldso-namespace-bench: initramfs-dev $(LUA_DISTFILE)
+	+python3 scripts/ldso-perf.py $(MAKE) --namespaces
 
 ldso-bench: LUA_TEST_FLAGS = -DDYNAMIC_LUA -DLDSO_BENCH
 ldso-bench: export LDSO_BENCH = 1

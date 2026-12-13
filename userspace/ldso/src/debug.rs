@@ -5,14 +5,15 @@ use core::{
     fmt::{self, Write},
 };
 
-pub const AUDIT: u8 = 128;
-pub const VERSIONS: u8 = 64;
-pub const LIBS: u8 = 1;
-pub const FILES: u8 = 2;
-pub const RELOC: u8 = 4;
-pub const SYMBOLS: u8 = 8;
-pub const BINDINGS: u8 = 16;
-pub const STATISTICS: u8 = 32;
+pub const NAMESPACES: u16 = 256;
+pub const AUDIT: u16 = 128;
+pub const VERSIONS: u16 = 64;
+pub const LIBS: u16 = 1;
+pub const FILES: u16 = 2;
+pub const RELOC: u16 = 4;
+pub const SYMBOLS: u16 = 8;
+pub const BINDINGS: u16 = 16;
+pub const STATISTICS: u16 = 32;
 
 struct Line([u8; 1024], usize);
 impl Write for Line {
@@ -34,7 +35,7 @@ fn emit(args: fmt::Arguments) {
 
 #[derive(Default)]
 pub struct Debug {
-    mask: u8,
+    pub mask: u16,
     warned: bool,
     pub inspections: usize,
     pub indexes: Cell<usize>,
@@ -75,10 +76,11 @@ impl Debug {
                 "audit" => AUDIT,
                 "versions" => VERSIONS,
                 "statistics" => STATISTICS,
-                "all" => u8::MAX,
+                "namespaces" => NAMESPACES,
+                "all" => u16::MAX,
                 "help" => {
                     emit(format_args!(
-                        "LD_DEBUG categories: libs files reloc symbols bindings statistics versions audit all help"
+                        "LD_DEBUG categories: libs files reloc symbols bindings statistics versions audit namespaces all help"
                     ));
                     exit(0)
                 }
@@ -92,12 +94,12 @@ impl Debug {
             };
         }
     }
-    pub fn log(&self, category: u8, args: fmt::Arguments) {
+    pub fn log(&self, category: u16, args: fmt::Arguments) {
         if self.mask & category != 0 {
             emit(args)
         }
     }
-    pub fn enabled(&self, bit: u8) -> bool {
+    pub fn enabled(&self, bit: u16) -> bool {
         self.mask & bit != 0
     }
     pub fn statistics(&self) -> bool {

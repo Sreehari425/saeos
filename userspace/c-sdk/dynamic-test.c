@@ -176,6 +176,12 @@ int main(int argc, char **argv)
         return 0;
     }
     char *empty_env[]={NULL};
+    loader((char *[]){"/v14/legacy",NULL},empty_env,0);
+    loader((char *[]){"/v14/legacy",NULL},(char *[]){"LD_LIBRARY_PATH=/v14",NULL},0);
+    loader((char *[]){"/v14/ld-saeos-x86_64.so.1","/v14/legacy",NULL},empty_env,0);
+    loader((char *[]){"/test/namespaces",argc>1?"stress":"normal",NULL},empty_env,0);
+    loader((char *[]){"/test/namespaces",argc>1?"stress":"audit",NULL},
+           (char *[]){"LD_AUDIT=/test/ns-audit.so","AUDITED=1",NULL},0);
     loader((char *[]){"/v13/legacy",NULL},empty_env,0);
     loader((char *[]){"/v13/legacy",NULL},(char *[]){"LD_LIBRARY_PATH=/v13",NULL},0);
     loader((char *[]){"/v13/ld-saeos-x86_64.so.1","/v13/legacy",NULL},empty_env,0);

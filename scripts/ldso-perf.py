@@ -17,7 +17,7 @@ OUT = Path("target")
 def run(make, release):
     env = os.environ.copy()
     env.pop("LDSO_HISTORICAL", None)
-    if release in ("v12", "v13"):
+    if release in ("v12", "v13", "v14"):
         env["LDSO_HISTORICAL"] = release
     flag = "LDSO_AUDIT_BENCH" if release == "audit" else "LDSO_PERF"
     log = OUT / f"ldso-{release}-perf.log"
@@ -25,6 +25,9 @@ def run(make, release):
     # runtime and bootstrap in a temporary manifest for the baseline.
     command = [make, "-o", "initramfs-dev", "ldso-bench",
                f"LUA_TEST_FLAGS=-DDYNAMIC_LUA -DLDSO_BENCH -D{flag}"]
+    if release == "namespaces":
+        env["NAMESPACE_BENCH"] = "1"
+        command[-1] = "LUA_TEST_FLAGS=-DDYNAMIC_LUA -DNAMESPACE_BENCH"
     with log.open("w") as stream:
         proc = subprocess.Popen(command, env=env, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, text=True, errors="replace")
@@ -90,7 +93,7 @@ def parse(log, audit=False):
 
 
 def compare(old, new, legacy=False):
-    baseline, current = ("v1.2", "v1.3") if legacy else ("v1.3", "v1.4")
+    baseline, current = ("v1.2", "v1.3") if legacy else ("v1.4", "v1.5")
     failed = []
     with (OUT / f"ldso-{current}-benchmark.csv").open("w") as out:
         writer = csv.writer(out)
@@ -116,10 +119,38 @@ def compare(old, new, legacy=False):
     print("DynaSae performance gate PASS")
 
 
+def namespaces(log):
+    firmware = None
+    data = {"time": [], "memory": [], "stats": []}
+    for line in log.read_text().splitlines():
+        if "scripts/native-lua-test.py " in line:
+            firmware = "UEFI" if "runner-uefi" in line else "BIOS"
+        match = re.search(r"ns-(time|memory) (\w+) (\d+) ", line)
+        values = dict(re.findall(r"(\w+)=(\d+)", line))
+        if match:
+            kind, mode, count = match.groups()
+            row = dict(firmware=firmware, mode=mode, namespaces=count)
+            if kind == "time":
+                row["operation"] = line[match.end():].split()[0]
+            data[kind].append({**row, **values})
+        elif "namespace-stats:" in line:
+            data["stats"].append(dict(firmware=firmware, **values))
+    for kind, expected in (("time", 528), ("memory", 60), ("stats", 2)):
+        rows = data[kind]
+        if len(rows) != expected or {r["firmware"] for r in rows} != {"BIOS", "UEFI"}:
+            sys.exit(f"incomplete namespace {kind} measurements ({len(rows)}) in {log}")
+        with (OUT / f"ldso-v1.5-namespace-{kind}.csv").open("w") as out:
+            writer = csv.DictWriter(out, fieldnames=list(rows[0]), lineterminator="\n")
+            writer.writeheader()
+            writer.writerows(rows)
+
+
 if __name__ == "__main__":
-    if "--audit" in sys.argv:
+    if "--namespaces" in sys.argv:
+        namespaces(run(sys.argv[1], "namespaces"))
+    elif "--audit" in sys.argv:
         parse(run(sys.argv[1], "audit"), audit=True)
     elif "--legacy" in sys.argv:
         compare(parse(run(sys.argv[1], "v12")), parse(run(sys.argv[1], "v13")), legacy=True)
     else:
-        compare(parse(run(sys.argv[1], "v13")), parse(run(sys.argv[1], "v14")))
+        compare(parse(run(sys.argv[1], "v14")), parse(run(sys.argv[1], "v15")))

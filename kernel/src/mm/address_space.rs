@@ -123,9 +123,10 @@ static OWNED: IrqSpinMutex<Vec<(AddressSpaceId, OwnedSpace)>> = IrqSpinMutex::ne
 #[cfg(all(feature = "user-test", feature = "procfs"))]
 pub fn dynamic_stats() -> Vec<u8> {
     let current = crate::scheduler::current_address_space();
-    let (regions, shared) = {
+    let (regions, shared, aliases) = {
         let spaces = OWNED.lock();
         let mut frames = alloc::collections::BTreeSet::new();
+        let mut aliases = 0;
         let mut regions = 0;
         for (id, owned) in spaces.iter() {
             if Some(*id) == current {
@@ -139,7 +140,10 @@ pub fn dynamic_stats() -> Vec<u8> {
                 }
                 for page in (region.start..region.end).step_by(PAGE_SIZE as usize) {
                     if let Ok(entry) = owned.space.query(VirtAddr(page)) {
-                        frames.insert((entry & paging::ADDRESS_MASK, Some(*id) == current));
+                        let ours = Some(*id) == current;
+                        if !frames.insert((entry & paging::ADDRESS_MASK, ours)) && ours {
+                            aliases += 1;
+                        }
                     }
                 }
             }
@@ -150,11 +154,12 @@ pub fn dynamic_stats() -> Vec<u8> {
                 .iter()
                 .filter(|(frame, ours)| *ours && frames.contains(&(*frame, false)))
                 .count(),
+            aliases,
         )
     };
     let free = frame::stats().free_frames;
     let cached = crate::perf::RESIDENT.load(Ordering::Relaxed);
-    alloc::format!("{regions} {shared} {free} {cached}\n").into_bytes()
+    alloc::format!("{regions} {shared} {free} {cached} {aliases}\n").into_bytes()
 }
 
 /// Register `space` (with an empty memory map) and keep it until [`release`].
@@ -306,7 +311,10 @@ impl UserPageAccess {
 }
 
 pub(super) fn can_fault_in(kind: RegionKind) -> bool {
-    matches!(kind, RegionKind::Stack | RegionKind::Image(_))
+    matches!(
+        kind,
+        RegionKind::Stack | RegionKind::Anonymous | RegionKind::Image(_)
+    )
 }
 
 enum LazyPage {
@@ -348,7 +356,7 @@ fn missing_lazy_page(
         Ok(_) => Ok(None),
         Err(paging::AddressSpaceError::NotMapped) => {
             let source = match region.kind {
-                RegionKind::Stack => LazyPage::Stack,
+                RegionKind::Stack | RegionKind::Anonymous => LazyPage::Stack,
                 RegionKind::Image(index) => {
                     LazyPage::Image(owned.space.image(index).ok_or(Errno::EFAULT)?)
                 }

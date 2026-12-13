@@ -23,6 +23,7 @@ mod audit;
 mod command;
 mod debug;
 mod inspect;
+mod namespace;
 mod object;
 mod plt;
 #[allow(dead_code)]
@@ -200,22 +201,9 @@ fn report<T: Default>(result: Result<T>, buf: *mut u8) -> T {
     }
 }
 extern "C" fn open(name: *const u8, flags: i32, caller: usize, error: *mut u8) -> usize {
-    let mut guard = Guard::lock();
-    if guard.state().namespace != 0 {
-        return report(Err("dlopen from auditor unsupported".into()), error);
-    }
-    if name.is_null() {
-        if flags & 2 != 0 {
-            return report(guard.state().promote(1).map(|()| 1), error);
-        }
-        return 1;
-    }
-    let result = string(name).and_then(|path| guard.state().open(path, flags, caller));
-    let id = report(result, error);
-    if id != 0 {
-        initialize()
-    }
-    id
+    let mut g = Guard::lock();
+    let id = g.state().namespace as isize;
+    namespace::open(id, name, flags, caller, error)
 }
 extern "C" fn symbol(handle: usize, name: *const u8, caller: usize, error: *mut u8) -> usize {
     lookup(handle, name, None, caller, error)
@@ -237,6 +225,7 @@ fn lookup(
     error: *mut u8,
 ) -> usize {
     let mut guard = Guard::lock();
+    let _target = namespace::handle(&mut guard, handle);
     let result = string(name).and_then(|s| {
         let v = version.map(string).transpose()?;
         guard.state().lookup(handle, &s, caller, v.as_deref())
@@ -248,9 +237,19 @@ fn lookup(
 }
 extern "C" fn close(handle: usize, error: *mut u8) -> i32 {
     let mut guard = Guard::lock();
-    if guard.state().namespace != 0 {
+    if guard.state().auditor {
         report::<()>(Err("dlclose from auditor unsupported".into()), error);
         return -1;
+    }
+    let _target = namespace::handle(&mut guard, handle);
+    if handle == guard.state().global_handle && handle != 1 {
+        if guard.state().global_refs == 0 {
+            report::<()>(Err("invalid scope handle".into()), error);
+            return -1;
+        }
+        guard.state().global_refs -= 1;
+        collect(false);
+        return 0;
     }
     if handle == 1 {
         return 0;
@@ -270,6 +269,7 @@ extern "C" fn close(handle: usize, error: *mut u8) -> i32 {
 }
 extern "C" fn pin(address: usize, add: bool) {
     let mut guard = Guard::lock();
+    let _target = namespace::address(&mut guard, address);
     if let Some(obj) = guard
         .state()
         .objects
@@ -312,6 +312,10 @@ extern "C" fn initialize() {
 }
 fn collect(all: bool) {
     let mut guard = Guard::lock();
+    if guard.state().public {
+        namespace::collect(&mut guard, all);
+        return;
+    }
     while let Some((id, functions)) = guard.state().next_finalizer(all) {
         invoke(functions);
         guard.state().get_mut(id).pins -= 1;
@@ -321,6 +325,7 @@ fn collect(all: bool) {
     }
 }
 extern "C" fn finish() {
+    namespace::finish();
     collect(true);
     let mut guard = Guard::lock();
     let state = guard.state();
@@ -358,7 +363,7 @@ static API3: saeos_elf::RuntimeV3 = saeos_elf::RuntimeV3 {
     versioned_symbol,
 };
 
-static API4: saeos_elf::link::RuntimeV4 = saeos_elf::link::RuntimeV4 {
+const API4: saeos_elf::link::RuntimeV4 = saeos_elf::link::RuntimeV4 {
     prefix: saeos_elf::RuntimeV3 {
         base: runtime(4),
         versioned_symbol,
@@ -367,6 +372,19 @@ static API4: saeos_elf::link::RuntimeV4 = saeos_elf::link::RuntimeV4 {
     info: inspect::info,
     iterate: inspect::iterate,
     preinit: audit::preinit,
+};
+static API5: saeos_elf::link::RuntimeV5 = saeos_elf::link::RuntimeV5 {
+    prefix: saeos_elf::link::RuntimeV4 {
+        prefix: saeos_elf::RuntimeV3 {
+            base: runtime(5),
+            versioned_symbol,
+        },
+        ..API4
+    },
+    open_ns: namespace::open,
+    enumerate: namespace::enumerate,
+    own_exit: namespace::own_exit,
+    services: namespace::services,
 };
 #[unsafe(no_mangle)]
 extern "C" fn boot(stack: *mut u64, base: usize) -> usize {
@@ -407,7 +425,9 @@ extern "C" fn boot(stack: *mut u64, base: usize) -> usize {
         .unwrap_or_else(|e| fatal(&e));
     let early = audit::bootstrap(&mut state, &mut main, stack).unwrap_or_else(|e| fatal(&e));
     state.start(main).unwrap_or_else(|e| fatal(&e));
-    let api = if state.capability("SAEOS_RUNTIME_4") {
+    let api = if state.capability("SAEOS_RUNTIME_5") {
+        &API5.prefix.prefix.base
+    } else if state.capability("SAEOS_RUNTIME_4") {
         &API4.prefix.base
     } else if state.capability("SAEOS_RUNTIME_3") {
         &API3.base
@@ -415,6 +435,7 @@ extern "C" fn boot(stack: *mut u64, base: usize) -> usize {
         &API2
     };
     unsafe {
+        namespace::STACK = stack;
         SELECTED_API = api;
         STATE = Box::into_raw(Box::new(state))
     }
@@ -424,7 +445,10 @@ extern "C" fn boot(stack: *mut u64, base: usize) -> usize {
             fatal("cannot install TLS")
         }
     } else {
-        unsafe { tls::populate(&(*STATE).objects, early) }
+        unsafe {
+            tls::populate(&(*STATE).objects, early);
+            tls::register(early)
+        }
     }
     let state = unsafe { &mut *STATE };
     state.debug.startup_ns = state.debug.time().saturating_sub(start);

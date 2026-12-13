@@ -141,20 +141,12 @@ pub fn mmap(
 ) -> Result<u64, Errno> {
     let mut dropped = Vec::new();
     let result = with_space(id, |owned| {
-        let saved = owned.map.clone();
         let change = owned.map.mmap(hint, length, protection, fixed)?;
         for span in &change.replaced {
             unmap_span(&owned.space, span, &mut dropped);
         }
         if !change.replaced.is_empty() {
             owned.space.prune_images(&owned.map);
-        }
-        if let Err(error) = map_span(&mut owned.space, &change.new, &mut dropped) {
-            // The replaced pages are gone either way (as on Linux, a failed
-            // MAP_FIXED leaves a hole); the map must say so.
-            owned.map = saved;
-            owned.map.remove(change.new.start, change.new.end);
-            return Err(error);
         }
         Ok(change.address)
     });

@@ -5,6 +5,7 @@ version=${1:-v12}
 case "$version" in
   v12) release=e75f9a4e004393d725be8fb12321d180330297fd ;;
   v13) release=30de6e1b8783a4125a681bd9e2e910e5262e8a67 ;;
+  v14) release=f9d01a2af0298b7a3b19898969ca89fc578a55b1 ;;
   *) exit 2 ;;
 esac
 dir=target/ldso-history/$release

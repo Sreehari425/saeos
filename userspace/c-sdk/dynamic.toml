@@ -221,3 +221,37 @@ mode = 0o755
 source = "../../target/v13/ld-saeos-x86_64.so.1"
 target = "/v13/ld-saeos-x86_64.so.1"
 mode = 0o755
+[[file]]
+source = "../../target/v14/legacy"
+target = "/v14/legacy"
+mode = 0o755
+
+[[file]]
+source = "../../target/v14/libc.so.1"
+target = "/v14/libc.so.1"
+mode = 0o755
+
+[[file]]
+source = "../../target/v14/ld-saeos-x86_64.so.1"
+target = "/v14/ld-saeos-x86_64.so.1"
+mode = 0o755
+
+[[file]]
+source = "../../target/saeos-sdk/tests/ns.so"
+target = "/test/ns.so"
+mode = 0o755
+
+[[file]]
+source = "../../target/saeos-sdk/tests/big.so"
+target = "/test/big.so"
+mode = 0o755
+
+[[file]]
+source = "../../target/saeos-sdk/tests/ns-audit.so"
+target = "/test/ns-audit.so"
+mode = 0o755
+
+[[file]]
+source = "../../target/saeos-sdk/tests/namespaces"
+target = "/test/namespaces"
+mode = 0o755

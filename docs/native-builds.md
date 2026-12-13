@@ -114,7 +114,8 @@ categories produce a warning.
 | `bindings` | Caller, provider, symbol and binding mode |
 | `versions` | Required versions, selected versions and providers |
 | `audit` | Auditor startup, searches, object events, function bindings and redirects |
-| `statistics` | Startup and normal-exit summaries, audit timing and inspection counters |
+| `namespaces` | Public namespace creation, root loads, retirement and destruction |
+| `statistics` | Startup and normal-exit summaries, audit timing, namespace counters and inspection counters |
 | `all` | All diagnostics |
 
 `plt` counts eager plus initially deferred slots. `published` counts first-call
@@ -195,12 +196,14 @@ definitions without invoking the target.
 ### Upgrading libc.so.1
 
 Upgrade the interpreter and its copies at `/lib/ld.so` and `/bin/ldd` first.
-The v1.4 loader supports v1.2 and v1.3 libc through private ABIs 2 and 3.
-Then install the versioned `/lib/libc.so.1` and matching SDK. The v1.4 libc
-advertises `SAEOS_RUNTIME_4` and retains `SAEOS_RUNTIME_3` for older clients.
-A v1.3 loader can still start legacy applications with the new libc.
-Introspection and auditors using private libc require the ABI 4 pair.
-The public SONAME remains unchanged.
+The v1.5 loader supports v1.2, v1.3 and v1.4 libc through private ABIs 2, 3 and 4.
+Then install the versioned `/lib/libc.so.1` and matching SDK. The v1.5 libc
+advertises `SAEOS_RUNTIME_5` and retains `SAEOS_RUNTIME_3` and `SAEOS_RUNTIME_4`
+for older loaders. A v1.4 loader can still run existing applications with the new
+libc through ABI 4. Public linker namespaces (`dlmopen`, `dl_iterate_namespaces`)
+and private namespace libc instances require the ABI 5 pair; calling them on an
+older runtime returns a controlled `dlerror()` diagnostic. The public SONAME
+remains unchanged.
 
 For an unchanged v1.2 loader, install the host SDK artifact
 `target/saeos-sdk/compat/v1.2/libc.so.1` as `/lib/libc.so.1` and keep using
@@ -208,13 +211,14 @@ unversioned applications and plugins. That loader rejects version metadata.
 The compatibility build lacks `dlvsym`. Rebuild clients needing versioned
 imports only after both loader and libc are upgraded.
 
-The source manifests `userspace/c-sdk/SAEOS_1.0` and `SAEOS_1.1` assign
-the 464 existing exports and the new `dlvsym` respectively. Preserve existing
-assignments and the four introspection exports in `SAEOS_1.2`. Add a new manifest and extend `scripts/libc-abi.py` for the next
-ABI node. The build checks generated headers and both shared export tables.
-Run `make libc-abi-test` with Git revisions `e75f9a4` and `30de6e1` available locally.
-The test extracts the historical sources under `target/ldso-history` and
-runs an unchanged executable built with that release's SDK.
+The source manifests `userspace/c-sdk/SAEOS_1.0`, `SAEOS_1.1`, `SAEOS_1.2` and
+`SAEOS_1.3` assign the 464 base exports, `dlvsym`, the four v1.4 introspection
+exports, and `dlmopen` / `dl_iterate_namespaces` respectively. Preserve existing
+assignments when adding a new manifest and extend `scripts/libc-abi.py` for the
+next ABI node. The build checks generated headers and both shared export tables.
+Run `make libc-abi-test` with Git revisions `e75f9a4`, `30de6e1` and `f9d01a2`
+available locally. The test extracts the historical sources under
+`target/ldso-history` and runs unchanged executables built with each release's SDK.
 
 ## Lua
 
@@ -409,27 +413,132 @@ read-only inspection inside hooks. Calls to `dlopen` and `dlclose` from
 auditors fail. Avoid starting threads or waiting for other threads inside
 callbacks. Audited startup TLS has a combined 16 MiB limit.
 
+### Linker namespaces
+
+DynaSae v1.5 adds `dlmopen` (in `<dlfcn.h>`) and `dl_iterate_namespaces` (in
+`<link.h>`) under `SAEOS_1.3`. Up to 16 public namespaces can be live alongside
+the base namespace (`LM_ID_BASE`), with monotonically increasing IDs so stale IDs
+and closed handles never alias newly created namespaces.
+
+```c
+#include <dlfcn.h>
+#include <link.h>
+
+void *first = dlmopen(LM_ID_NEWLM, "./plugin.so", RTLD_NOW | RTLD_LOCAL);
+Lmid_t id;
+dlinfo(first, RTLD_DI_LMID, &id);
+void *helper = dlmopen(id, "./helper.so", RTLD_NOW);
+```
+
+* **Visibility and lookup:** Each public namespace starts with its own dependency
+  graph and does not inherit application exports or `LD_PRELOAD` libraries.
+  `RTLD_GLOBAL`, `RTLD_DEFAULT` and `RTLD_NEXT` operate within the owning
+  namespace. Explicit handles can be passed across namespaces and always resolve
+  against their owning namespace's graph; lazy PLT slots carry process-wide
+  object tokens so calls through foreign function pointers bind in their own
+  namespace. Auditors observe public namespace IDs in `la_objopen`, can redirect
+  searches and function bindings, and keep their own private graphs inaccessible
+  to applications.
+* **Private libc and ownership:** When a public namespace depends on `libc.so.1`,
+  it gets an independent libc instance with its own mmap-backed heap, `errno`,
+  stdio streams, environment copy and namespace-owned exit handlers. Memory must
+  be freed by the runtime that allocated it, and `FILE *` streams are not
+  interchangeable across libc instances. Exchange scalar values, caller-owned
+  buffers or paired allocate/free callbacks across namespaces.
+* **Threads and callback lifetime:** Thread creation, `pthread_join`,
+  `pthread_exit` and pthread keys are coordinated process-wide so threads started
+  inside a namespace can be joined from another namespace. Active thread entry
+  points, registered TLS/pthread-key destructors, `dl_iterate_namespaces`
+  snapshots and active callbacks pin a retiring namespace until released; once
+  the last reference and pin drop, exit handlers and finalizers run once, private
+  libc streams flush, TLS and heaps are reclaimed, and the slot becomes reusable.
+  Callers must still synchronize raw exported function pointers with `dlclose`.
+* **TLS limits:** Each dynamically linked thread reserves 256 KiB of demand-backed
+  static TLS address space for late initial-exec modules (including private libc
+  instances). Exceeding the reserve or alignment limit returns a controlled
+  `dlerror()` failure without leaving partially registered objects. Dynamic TLS
+  uses process-wide monotonic module IDs. Linker namespaces share one process
+  address space and are not a security sandbox.
+
+#### Namespace Lua demonstrations
+
+`bash /usr/share/saeos-dev/lua.sh` builds four guest demonstrations under
+`lua-native/namespaces` (`namespace.so`, `libphysics.so`, `legacy/`, `modern/`,
+`nested/` and `demo.lua`) and verifies all of them automatically. Try them
+interactively from `lua-native/namespaces`:
+
+```sh
+cd lua-native/namespaces
+../lua demo.lua
+LD_DEBUG=namespaces,statistics ../lua demo.lua
+../lua -e '
+  ns = require("namespace")
+  a, b = ns.new(), ns.new()
+  p1, p2 = a:load("./libphysics.so"), b:load("./libphysics.so")
+  print(p1.simulate(100), p1.simulate(100), p2.simulate(100), p2.simulate(100))
+  a:close(); b:close()
+'
+../lua -e '
+  ns = require("namespace")
+  earth = ns.lua("./legacy/libphysics.so.1")
+  mars  = ns.lua("./modern/libphysics.so.1", true)
+  earth:execute("counter = 42"); mars:execute("counter = 9001")
+  print(earth:eval("counter"), mars:eval("counter"))
+  earth:close(); mars:close()
+'
+```
+
+The four demonstrations exercise independent copies of `libphysics.so`
+(`101, 102` each), conflicting `libphysics.so.1` SONAMEs (`101` vs `200` in both
+orders under eager, lazy and audited modes), atomic hot plugin replacement while
+preserving existing mappings, and two isolated nested `liblua.so.5.4` runtimes
+loading conflicting native modules with independent globals and TLS.
+
 ### Debugging and measuring the loader
 
-The main executable's `DT_DEBUG` points to a version 1 `struct r_debug`.
-Break on its `r_brk` address. At `RT_ADD` or `RT_DELETE` the old list is
-still available. At `RT_CONSISTENT` follow `r_map` and `l_next` to read the
-updated images. Run `make ldso-gdb-test` with Python-enabled GDB and QEMU
-to observe a real guest plugin load and unload over a temporary Unix socket.
-The test reads the guest records directly. The BIOS and UEFI guest checks
-also run under `make ldso-audit-test` and `make ldso-introspection-test`.
+The main executable's `DT_DEBUG` points to a version-2-compatible extended
+rendezvous (`struct r_debug_extended`, preserving the `struct r_debug` prefix).
+Base-namespace maps start at `r_map`, and public namespace rendezvous records
+chain through `r_next` (excluding private auditors). Break on `r_brk` to observe
+`RT_ADD`, `RT_DELETE` and `RT_CONSISTENT` transitions. Run `make ldso-gdb-test`
+and `make ldso-namespace-gdb-test` with Python-enabled GDB and QEMU to observe
+duplicate SONAMEs at distinct addresses and namespace teardown. The BIOS and UEFI
+guest suites also cover `make dlmopen-test`, `make ldso-namespace-test`,
+`make ldso-namespace-tls-test`, `make ldso-namespace-thread-test`,
+`make ldso-namespace-audit-test`, `make ldso-namespace-stress-test`,
+`make ldso-audit-test` and `make ldso-introspection-test`.
 
-On an idle host, run `make ldso-perf-test` to compare v1.3 (30de6e1)
-with v1.4 with auditing disabled. On each firmware and binding mode,
-the five-workload geometric mean may increase by at most 5% and each
-individual median by at most 10%. The report in
-`target/ldso-v1.4-benchmark.csv` uses three rounds of alternating samples.
-Run `make ldso-audit-bench` for a separate comparison of disabled, no-op,
-counting, two-auditor and redirect modes. The reports in
-`target/ldso-v1.4-audit.csv` and `target/ldso-v1.4-micro.csv` include
-separate diagnostic launches and per-operation timings for address queries,
-iteration, handle lookup, cached and uncached PLT calls and plugin churn.
-The microbenchmark checks live loader allocations after warming the cache.
+On an idle host, run `make ldso-perf-test` to compare v1.4 (`f9d01a2`) with v1.5
+with auditing disabled. On each firmware and binding mode, the five-workload
+geometric mean may increase by at most 5% and each individual median by at most
+10%. Run `make ldso-namespace-bench` to measure base `dlopen` versus `dlmopen`
+across 1, 2, 4, 8 and 16 simultaneous public namespaces in eager, lazy, uncached
+and audited modes (publishing `target/ldso-v1.5-namespace-{time,memory,stats}.csv`).
+Run `make ldso-audit-bench` for the separate v1.4 audit overhead comparison.
+
+#### v1.5 acceptance measurements
+
+With auditing disabled and demand-backed anonymous TLS reserves, the five-workload
+geometric mean relative to v1.4 changed by **-0.03%** (lazy) and **-0.00%**
+(eager) on BIOS, and **+0.08%** (lazy) and **-0.10%** (eager) on UEFI. The
+largest individual median increase was +0.35% (`UEFI stdlib eager`).
+
+Measured KVM medians from `make ldso-namespace-bench` (`BIOS` / `UEFI`, eager
+mode, warm iterations):
+
+| Live namespaces | Create (ms) | Foreign lookup (µs) | Local lookup (µs) | Repeat call (µs) | Destroy (µs) | Nested Lua eval (µs) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 (base `dlopen`) | 0.37 / 2.51 | 8.4 / 9.1 | 8.0 / 8.1 | 0.04 / 0.04 | 59.1 / 77.9 | 47.3 / 55.0 |
+| 1 | 9.09 / 8.11 | 8.6 / 8.9 | 8.1 / 7.9 | 0.04 / 0.04 | 233.3 / 257.7 | 50.6 / 50.5 |
+| 4 | 12.71 / 12.97 | 8.7 / 9.0 | 8.1 / 7.9 | 0.04 / 0.04 | 2277.2 / 491.8 | 51.5 / 52.8 |
+| 16 | 1108.43 / 948.85 | 40041.6 / 33033.5 | 12037.9 / 10008.0 | 0.04 / 0.04 | 232197.2 / 203587.8 | 60.7 / 58.5 |
+
+All 16 public namespace slots reached `peak=16`, returned to `live=0` with
+`tls_peak=16896` bytes, and held constant live loader allocations across all 30
+measured cycles. See the host repository's `docs/ldso-v1.5-benchmark.csv`,
+`docs/ldso-v1.5-namespace-time.csv`, `docs/ldso-v1.5-namespace-memory.csv` and
+`docs/ldso-v1.5-namespace-stats.csv` for full timings, memory and diagnostic
+counters.
 
 #### v1.4 acceptance measurements
 

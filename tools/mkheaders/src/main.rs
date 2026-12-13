@@ -28,6 +28,8 @@ const INTERNAL_EXPORTS: &[&str] = &[
     "dlclose",
     "dlsym",
     "dlvsym",
+    "dlmopen",
+    "dl_iterate_namespaces",
     "dladdr",
     "dladdr1",
     "dl_iterate_phdr",

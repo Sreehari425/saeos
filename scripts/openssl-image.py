@@ -84,7 +84,7 @@ def main():
         tree(f"{stage}/share/licenses/llvm", "/usr/share/licenses/llvm")
         file("userspace/c-sdk/llvm/lua.sha256", "/usr/share/saeos-dev/lua.sha256")
         file("userspace/c-sdk/lua.sh", "/usr/share/saeos-dev/lua.sh")
-        for source in ("lua-inspect.c", "lua-audit.c", "audit-bench.c"):
+        for source in ("lua-inspect.c", "lua-audit.c", "audit-bench.c", "lua-namespace.c", "namespace-demo.lua", "namespace-bench.c"):
             file(f"userspace/c-sdk/{source}", f"/usr/share/saeos-dev/{source}")
         file("docs/native-builds.md", "/usr/share/saeos-dev/README")
     lines = []

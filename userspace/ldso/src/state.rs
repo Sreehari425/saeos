@@ -12,6 +12,15 @@ enum Binding {
 #[derive(Default)]
 pub struct State {
     pub namespace: usize,
+    pub public: bool,
+    pub auditor: bool,
+    pub global_handle: usize,
+    pub global_refs: usize,
+    pub exit_owners: Vec<usize>,
+    pub retiring: bool,
+    pub collecting: bool,
+    pub libc_id: usize,
+    pub private_start: Option<namespace::Start>,
     pub interpreter: Option<Box<Object>>,
     pub rendezvous: Box<saeos_elf::link::Rendezvous>,
     pub adds: usize,
@@ -36,6 +45,7 @@ pub struct State {
 impl State {
     pub fn new() -> Self {
         Self {
+            global_handle: 1,
             generation: 1,
             scope_epoch: 1,
             align: 16,
@@ -60,7 +70,7 @@ impl State {
     pub fn try_resolve(&mut self, name: &str, parent: usize) -> Result<Option<usize>> {
         let redirected;
         let mut name = name;
-        if !self.audit.modules.is_empty() {
+        if parent != 0 && !self.audit.modules.is_empty() {
             let Some(path) = self.audit.search(self.get(parent), name, 1, &self.debug)? else {
                 return Ok(None);
             };
@@ -117,7 +127,7 @@ impl State {
             paths.push((format!("/usr/lib/{name}"), 64));
         }
         for (mut path, source) in paths {
-            if source != 0 && !self.audit.modules.is_empty() {
+            if parent != 0 && source != 0 && !self.audit.modules.is_empty() {
                 let Some(next) = self
                     .audit
                     .search(self.get(parent), &path, source, &self.debug)?
@@ -132,7 +142,7 @@ impl State {
                     .log(FILES, format_args!("files: reusing {}", obj.path));
                 return Ok(Some(obj.id));
             }
-            let id = self.generation + 1;
+            let id = namespace::token();
             let Some(mut obj) = Object::library(path, id)? else {
                 continue;
             };
@@ -295,15 +305,26 @@ impl State {
             return Err("invalid dlopen flags".into());
         }
         let first = self.objects.len();
-        let parent = self.caller_id(caller).unwrap_or(1);
-        self.audit.activity(&self.objects[0], 1, &self.debug);
+        let previous = self.private_start;
+        let parent = self
+            .caller_id(caller)
+            .or_else(|| self.objects.first().map(|o| o.id))
+            .unwrap_or(0);
+        if first > 0 {
+            self.audit.activity(&self.objects[0], 1, &self.debug);
+        }
         let root = match self.resolve(&path, parent) {
             Ok(id) => id,
             Err(e) => {
-                self.audit.activity(&self.objects[0], 0, &self.debug);
+                if first > 0 {
+                    self.audit.activity(&self.objects[0], 0, &self.debug);
+                }
                 return Err(e);
             }
         };
+        if first == 0 {
+            self.audit.activity(&self.objects[0], 1, &self.debug)
+        }
         if let Err(e) = self
             .dependencies(first)
             .and_then(|_| self.link(first, root, flags & 2 != 0))
@@ -311,11 +332,18 @@ impl State {
             for o in self.objects[first..].iter().rev() {
                 self.audit.close(o, &self.debug)
             }
-            self.objects.truncate(first);
             self.audit.activity(&self.objects[0], 0, &self.debug);
+            self.private_start = previous;
+            if self.public {
+                for o in &self.objects[first..] {
+                    tls::retire(o)
+                }
+            }
+            self.objects.truncate(first);
             self.scope_epoch += 1;
             return Err(e);
         }
+        self.activate(first, previous);
         if flags & 256 != 0 {
             for id in self.scope(root) {
                 if !self.globals.contains(&id) {
@@ -335,7 +363,7 @@ impl State {
         self.audit.activity(&self.objects[0], 0, &self.debug);
         Ok(root)
     }
-    fn scope(&self, root: usize) -> Vec<usize> {
+    pub fn scope(&self, root: usize) -> Vec<usize> {
         let mut ids = vec![root];
         let mut index = 0;
         while index < ids.len() {
@@ -362,7 +390,7 @@ impl State {
         ldso::next_scope(&self.globals, &self.local_scope(caller), caller)
             .ok_or_else(|| "invalid local scope".into())
     }
-    fn find(
+    pub fn find(
         &self,
         scope: &[usize],
         name: &str,
@@ -406,7 +434,12 @@ impl State {
         use alloc::borrow::Cow;
         let ids: Cow<'_, [usize]> = if handle == usize::MAX {
             Cow::Owned(self.next_scope(caller)?)
-        } else if handle <= 1 {
+        } else if handle == 0
+            && self.public
+            && let Some(id) = self.caller_id(caller)
+        {
+            self.binding_scope(id)
+        } else if handle <= 1 || (handle == self.global_handle && self.global_refs > 0) {
             Cow::Borrowed(&self.globals)
         } else if self.objects.iter().any(|o| o.id == handle && o.refs > 0) {
             Cow::Owned(self.scope(handle))
@@ -420,14 +453,20 @@ impl State {
                 version.unwrap_or("")
             )
         })?;
-        if self.namespace != 0 {
+        if self.auditor {
             self.audit.suppressed.set(self.audit.suppressed.get() + 1)
         }
         let value = if self.audit.modules.is_empty() {
             self.value(id, s)
         } else {
-            self.audited(self.caller_id(caller).unwrap_or(1), id, index, s, true)?
-                .0
+            self.audited(
+                self.caller_id(caller).unwrap_or(self.objects[0].id),
+                id,
+                index,
+                s,
+                true,
+            )?
+            .0
         };
         Ok((if s.info & 15 == 6 { id } else { 0 }, value))
     }
@@ -655,8 +694,11 @@ impl State {
     pub fn link(&mut self, first: usize, root: usize, now: bool) -> Result<()> {
         self.validate_versions(first, false)?;
         let mut scope = self.globals.clone();
-        if first != 0 {
+        if first != 0 || self.public {
             scope.extend(self.scope(root))
+        }
+        if self.public {
+            self.prepare_private(first, &scope)?;
         }
         let (mut ordinary, mut eager, mut deferred) = (0, 0, 0);
         for i in (first..self.objects.len()).rev() {
@@ -760,7 +802,9 @@ impl State {
         let mut live: Vec<_> = self
             .objects
             .iter()
-            .filter(|o| o.refs > 0 || o.pins > 0)
+            .filter(|o| {
+                o.refs > 0 || o.pins > 0 || self.exit_owners.contains(&o.id) || self.global_refs > 0
+            })
             .map(|o| o.id)
             .collect();
         let mut pos = 0;
@@ -798,6 +842,11 @@ impl State {
             }
             self.transition(2);
         }
+        if self.public {
+            for o in self.objects.iter().filter(|o| !live.contains(&o.id)) {
+                tls::retire(o);
+            }
+        }
         self.objects.retain(|o| {
             if live.contains(&o.id) {
                 return true;
@@ -812,8 +861,10 @@ impl State {
         self.local_roots.retain(|id| live.contains(id));
         if changed {
             self.publish_maps();
-            self.audit.activity(&self.objects[0], 0, &self.debug);
+            if let Some(root) = self.objects.first() {
+                self.audit.activity(root, 0, &self.debug);
+            }
         }
-        self.generation += 1;
+        tls::changed();
     }
 }

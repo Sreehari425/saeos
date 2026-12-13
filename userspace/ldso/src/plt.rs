@@ -47,6 +47,7 @@ unsafe extern "C" {
 #[unsafe(no_mangle)]
 extern "C" fn saeos_resolve(id: usize, index: usize) -> usize {
     let mut guard = Guard::lock();
+    let _target = namespace::handle(&mut guard, id);
     let state = guard.state();
     let start = state.debug.time();
     state.debug.entries += 1;

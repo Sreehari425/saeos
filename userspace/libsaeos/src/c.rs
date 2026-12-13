@@ -71,6 +71,10 @@ pub extern "C" fn close(fd: c_int) -> c_int {
 /// Flush stdout and exit.
 #[c_api(header = "stdlib.h")]
 pub extern "C" fn exit(code: c_int) -> ! {
+    #[cfg(feature = "shared-libc")]
+    if let Some(base) = crate::dynamic::services() {
+        (base.terminate)(code)
+    }
     crate::process::exit(code)
 }
 
