@@ -1,10 +1,20 @@
 use super::*;
+use debug::{BINDINGS, FILES, LIBS, RELOC, SYMBOLS};
 use object::{Object, Rela, Symbol};
+
+#[derive(Clone, Copy)]
+enum Binding {
+    FirstCall,
+    Repeated,
+    Promotion,
+}
+
 #[derive(Default)]
 pub struct State {
     pub objects: Vec<Object>,
     pub search: String,
-    pub secure: bool,
+    pub policy: ldso::Policy,
+    pub debug: debug::Debug,
     preloads: Vec<(String, bool)>,
     pub preinitialized: bool,
     pub order: Vec<usize>,
@@ -31,24 +41,31 @@ impl State {
         self.objects.iter_mut().find(|o| o.id == id).unwrap()
     }
     pub fn preload(&mut self, list: &str, required: bool) {
-        self.preloads
-            .extend(ldso::preload_names(list, self.secure).map(|name| (name.into(), required)));
+        self.preloads.extend(
+            ldso::preload_names(list, self.policy.secure).map(|name| (name.into(), required)),
+        );
     }
     fn resolve(&mut self, name: &str, parent: usize) -> Result<usize> {
         self.try_resolve(name, parent)?
             .ok_or_else(|| format!("missing library {name}"))
     }
     fn try_resolve(&mut self, name: &str, parent: usize) -> Result<Option<usize>> {
+        self.debug.log(
+            LIBS,
+            format_args!("libs: {} needs {name}", self.get(parent).path),
+        );
         if !name.contains('/') {
             for obj in &self.objects {
                 if obj.tag(14) != 0 && obj.text(obj.tag(14))? == name {
+                    self.debug
+                        .log(FILES, format_args!("files: reusing {}", obj.path));
                     return Ok(Some(obj.id));
                 }
             }
         }
         let mut paths = Vec::new();
         if name.contains('/') {
-            if self.secure
+            if self.policy.secure
                 && (name.contains("..")
                     || !(name.starts_with("/lib/") || name.starts_with("/usr/lib/")))
             {
@@ -56,7 +73,7 @@ impl State {
             }
             paths.push(name.to_string())
         } else {
-            if !self.secure {
+            if !self.policy.secure {
                 let obj = self.get(parent);
                 let origin = obj.path.rsplit_once('/').map_or(".", |v| v.0);
                 let run = if obj.tag(29) != 0 {
@@ -78,7 +95,10 @@ impl State {
             paths.push(format!("/usr/lib/{name}"));
         }
         for path in paths {
+            self.debug.log(LIBS, format_args!("libs: trying {path}"));
             if let Some(obj) = self.objects.iter().find(|o| o.path == path) {
+                self.debug
+                    .log(FILES, format_args!("files: reusing {}", obj.path));
                 return Ok(Some(obj.id));
             }
             let id = self.generation + 1;
@@ -86,8 +106,14 @@ impl State {
                 continue;
             };
             if let Some(existing) = self.objects.iter().find(|o| o.identity == obj.identity) {
+                self.debug
+                    .log(FILES, format_args!("files: reusing {}", existing.path));
                 return Ok(Some(existing.id));
             }
+            self.debug
+                .log(LIBS, format_args!("libs: selected {}", obj.path));
+            self.debug
+                .log(FILES, format_args!("files: mapped {} id={id}", obj.path));
             self.generation = id;
             self.objects.push(obj);
             return Ok(Some(id));
@@ -106,6 +132,8 @@ impl State {
         Ok(())
     }
     fn discover(&mut self, main: Object) -> Result<()> {
+        self.debug
+            .log(FILES, format_args!("files: main {}", main.path));
         self.objects.push(main);
         // Seed the BFS queue before resolving any DT_NEEDED. Treat preloads
         // as leading main dependencies for the existing postorder init walk.
@@ -152,7 +180,7 @@ impl State {
                 obj.tls_offset = self.static_size;
             }
         }
-        self.link(0, 1)
+        self.link(0, 1, false)
     }
     pub fn open(&mut self, path: String, flags: i32, caller: usize) -> Result<usize> {
         if flags & !259 != 0 || !matches!(flags & 3, 1 | 2) {
@@ -163,7 +191,7 @@ impl State {
         let root = self.resolve(&path, parent)?;
         if let Err(e) = self
             .dependencies(first)
-            .and_then(|_| self.link(first, root))
+            .and_then(|_| self.link(first, root, flags & 2 != 0))
         {
             self.objects.truncate(first);
             return Err(e);
@@ -205,28 +233,26 @@ impl State {
         if let Some(scope) = ldso::next_scope(&self.globals, &[], caller) {
             return Ok(scope);
         }
-        // Prefer the first surviving group that loaded this object. Derive
-        // membership from live edges so closing a group cannot leave stale IDs.
-        for &root in &self.local_roots {
-            if let Some(scope) = ldso::next_scope(&self.globals, &self.scope(root), caller) {
-                return Ok(scope);
-            }
-        }
-        // A callback pin can outlive the handle that loaded its dependency.
-        ldso::next_scope(&self.globals, &self.scope(caller), caller)
+        ldso::next_scope(&self.globals, &self.local_scope(caller), caller)
             .ok_or_else(|| "invalid local scope".into())
     }
     fn find(&self, scope: &[usize], name: &str, skip: usize) -> Result<Option<(usize, Symbol)>> {
+        self.debug.lookups.set(self.debug.lookups.get() + 1);
         for &id in scope {
-            if id != skip
-                && let Some(s) = self.get(id).find(name)?
-            {
+            if id == skip {
+                continue;
+            }
+            let obj = self.get(id);
+            self.debug
+                .log(SYMBOLS, format_args!("symbols: {name} in {}", obj.path));
+            if let Some(s) = obj.find(name)? {
                 if s.info & 15 == 10 {
                     return Err("IFUNC unsupported".into());
                 }
                 return Ok(Some((id, s)));
             }
         }
+        self.debug.failed.set(self.debug.failed.get() + 1);
         Ok(None)
     }
     fn value(&self, id: usize, s: Symbol) -> usize {
@@ -251,11 +277,11 @@ impl State {
             .ok_or_else(|| format!("undefined symbol {name}"))?;
         Ok((if s.info & 15 == 6 { id } else { 0 }, self.value(id, s)))
     }
-    fn relocate(&self, id: usize, r: Rela, scope: &[usize]) -> Result<usize> {
+    fn relocation(&self, id: usize, r: Rela, scope: &[usize]) -> Result<(usize, usize)> {
         let obj = self.get(id);
         let kind = r.info as u32;
         if kind == 0 {
-            return Ok(0);
+            return Ok((0, 0));
         }
         let target = obj.base.checked_add(r.offset).ok_or("bad relocation")?;
         if !obj.contains(target, 8, 2) {
@@ -275,6 +301,9 @@ impl State {
             if let Some((provider, def)) = resolved {
                 owner = provider;
                 value = self.value(owner, def);
+                if kind == 7 && !self.get(owner).contains(value, 1, 1) {
+                    return Err(format!("non-executable PLT target {name} in {}", obj.path));
+                }
                 if kind == 5 {
                     if def.size < sym.size
                         || !obj.contains(target, sym.size, 2)
@@ -285,10 +314,13 @@ impl State {
                     unsafe {
                         ptr::copy_nonoverlapping(value as *const u8, target as *mut u8, sym.size)
                     }
-                    return Ok(owner);
+                    return Ok((owner, value));
                 }
             } else if sym.info >> 4 != 2 {
                 return Err(format!("undefined symbol {name} in {}", obj.path));
+            } else if kind == 7 {
+                // An undefined weak reference has no provider.
+                return Ok((0, 0));
             }
         }
         let result = ldso::relocation(
@@ -300,24 +332,177 @@ impl State {
             self.get(owner).tls_offset,
         )
         .map_err(|reason| format!("{reason} {kind} in {}", obj.path))?;
-        unsafe { ptr::write_unaligned(target as *mut usize, result) }
-        Ok(owner)
+        Ok((owner, result))
     }
-    fn link(&mut self, first: usize, root: usize) -> Result<()> {
+
+    fn trace_binding(&self, id: usize, r: Rela, owner: usize, mode: &str) {
+        if r.info >> 32 == 0 || owner == 0 || !self.debug.enabled(BINDINGS) {
+            return;
+        }
+        let obj = self.get(id);
+        if let Ok(name) = obj
+            .symbol(r.info >> 32)
+            .and_then(|s| obj.text(s.name as usize))
+        {
+            self.debug.log(
+                BINDINGS,
+                format_args!(
+                    "bindings: {} -> {}: {name} mode={mode}",
+                    obj.path,
+                    self.get(owner).path
+                ),
+            );
+        }
+    }
+
+    // RTLD_NEXT and first calls share the first surviving local load group.
+    // A callback pin can outlive the handle that brought in its dependency.
+    fn local_scope(&self, id: usize) -> Vec<usize> {
+        self.local_roots
+            .iter()
+            .map(|&root| self.scope(root))
+            .find(|group| group.contains(&id))
+            .unwrap_or_else(|| self.scope(id))
+    }
+
+    fn binding_scope(&self, id: usize) -> alloc::borrow::Cow<'_, [usize]> {
+        if self.globals.contains(&id) {
+            return alloc::borrow::Cow::Borrowed(&self.globals);
+        }
+        let mut ids = self.globals.clone();
+        ids.extend(
+            self.local_scope(id)
+                .into_iter()
+                .filter(|i| !self.globals.contains(i)),
+        );
+        alloc::borrow::Cow::Owned(ids)
+    }
+
+    fn publish(&mut self, id: usize, index: usize, owner: usize, value: usize, binding: Binding) {
+        let mode = match binding {
+            Binding::FirstCall => {
+                self.debug.published += 1;
+                "lazy"
+            }
+            Binding::Repeated => {
+                self.debug.repeated += 1;
+                "repeated"
+            }
+            Binding::Promotion => {
+                self.debug.promoted += 1;
+                "promotion"
+            }
+        };
+        let obj = self.get_mut(id);
+        if owner != 0 && owner != id && !obj.bindings.contains(&owner) {
+            obj.bindings.push(owner)
+        }
+        let slot = &mut obj.slots[index];
+        let r = slot.rela;
+        if !matches!(binding, Binding::Repeated) {
+            slot.bound = Some(value);
+            // install validated the alignment, mapping and RELRO exclusion.
+            // Record the provider edge before making this callable by other CPUs.
+            unsafe {
+                AtomicUsize::from_ptr((obj.base + r.offset) as *mut usize)
+                    .store(value, Ordering::Release)
+            }
+        }
+        self.trace_binding(id, r, owner, mode);
+    }
+
+    pub fn resolve_plt(&mut self, id: usize, index: usize) -> Result<usize> {
+        let obj = self
+            .objects
+            .iter()
+            .find(|o| o.id == id)
+            .ok_or("unknown PLT object")?;
+        let slot = *obj.slots.get(index).ok_or("invalid PLT index")?;
+        if let Some(addr) = slot.bound {
+            return Ok(addr);
+        }
+        let (owner, value) = self.relocation(id, slot.rela, &self.binding_scope(id))?;
+        let mode = if self.policy.no_cache {
+            Binding::Repeated
+        } else {
+            Binding::FirstCall
+        };
+        self.publish(id, index, owner, value, mode);
+        Ok(value)
+    }
+
+    // Check the entire existing dependency group before changing a single
+    // published address. New mappings are still private and can be rolled back.
+    pub fn promote(&mut self, root: usize) -> Result<()> {
+        let mut changes = Vec::new();
+        for id in self.scope(root) {
+            let obj = self.get(id);
+            if obj.slots.is_empty() {
+                continue;
+            }
+            let scope = self.binding_scope(id);
+            for (index, slot) in obj.slots.iter().enumerate() {
+                if slot.bound.is_none() {
+                    let (owner, value) = self.relocation(id, slot.rela, &scope)?;
+                    changes.push((id, index, owner, value));
+                }
+            }
+        }
+        for (id, index, owner, value) in changes {
+            self.publish(id, index, owner, value, Binding::Promotion);
+        }
+        Ok(())
+    }
+
+    fn link(&mut self, first: usize, root: usize, now: bool) -> Result<()> {
         let mut scope = self.globals.clone();
         if first != 0 {
             scope.extend(self.scope(root))
         }
+        let (mut ordinary, mut eager, mut deferred) = (0, 0, 0);
         for i in (first..self.objects.len()).rev() {
             let obj = &self.objects[i];
-            if obj.tag(8) != 0 && obj.tag(9) != 24 || obj.tag(2) != 0 && obj.tag(20) != 7 {
+            if obj.tag(8) != 0 && (obj.tag(9) != 24 || obj.tag(7) == 0)
+                || obj.tag(2) != 0 && (obj.tag(20) != 7 || obj.tag(23) == 0)
+            {
                 return Err("expected RELA".into());
             }
             let mut bindings = Vec::new();
+            let lazy = self.policy.lazy(obj.bind_now(), now);
+            self.debug.log(
+                RELOC,
+                format_args!(
+                    "reloc: {} mode={}",
+                    obj.path,
+                    if lazy { "lazy" } else { "eager" }
+                ),
+            );
+            let mut slots = Vec::new();
             for (tag, len) in [(7, 8), (23, 2)] {
                 let entries = obj.table::<Rela>(obj.tag(tag), obj.tag(len))?.to_vec();
+                if tag == 23 && lazy && !entries.is_empty() {
+                    slots = plt::install(obj, &entries)?;
+                    deferred += entries.len();
+                    continue;
+                }
                 for r in entries {
-                    let owner = self.relocate(obj.id, r, &scope)?;
+                    let kind = r.info as u32;
+                    if kind == 0 {
+                        continue;
+                    }
+                    if tag == 23 && kind != 7 {
+                        return Err("unsupported PLT relocation".into());
+                    }
+                    let (owner, value) = self.relocation(obj.id, r, &scope)?;
+                    if kind != 5 {
+                        unsafe { ptr::write_unaligned((obj.base + r.offset) as *mut usize, value) }
+                    }
+                    if tag == 23 {
+                        eager += 1;
+                    } else {
+                        ordinary += 1;
+                    }
+                    self.trace_binding(obj.id, r, owner, "eager");
                     if owner != 0 && owner != obj.id && !bindings.contains(&owner) {
                         bindings.push(owner)
                     }
@@ -341,7 +526,15 @@ impl State {
             }
             obj.seal()?;
             self.objects[i].bindings = bindings;
+            self.objects[i].slots = slots;
         }
+        if now {
+            self.promote(root)?;
+        }
+        self.debug.loaded += self.objects.len() - first;
+        self.debug.ordinary += ordinary;
+        self.debug.eager += eager;
+        self.debug.deferred += deferred;
         self.order = ldso::init_order(root, |id| {
             let object = self.get(id);
             (!object.initialized).then_some(object.deps.as_slice())
@@ -394,7 +587,15 @@ impl State {
     }
     pub fn sweep(&mut self) {
         let live = self.live();
-        self.objects.retain(|o| live.contains(&o.id));
+        self.objects.retain(|o| {
+            if live.contains(&o.id) {
+                return true;
+            }
+            self.debug.unloaded += 1;
+            self.debug
+                .log(FILES, format_args!("files: unloading {}", o.path));
+            false
+        });
         self.order.retain(|id| live.contains(id));
         self.globals.retain(|id| live.contains(id));
         self.local_roots.retain(|id| live.contains(id));

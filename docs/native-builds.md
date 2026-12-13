@@ -54,12 +54,74 @@ an executable or shared library and skips constructors and program startup.
 this invocation, including later `dlopen` calls. It leaves the environment
 unchanged and is ignored in secure mode.
 
-The x86-64 loader uses SysV or GNU hashes and eagerly resolves RELA imports,
-including requests for `RTLD_LAZY`. Build plugins with `-fPIC` to use dynamic
+The x86-64 loader uses SysV or GNU hashes and RELA relocations.
+Build plugins with `-fPIC` to use dynamic
 TLS. Initial-exec TLS needs startup allocation. Synchronize all callers before
 closing the final handle. A library stays resident while another live object
 depends on it or a registered destructor needs it. IFUNC, versioned symbols,
 packed relocations, TLSDESC and text relocations are unsupported.
+
+### Lazy binding
+
+Dynamic links default to eager resolution and full RELRO. To defer calls
+through the traditional x86-64 procedure linkage table (PLT), pass
+`-Wl,-z,lazy` when linking each eligible object. For example, in Bash:
+
+```sh
+cc -fPIC -shared -Wl,-z,lazy physics.c -o libphysics.so
+cc -Wl,-z,lazy main.c -L. -lphysics -Wl,-rpath,'$ORIGIN' -o demo
+LD_DEBUG=bindings,statistics ./demo
+LD_BIND_NOW=1 ./demo
+```
+
+The host driver accepts the same linker options with `-pie` or `-shared`.
+Use `-Wl,-z,now` to request eager resolution explicitly. Lazy links leave
+PLT slots writable outside GNU RELRO for the object's lifetime. The loader
+seals the declared RELRO pages in both modes and never makes code writable.
+Forcing eager binding at runtime leaves the link-time page layout unchanged.
+
+Libraries still load at startup. Only eligible function calls through PLT
+slots are deferred. Data, TLS and non-PLT references resolve immediately.
+The first call binds using the current global and local lookup scope, keeps
+the provider mapped and caches the address for subsequent calls. The
+trampoline supports the SaeOS x87/SSE ABI. AVX and alternate PLT layouts
+are unsupported.
+
+`dlopen(path, RTLD_LAZY)` permits deferred calls in eligible libraries.
+`RTLD_NOW` resolves the group's remaining imports, including on reopen.
+Failed promotion returns `NULL` with a `dlerror()` message and leaves
+existing handles usable. Calling an unresolved required function with
+no provider ends the process with status 127. Libraries linked with NOW,
+including shared libc, always resolve eagerly.
+
+### Loader diagnostics
+
+Any nonempty `LD_BIND_NOW` forces eager binding process-wide. A nonempty
+`LD_BIND_NOT` leaves lazy slots uncached so every call repeats the lookup.
+Eager binding takes precedence. Secure execution forces eager binding and
+ignores both variables and `LD_DEBUG`.
+
+Use `LD_DEBUG=help ./demo` to list categories and exit. Separate categories
+with commas, colons or whitespace. Diagnostics go to stderr. Unknown
+categories produce a warning.
+
+| Category | Events |
+|---|---|
+| `libs` | Dependency searches and selected files |
+| `files` | Mapping, reuse and unmapping |
+| `reloc` | Binding policy per object |
+| `symbols` | Symbol lookup candidates |
+| `bindings` | Caller, provider, symbol and binding mode |
+| `statistics` | Startup and normal-exit summaries |
+| `all` | All diagnostics |
+
+`plt` counts eager plus initially deferred slots. `published` counts first-call
+updates, `promoted` counts updates on NOW promotion, and `repeated` counts
+uncached resolutions. Concurrent callers can produce more resolver `entries`
+than updates. `outstanding` excludes unloaded slots. `startup_ns` measures
+loader setup after environment parsing through TLS installation, before
+application startup. `resolver_ns` measures cumulative resolver work inside
+the loader lock. Both use the guest monotonic clock.
 
 ### Preloading and symbol lookup
 
@@ -129,6 +191,37 @@ LD_PRELOAD=./wrapper.so ./lua -e "$demo"                       # 9001, 9002
 `override.so` returns a constant. `wrapper.so` adds 8900 to the result from
 `RTLD_NEXT`. Its explicit dependency on `libphysics.so` makes the original
 available at startup even though Lua loads `game.so` locally.
+
+### Watch Lua bind its first call
+
+The bootstrap also builds `lua-lazy` with a separate runtime in `lazy/`.
+Only this runtime uses a generated copy of Lua's `loadlib.c` that opens
+plugins with `RTLD_LAZY`. The ordinary `lua` keeps upstream's `RTLD_NOW`.
+Run the following in Bash from `lua-native`:
+
+```sh
+demo='local g=require("game"); print(g.simulate(100)); print(g.simulate(100))'
+LD_DEBUG=bindings ./lua-lazy -e "$demo"
+LD_DEBUG=bindings LD_BIND_NOW=1 ./lua-lazy -e "$demo"
+LD_DEBUG=bindings LD_BIND_NOT=1 ./lua-lazy -e "$demo"
+LD_DEBUG=bindings LD_PRELOAD=./wrapper.so ./lua-lazy -e "$demo"
+LD_DEBUG=statistics ./lua-lazy -e "$demo"
+```
+
+Look for the `simulate` binding from `game.so`. It occurs once on first use,
+during `require` under NOW, and twice with caching disabled. The wrapper
+changes the results from 101 and 102 to 9001 and 9002.
+
+On the host, `make ldso-lazy-test`, `make ldso-binding-test` and
+`make ldso-debug-test` share the BIOS and UEFI loader suite.
+`make ldso-bench` compares the same guest-built `lua-lazy` with and without
+`LD_BIND_NOW`. It measures elapsed time from fork through process exit for
+minimal startup, standard library use, module import, one simulation and
+1,000 simulations. Each mode gets five warm-ups and 30 alternating timed
+runs. Median and p95 are in nanoseconds. Separate untimed launches report
+loader counters. The benchmark has no speed threshold.
+
+### Static Lua
 
 For a static Lua build in the guest, run the following commands.
 

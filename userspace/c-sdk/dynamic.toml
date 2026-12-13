@@ -76,3 +76,28 @@ mode = 0o755
 source = "../../target/saeos-sdk/tests/local.so"
 target = "/test/local.so"
 mode = 0o755
+
+[[file]]
+source = "../../target/saeos-sdk/tests/lazy"
+target = "/test/lazy"
+mode = 0o755
+
+[[file]]
+source = "../../target/saeos-sdk/tests/libabi.so"
+target = "/test/libabi.so"
+mode = 0o755
+
+[[file]]
+source = "../../target/saeos-sdk/tests/client.so"
+target = "/test/client.so"
+mode = 0o755
+
+[[file]]
+source = "../../target/saeos-sdk/tests/missing.so"
+target = "/test/missing.so"
+mode = 0o755
+
+[[file]]
+source = "../../target/saeos-sdk/tests/lazy-plugin.so"
+target = "/test/lazy-plugin.so"
+mode = 0o755

@@ -85,6 +85,7 @@ pub struct Object {
     tags: Vec<[usize; 2]>,
     pub deps: Vec<usize>,
     pub bindings: Vec<usize>,
+    pub slots: Vec<plt::Slot>,
     pub refs: usize,
     pub pins: usize,
     pub tls_offset: usize,
@@ -303,6 +304,7 @@ impl Object {
             tags: Vec::new(),
             deps: Vec::new(),
             bindings: Vec::new(),
+            slots: Vec::new(),
             refs: 0,
             pins: 0,
             tls_offset: 0,
@@ -347,6 +349,29 @@ impl Object {
             obj.table::<usize>(obj.tag(tag), obj.tag(size))?;
         }
         Ok(obj)
+    }
+    pub fn bind_now(&self) -> bool {
+        self.tags.iter().any(|e| e[0] == 24)
+            || self.tag(30) & 8 != 0
+            || self.tag(0x6ffffffb) & 1 != 0
+    }
+    pub fn overlaps_relro(&self, offset: usize, size: usize) -> Result<bool> {
+        let end = offset.checked_add(size).ok_or(BAD)?;
+        for h in self
+            .headers
+            .iter()
+            .filter(|h| h.kind == RELRO && h.size != 0)
+        {
+            let limit = h
+                .addr
+                .checked_add(h.size)
+                .and_then(|v| v.checked_next_multiple_of(PAGE))
+                .ok_or(BAD)?;
+            if offset < limit && end > down(h.addr) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
     pub fn seal(&self) -> Result<()> {
         protect(self.base, &self.headers)

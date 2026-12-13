@@ -143,6 +143,8 @@ static void preload_commands(int stress)
     puts("RTLD_NEXT local scope PASS");
 }
 
+#include "lazy-check.h"
+
 static void commands(void)
 {
     char *plain[] = {"LD_LIBRARY_PATH=/extra", NULL};
@@ -172,6 +174,7 @@ int main(int argc, char **argv)
         CHECK(snapshot().shared > 0);
         return 0;
     }
+    lazy_checks();
     commands();
     preload_commands(argc > 1 && !strcmp(argv[1], "stress"));
     spawn("sharing");
@@ -235,6 +238,10 @@ int main(int argc, char **argv)
         struct stats warm = {0};
         for (int i = 0; i < 10000; ++i) {
             CHECK(!dlclose(plugin()));
+            void *lazy = dlopen("/test/lazy-plugin.so", RTLD_LAZY);
+            CHECK(lazy);
+            int (*fresh)(void) = dlsym(lazy, "tick");
+            CHECK(fresh && fresh() == 42 && !dlclose(lazy));
             spawn("child");
             if (i == 99) warm = snapshot();
             if (i % 1000 == 999) {

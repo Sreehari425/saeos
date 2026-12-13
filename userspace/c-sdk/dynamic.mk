@@ -19,7 +19,7 @@ dynamic-sdk: c-sdk
 	install -m755 $(PIC_OUT)/ldso $(DYN_LIB)/ld-saeos-x86_64.so.1
 	python3 scripts/check-dynamic.py $(DYN_LIB)
 
-.PHONY: ldso-test ldso-preload-test rtld-next-test ldso-kernel-test dlopen-test ldso-tls-test ldso-preload-test rtld-next-test ldso-stress-test ldso-host-test dynamic-test dynamic-image
+.PHONY: ldso-test ldso-lazy-test ldso-debug-test ldso-binding-test ldso-kernel-test dlopen-test ldso-tls-test ldso-preload-test rtld-next-test ldso-stress-test ldso-host-test dynamic-test dynamic-image
 DIRECT_FLAGS = -pie -O2 $(C_SDK_SRC)/direct.c -L$(C_SDK)/tests -ldirect -Wl,--dynamic-linker=/missing/ld.so
 dynamic-image: dynamic-sdk
 	mkdir -p $(C_SDK)/tests
@@ -32,16 +32,22 @@ dynamic-image: dynamic-sdk
 	$(DYN_CC) -pie -O2 -Wl,-E,-rpath,/extra $(C_SDK_SRC)/preload-test.c -L$(C_SDK)/tests -ldirect -o $(C_SDK)/tests/preload
 	$(DYN_CC) $(DIRECT_FLAGS) -o $(C_SDK)/tests/direct
 	$(DYN_CC) $(DIRECT_FLAGS) -Wl,--no-pie -o $(C_SDK)/tests/fixed
+	$(DYN_CC) -shared -fPIC -Wl,-z,lazy -O2 $(C_SDK_SRC)/plugin.c -o $(C_SDK)/tests/lazy-plugin.so
+	$(DYN_CC) -shared -fPIC -Wl,-z,lazy -O2 $(C_SDK_SRC)/lazy-abi.c -o $(C_SDK)/tests/libabi.so
+	$(DYN_CC) -shared -fPIC -Wl,-z,lazy -O2 $(C_SDK_SRC)/lazy-client.c -o $(C_SDK)/tests/client.so
+	$(DYN_CC) -shared -fPIC -Wl,-z,lazy -O2 -DBROKEN $(C_SDK_SRC)/lazy-client.c -o $(C_SDK)/tests/missing.so
+	$(DYN_CC) -pie -Wl,-z,lazy,-rpath,/test -O2 $(C_SDK_SRC)/lazy-test.c -L$(C_SDK)/tests -labi -o $(C_SDK)/tests/lazy
 	$(DYN_CC) -pie -O2 $(C_SDK_SRC)/dynamic-test.c -o $(C_SDK)/tests/dynamic
+	python3 scripts/check-plt.py $(C_SDK)/tests
 	$(MKINITRAMFS) build $(C_SDK_SRC)/dynamic.toml -o $(C_SDK)/tests/dynamic.cpio
 	cargo build -p $(KERNEL) --target $(BIOS_TARGET) --features $(BIOS_TEST_FEATURES),rtc,user-test
 
 ldso-test: dynamic-image
-	INITRAMFS=$(C_SDK)/tests/dynamic.cpio CMDLINE='init=/test/dynamic' QEMU_TEST_EXPECT="$$(printf 'dynamic fini PASS\npreload chain PASS\npreload fini PASS\none.so => /test/one.so\nwarning: cannot open preload')" ./scripts/run-qemu-test.sh $(BIOS_TEST_IMAGE) -m 1G -smp 2
+	INITRAMFS=$(C_SDK)/tests/dynamic.cpio CMDLINE='init=/test/dynamic' QEMU_TEST_EXPECT="$$(printf 'lazy binding and statistics PASS\ndynamic fini PASS\npreload chain PASS\npreload fini PASS\none.so => /test/one.so\nwarning: cannot open preload')" ./scripts/run-qemu-test.sh $(BIOS_TEST_IMAGE) -m 1G -smp 2
 	cargo build -p $(KERNEL) --target $(UEFI_TARGET) --features $(UEFI_TEST_FEATURES),rtc,user-test
-	INITRAMFS=$(C_SDK)/tests/dynamic.cpio CMDLINE='init=/test/dynamic' QEMU_TEST_EXPECT="$$(printf 'dynamic fini PASS\npreload chain PASS\npreload fini PASS\none.so => /test/one.so\nwarning: cannot open preload')" ./scripts/run-qemu-test.sh $(UEFI_TEST_IMAGE) -m 1G -smp 2
+	INITRAMFS=$(C_SDK)/tests/dynamic.cpio CMDLINE='init=/test/dynamic' QEMU_TEST_EXPECT="$$(printf 'lazy binding and statistics PASS\ndynamic fini PASS\npreload chain PASS\npreload fini PASS\none.so => /test/one.so\nwarning: cannot open preload')" ./scripts/run-qemu-test.sh $(UEFI_TEST_IMAGE) -m 1G -smp 2
 
-ldso-kernel-test dlopen-test ldso-tls-test ldso-preload-test rtld-next-test: ldso-test
+ldso-kernel-test dlopen-test ldso-tls-test ldso-preload-test rtld-next-test ldso-lazy-test ldso-debug-test ldso-binding-test: ldso-test
 
 ldso-stress-test: dynamic-image
 	cargo build --release -p $(KERNEL) --target $(BIOS_TARGET) --features $(BIOS_TEST_FEATURES),rtc,user-test

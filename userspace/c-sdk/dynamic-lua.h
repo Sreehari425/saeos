@@ -1,3 +1,7 @@
+#ifdef LDSO_BENCH
+#include "ldso-bench.h"
+#endif
+
 static int install_file(const char *name, const char *path)
 {
     FILE *in = fopen(name, "rb");
@@ -15,11 +19,14 @@ static int install_file(const char *name, const char *path)
 static int dynamic_lua(char *url)
 {
     if (RUN("/bin/bash", "/usr/share/saeos-dev/lua.sh", url, "/test/fixture-ca.pem") ||
-        chdir("lua-native") || static_elf("lua") || static_elf("luac") ||
+        chdir("lua-native") || static_elf("lua") || static_elf("luac") || static_elf("lua-lazy") ||
         RUN("/lib/ld.so", "--list", "./game.so") ||
         RUN("/lib/ld.so", "--library-path", ".", "./lua", "-e",
             "assert(require('game').simulate(100)==101)"))
         return 8;
+#ifdef LDSO_BENCH
+    benchmark_lua();
+#endif
     /* Also check the system SDK layout for a new client of guest-built Lua. */
     if (install_file("liblua.so.5.4", "/usr/lib/liblua.so.5.4") ||
         source("/usr/lib/liblua.so", "INPUT ( /usr/lib/liblua.so.5.4 )\n") ||

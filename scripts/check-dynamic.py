@@ -12,7 +12,10 @@ def readelf(option):
 
 
 segments = readelf("-l")
-if "INTERP" in segments or "NEEDED" in readelf("-d"):
+dynamic = readelf("-d")
+if "JMPREL" in dynamic or "BIND_NOW" not in dynamic or "GNU_RELRO" not in segments:
+    sys.exit("interpreter must be eager with RELRO and no PLT dependencies")
+if "INTERP" in segments or "NEEDED" in dynamic:
     sys.exit("interpreter must be self-contained")
 if any("RWE" in line for line in segments.splitlines()):
     sys.exit("executable stack or writable code")

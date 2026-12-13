@@ -36,7 +36,7 @@ pub fn run(
                 "--library-path" => {
                     index += 1;
                     let path = arg(index)?;
-                    if !state.secure {
+                    if !state.policy.secure {
                         state.search = path;
                     }
                 }

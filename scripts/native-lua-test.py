@@ -79,7 +79,10 @@ def main():
                                          "saeos Lua standard libraries: PASS\n"
                                          "saeos native Lua bytecode: PASS"))
             if os.environ.get("DYNAMIC_LUA_TEST"):
-                env["QEMU_TEST_EXPECT"] += "\nsaeos Lua preload demos PASS\nsaeos dynamic Lua plugins PASS"
+                env["QEMU_TEST_EXPECT"] += "\nsaeos Lua preload demos PASS\nsaeos Lua lazy binding PASS\nsaeos dynamic Lua plugins PASS"
+            if os.environ.get("LDSO_BENCH"):
+                env["QEMU_TEST_EXPECT"] += "\nldso-bench PASS"
+                env["QEMU_TEST_TIMEOUT"] = "1800"
             try:
                 command = ["./scripts/run-qemu-test.sh", args.runner, args.kernel,
                            "-m", "4G", "-cpu", "host" if args.kvm else "max",

@@ -1174,10 +1174,13 @@ $(LUA_DISTFILE):
 		sha=$$(cut -d' ' -f1 $(C_SDK_SRC)/llvm/lua.sha256); \
 		printf '%s  %s\n' "$$sha" "$$tmp" | sha256sum -c -; mv "$$tmp" "$@"
 
-.PHONY: native-lua-test native-dynamic-lua-test
+.PHONY: native-lua-test native-dynamic-lua-test ldso-bench
+ldso-bench: LUA_TEST_FLAGS = -DDYNAMIC_LUA -DLDSO_BENCH
+ldso-bench: export LDSO_BENCH = 1
+ldso-bench: export DYNAMIC_LUA_TEST = 1
 native-dynamic-lua-test: LUA_TEST_FLAGS = -DDYNAMIC_LUA
 native-dynamic-lua-test: export DYNAMIC_LUA_TEST = 1
-native-lua-test native-dynamic-lua-test: initramfs-dev $(LUA_DISTFILE)
+native-lua-test native-dynamic-lua-test ldso-bench: initramfs-dev $(LUA_DISTFILE)
 	$(C_SDK)/saeos-cc -O2 -Wall -Wextra -Werror $(LUA_TEST_FLAGS) $(C_SDK_SRC)/llvm/native-test.c -o target/native-toolchain/native-test
 	cargo build -p $(KERNEL) --target $(BIOS_TARGET) --features $(BIOS_TEST_FEATURES),e1000,rtc,user-test
 	python3 scripts/native-lua-test.py ./scripts/runner-bios-x86_64.sh target/$(BIOS_TARGET)/debug/$(KERNEL) $(LUA_DISTFILE) $(if $(filter true,$(KVM)),--kvm)

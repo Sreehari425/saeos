@@ -18,7 +18,9 @@ use core::{
 };
 use saeos_elf::Runtime;
 mod command;
+mod debug;
 mod object;
+mod plt;
 #[allow(dead_code)]
 #[path = "../../libsaeos/src/startinfo.rs"]
 mod startinfo;
@@ -192,6 +194,9 @@ fn report<T: Default>(result: Result<T>, buf: *mut u8) -> T {
 extern "C" fn open(name: *const u8, flags: i32, caller: usize, error: *mut u8) -> usize {
     let mut guard = Guard::lock();
     if name.is_null() {
+        if flags & 2 != 0 {
+            return report(guard.state().promote(1).map(|()| 1), error);
+        }
         return 1;
     }
     let result = string(name).and_then(|path| guard.state().open(path, flags, caller));
@@ -280,7 +285,10 @@ fn collect(all: bool) {
     }
 }
 extern "C" fn finish() {
-    collect(true)
+    collect(true);
+    let mut guard = Guard::lock();
+    let state = guard.state();
+    state.debug.summary("final", &state.objects);
 }
 #[unsafe(no_mangle)]
 static API: Runtime = Runtime {
@@ -302,17 +310,24 @@ extern "C" fn boot(stack: *mut u64, base: usize) -> usize {
     let info = unsafe { startinfo::StartInfo::from_stack(stack) };
     let mut state = State::new();
     let mut env = info.envp;
-    state.secure = info.aux(23) == Some(1);
-    while !state.secure && unsafe { !(*env).is_null() } {
+    state.policy.secure = info.aux(23) == Some(1);
+    while !state.policy.secure && unsafe { !(*env).is_null() } {
         if let Ok(s) = string(unsafe { *env }) {
             if let Some(path) = s.strip_prefix("LD_LIBRARY_PATH=") {
                 state.search = path.into()
             } else if let Some(list) = s.strip_prefix("LD_PRELOAD=") {
                 state.preload(list, false);
+            } else if let Some(list) = s.strip_prefix("LD_DEBUG=") {
+                state.debug.configure(list);
+            } else if let Some(v) = s.strip_prefix("LD_BIND_NOW=") {
+                state.policy.now = !v.is_empty();
+            } else if let Some(v) = s.strip_prefix("LD_BIND_NOT=") {
+                state.policy.no_cache = !v.is_empty();
             }
         }
         env = unsafe { env.add(1) };
     }
+    let start = state.debug.time();
     object::seal_self(base).unwrap_or_else(|e| fatal(&e));
     let (main, entry) = if info.aux(7).unwrap_or(0) == 0 {
         command::run(&mut state, stack, info, base).unwrap_or_else(|e| fatal(&e))
@@ -328,5 +343,8 @@ extern "C" fn boot(stack: *mut u64, base: usize) -> usize {
     if tp == 0 || call(158, 0x1002, tp, 0) != 0 {
         fatal("cannot install TLS")
     }
+    let state = unsafe { &mut *STATE };
+    state.debug.startup_ns = state.debug.time().saturating_sub(start);
+    state.debug.summary("startup", &state.objects);
     entry
 }

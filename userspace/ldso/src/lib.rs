@@ -70,10 +70,65 @@ pub fn init_order<'a>(
     order
 }
 
+/// Only traditional LLD x86-64 PLT stubs are supported. Check both RIP-relative
+/// references as well as the immediate relocation index consumed by PLT0.
+fn disp(bytes: &[u8]) -> isize {
+    i32::from_le_bytes(bytes.try_into().unwrap()) as isize
+}
+
+pub fn valid_stub(code: &[u8], stub: usize, offset: usize, index: usize) -> bool {
+    code.len() == 16
+        && code[..2] == [0xff, 0x25]
+        && code[6] == 0x68
+        && code[11] == 0xe9
+        && disp(&code[7..11]) as usize == index
+        && stub.checked_add_signed(disp(&code[2..6])) == Some(offset)
+        && stub >= 6 + 16 * (index + 1)
+        && disp(&code[12..16]) == -16 * (index as isize + 2)
+}
+pub fn valid_plt0(code: &[u8], start: usize, got: usize) -> bool {
+    code.len() == 12
+        && code[..2] == [0xff, 0x35]
+        && code[6..8] == [0xff, 0x25]
+        && (start + 6).checked_add_signed(disp(&code[2..6])) == Some(got + 8)
+        && (start + 12).checked_add_signed(disp(&code[8..12])) == Some(got + 16)
+}
+
+#[derive(Default)]
+pub struct Policy {
+    pub secure: bool,
+    pub now: bool,
+    pub no_cache: bool,
+}
+impl Policy {
+    pub fn lazy(&self, object_now: bool, request_now: bool) -> bool {
+        !(self.secure || self.now || object_now || request_now)
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn lazy_policy_and_layout() {
+        let mut p = Policy::default();
+        assert!(p.lazy(false, false));
+        assert!(!p.lazy(true, false) && !p.lazy(false, true));
+        p.now = true;
+        assert!(!p.lazy(false, false));
+        p.now = false;
+        p.secure = true;
+        assert!(!p.lazy(false, false));
+        let stub = [
+            0xff, 0x25, 0x2a, 0x26, 0, 0, 0x68, 0, 0, 0, 0, 0xe9, 0xe0, 0xff, 0xff, 0xff,
+        ];
+        assert!(valid_stub(&stub, 0x5786, 0x7db0, 0));
+        assert!(!valid_stub(&stub, 0x5786, 0x7db0, 1));
+        assert!(!valid_stub(&stub, 0x5786, 0x7db8, 0));
+        let head = [0xff, 0x35, 0x2a, 0x26, 0, 0, 0xff, 0x25, 0x2c, 0x26, 0, 0];
+        assert!(valid_plt0(&head, 0x5770, 0x7d98));
+        assert!(!valid_plt0(&head, 0x5770, 0x7d90));
+    }
     #[test]
     fn search_after_caller() {
         let global = &[1, 4, 2];
