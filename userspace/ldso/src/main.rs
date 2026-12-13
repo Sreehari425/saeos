@@ -17,6 +17,7 @@ use core::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 use saeos_elf::Runtime;
+mod command;
 mod object;
 #[allow(dead_code)]
 #[path = "../../libsaeos/src/startinfo.rs"]
@@ -297,7 +298,7 @@ static API: Runtime = Runtime {
 };
 
 #[unsafe(no_mangle)]
-extern "C" fn boot(stack: *const u64, base: usize) -> usize {
+extern "C" fn boot(stack: *mut u64, base: usize) -> usize {
     let info = unsafe { startinfo::StartInfo::from_stack(stack) };
     let mut state = State::new();
     let mut env = info.envp;
@@ -311,19 +312,19 @@ extern "C" fn boot(stack: *const u64, base: usize) -> usize {
         env = unsafe { env.add(1) };
     }
     object::seal_self(base).unwrap_or_else(|e| fatal(&e));
-    if info.aux(7).unwrap_or(0) == 0 {
-        if info.argc != 2 {
-            fatal("usage: ldd FILE")
-        }
-        let path = string(unsafe { *info.argv.add(1) }).unwrap_or_else(|e| fatal(&e));
-        state.inspect(path).unwrap_or_else(|e| fatal(&e));
-        exit(0)
-    }
-    state.start(&info).unwrap_or_else(|e| fatal(&e));
+    let (main, entry) = if info.aux(7).unwrap_or(0) == 0 {
+        command::run(&mut state, stack, info, base).unwrap_or_else(|e| fatal(&e))
+    } else {
+        (
+            object::Object::main(&info).unwrap_or_else(|e| fatal(&e)),
+            info.aux(9).unwrap() as usize,
+        )
+    };
+    state.start(main).unwrap_or_else(|e| fatal(&e));
     unsafe { STATE = Box::into_raw(Box::new(state)) }
     let tp = tls::allocate(ptr::null_mut());
     if tp == 0 || call(158, 0x1002, tp, 0) != 0 {
         fatal("cannot install TLS")
     }
-    info.aux(9).unwrap() as usize
+    entry
 }

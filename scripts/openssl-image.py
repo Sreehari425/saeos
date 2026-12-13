@@ -58,6 +58,7 @@ def main():
         runtime = "target/saeos-sdk/lib"
         loader = "ld-saeos-x86_64.so.1"
         file(f"{runtime}/{loader}", f"/lib/{loader}", 0o755)
+        file(f"{runtime}/{loader}", "/lib/ld.so", 0o755)
         file(f"{runtime}/{loader}", "/bin/ldd", 0o755)
         file(f"{runtime}/libc.so.1", "/lib/libc.so.1", 0o755)
         for name in ["Scrt1.o", "crt-dso.o"]:

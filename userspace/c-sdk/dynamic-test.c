@@ -97,6 +97,39 @@ static void spawn(const char *mode)
     CHECK(waitpid(pid, &status, 0) == pid && !status);
 }
 
+static void loader(char **args, char **env, int expected)
+{
+    pid_t pid = fork();
+    CHECK(pid >= 0);
+    if (!pid) {
+        execve(args[0], args, env);
+        _exit(126);
+    }
+    int status;
+    CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == expected);
+}
+
+static void commands(void)
+{
+    char *plain[] = {"LD_LIBRARY_PATH=/extra", NULL};
+    char *run[] = {"LD_LIBRARY_PATH=/missing", "RUN_DIRECT=/test/direct", NULL};
+    char *args[] = {"/lib/ld.so", "--library-path", "/missing:/extra", "/test/direct",
+                    "--list", "two words", NULL};
+    loader(args, run, 0);
+    args[0] = "/lib/ld-saeos-x86_64.so.1";
+    args[3] = "/test/fixed";
+    run[1] = "RUN_DIRECT=/test/fixed";
+    loader(args, run, 0);
+    loader((char *[]){"/lib/ld.so", "--list", "--library-path", "/extra", "/test/direct", NULL},
+           (char *[]){NULL}, 0);
+    loader((char *[]){"/bin/ldd", "/test/direct", NULL}, plain, 0);
+    loader((char *[]){"/lib/ld.so", "/test/dynamic", "child", NULL}, plain, 0);
+    loader((char *[]){"/lib/ld.so", "--library-path", "/missing", "/test/direct", NULL}, plain, 127);
+    loader((char *[]){"/lib/ld.so", "--library-path", NULL}, plain, 127);
+    loader((char *[]){"/lib/ld.so", "/lib/plugin.so", NULL}, plain, 127);
+    puts("direct loader PASS");
+}
+
 int main(int argc, char **argv)
 {
     CHECK(ready && startup++ == 12);
@@ -105,6 +138,7 @@ int main(int argc, char **argv)
         CHECK(snapshot().shared > 0);
         return 0;
     }
+    commands();
     spawn("sharing");
     pid_t writer = fork();
     CHECK(writer >= 0);

@@ -27,3 +27,32 @@ source = "../../target/saeos-sdk/tests/dynamic"
 target = "/test/dynamic"
 mode = 0o755
 
+[[file]]
+source = "../../target/saeos-sdk/lib/ld-saeos-x86_64.so.1"
+target = "/bin/ldd"
+mode = 0o755
+
+[[file]]
+source = "../../target/saeos-sdk/lib/ld-saeos-x86_64.so.1"
+target = "/lib/ld.so"
+mode = 0o755
+
+[[file]]
+source = "../../target/saeos-sdk/tests/direct"
+target = "/test/direct"
+mode = 0o755
+
+[[file]]
+source = "../../target/saeos-sdk/tests/fixed"
+target = "/test/fixed"
+mode = 0o755
+
+[[file]]
+source = "../../target/saeos-sdk/tests/libdirect.so"
+target = "/extra/libdirect.so"
+mode = 0o755
+
+[[file]]
+source = "../../target/saeos-sdk/tests/plugin.so"
+target = "/extra/late.so"
+mode = 0o755

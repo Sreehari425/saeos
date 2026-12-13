@@ -36,6 +36,24 @@ RUNPATH. `ldd FILE` lists resolved dependencies without running constructors.
 Startup failures print a diagnostic on stderr and exit with status 127.
 Use `dlerror()` from `<dlfcn.h>` to retrieve a runtime loading error.
 
+The dev image also provides `/lib/ld.so` as a short name for
+`/lib/ld-saeos-x86_64.so.1`. From the Lua build directory, try
+
+```sh
+/lib/ld.so ./lua -v
+/lib/ld.so --list ./lua
+/lib/ld.so --library-path . --list ./game.so
+/lib/ld.so --library-path . ./lua -e 'print(require("game").simulate(100))'
+```
+
+Direct execution loads a dynamic SaeOS PIE or fixed-address executable from
+the given path. The loader passes everything after the program name through
+as arguments. Use `--` before a path beginning with a dash. `--list` accepts
+an executable or shared library and skips constructors and program startup.
+`--library-path DIR:DIR` replaces the loader's `LD_LIBRARY_PATH` search for
+this invocation, including later `dlopen` calls. It leaves the environment
+unchanged and is ignored in secure mode.
+
 The x86-64 loader uses SysV or GNU hashes and eagerly resolves RELA imports,
 including requests for `RTLD_LAZY`. Build plugins with `-fPIC` to use dynamic
 TLS. Initial-exec TLS needs startup allocation. Synchronize all callers before

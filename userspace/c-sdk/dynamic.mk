@@ -20,10 +20,14 @@ dynamic-sdk: c-sdk
 	python3 scripts/check-dynamic.py $(DYN_LIB)
 
 .PHONY: ldso-test ldso-kernel-test dlopen-test ldso-tls-test ldso-stress-test ldso-host-test dynamic-test dynamic-image
+DIRECT_FLAGS = -pie -O2 $(C_SDK_SRC)/direct.c -L$(C_SDK)/tests -ldirect -Wl,--dynamic-linker=/missing/ld.so
 dynamic-image: dynamic-sdk
 	mkdir -p $(C_SDK)/tests
 	$(DYN_CC) -shared -fPIC -O2 $(C_SDK_SRC)/plugin.c -o $(C_SDK)/tests/plugin.so
 	$(DYN_CC) -shared -fPIC -O2 -DUNRESOLVED $(C_SDK_SRC)/plugin.c -o $(C_SDK)/tests/broken.so
+	$(DYN_CC) -shared -fPIC -O2 $(C_SDK_SRC)/plugin.c -o $(C_SDK)/tests/libdirect.so
+	$(DYN_CC) $(DIRECT_FLAGS) -o $(C_SDK)/tests/direct
+	$(DYN_CC) $(DIRECT_FLAGS) -Wl,--no-pie -o $(C_SDK)/tests/fixed
 	$(DYN_CC) -pie -O2 $(C_SDK_SRC)/dynamic-test.c -o $(C_SDK)/tests/dynamic
 	$(MKINITRAMFS) build $(C_SDK_SRC)/dynamic.toml -o $(C_SDK)/tests/dynamic.cpio
 	cargo build -p $(KERNEL) --target $(BIOS_TARGET) --features $(BIOS_TEST_FEATURES),rtc,user-test

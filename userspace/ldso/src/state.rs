@@ -70,7 +70,7 @@ impl State {
                 return Ok(obj.id);
             }
             let id = self.generation + 1;
-            let obj = match Object::load(path, id, false) {
+            let obj = match Object::load(path, id, object::Mode::Library) {
                 Ok(obj) => obj,
                 Err(e) if e.starts_with("cannot open ") => continue,
                 Err(e) => return Err(e),
@@ -96,7 +96,8 @@ impl State {
         Ok(())
     }
     pub fn inspect(&mut self, path: String) -> Result<()> {
-        self.objects.push(Object::load(path, 1, true)?);
+        self.objects
+            .push(Object::load(path, 1, object::Mode::Inspect)?);
         self.dependencies(0)?;
         for o in &self.objects[1..] {
             let name = if o.tag(14) != 0 {
@@ -108,8 +109,8 @@ impl State {
         }
         Ok(())
     }
-    pub fn start(&mut self, info: &startinfo::StartInfo) -> Result<()> {
-        self.objects.push(Object::main(info)?);
+    pub fn start(&mut self, main: Object) -> Result<()> {
+        self.objects.push(main);
         self.dependencies(0)?;
         for obj in &mut self.objects {
             obj.global = true;

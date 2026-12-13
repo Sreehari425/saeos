@@ -61,6 +61,20 @@ impl Drop for Mapping {
     }
 }
 
+pub struct Program {
+    pub object: Object,
+    pub entry: usize,
+    pub phdr: usize,
+    pub phnum: usize,
+}
+
+#[derive(PartialEq)]
+pub enum Mode {
+    Library,
+    Inspect,
+    Program,
+}
+
 pub struct Object {
     pub id: usize,
     pub path: String,
@@ -132,7 +146,41 @@ impl Object {
         Self::new(1, path, (0, 0), base, headers, None)
     }
 
-    pub fn load(path: String, id: usize, inspect: bool) -> Result<Self> {
+    pub fn program(path: String) -> Result<Program> {
+        let (object, bytes) = Self::map(path, 1, Mode::Program)?;
+        let entry = usize::from_le_bytes(saeos_elf::field(&bytes, 24).ok_or(BAD)?);
+        let offset = usize::from_le_bytes(saeos_elf::field(&bytes, 32).ok_or(BAD)?);
+        let phnum = object.headers.len();
+        // parse_headers already checked the entire table against the file.
+        let end = offset + phnum * saeos_elf::PHENT;
+        let segment = object
+            .headers
+            .iter()
+            .find(|h| {
+                h.kind == LOAD && h.size != 0 && h.offset <= offset && end <= h.offset + h.filesz
+            })
+            .ok_or("unmapped program headers")?;
+        let phdr = object.base + segment.addr + (offset - segment.offset);
+        let entry = object.base.checked_add(entry).ok_or(BAD)?;
+        if !phdr.is_multiple_of(align_of::<Header>())
+            || !object.contains(entry, 1, 1)
+            || !object.headers.iter().any(|h| h.kind == saeos_elf::INTERP)
+        {
+            return Err("expected a dynamic executable".into());
+        }
+        Ok(Program {
+            object,
+            entry,
+            phdr,
+            phnum,
+        })
+    }
+
+    pub fn load(path: String, id: usize, mode: Mode) -> Result<Self> {
+        Self::map(path, id, mode).map(|(obj, _)| obj)
+    }
+
+    fn map(path: String, id: usize, mode: Mode) -> Result<(Self, Vec<u8>)> {
         let mut name = path.as_bytes().to_vec();
         name.push(0);
         let fd = call(2, name.as_ptr() as usize, 0, 0);
@@ -150,9 +198,11 @@ impl Object {
         let mut bytes = vec![0u8; stat[6].min(8192)];
         let n = call(0, file.0, bytes.as_mut_ptr() as usize, bytes.len()) as usize;
         let headers = parse_headers(bytes.get(..n).ok_or(BAD)?)?;
-        if bytes[16..18] != [3, 0] && !(inspect && bytes[16..18] == [2, 0]) {
+        let executable = bytes[16..18] == [2, 0];
+        if bytes[16..18] != [3, 0] && !(mode != Mode::Library && executable) {
             return Err("expected shared object".into());
         }
+        let mut first = usize::MAX;
         let mut end = 0;
         for h in headers.iter().filter(|h| h.kind == LOAD && h.size != 0) {
             if h.filesz > h.size
@@ -166,20 +216,31 @@ impl Object {
             {
                 return Err(BAD.into());
             }
+            first = first.min(down(h.addr));
             end = h
                 .addr
                 .checked_add(h.size)
                 .and_then(|v| v.checked_next_multiple_of(PAGE))
                 .ok_or(BAD)?;
         }
-        if end == 0 || end > 512 * 1024 * 1024 {
+        // Reserve ET_EXEC at its linked addresses without replacing the
+        // loader, stack or any existing allocation. Only use MAP_FIXED
+        // inside the reservation once we know the hint was honored.
+        let fixed = executable && mode == Mode::Program;
+        let hint = if fixed { first } else { 0 };
+        if end == 0 || end - hint > 512 * 1024 * 1024 {
             return Err(BAD.into());
         }
-        let base = anonymous(end, 0);
-        if base == 0 {
+        let size = end - hint;
+        let address = syscall(9, [hint, size, 0, 0x22, usize::MAX, 0]);
+        if address <= 0 {
             return Err("address reservation failed".into());
         }
-        let mapping = Mapping(base, end);
+        let mapping = Mapping(address as usize, size);
+        if fixed && mapping.0 != hint {
+            return Err("executable address range unavailable".into());
+        }
+        let base = mapping.0 - hint;
         for h in headers.iter().filter(|h| h.kind == LOAD && h.size != 0) {
             let start = base + down(h.addr);
             let prot = 1 | (h.flags as usize & 2) | ((h.flags as usize & 1) << 2);
@@ -209,7 +270,8 @@ impl Object {
                 return Err(BAD.into());
             }
         }
-        Self::new(id, path, (stat[0], stat[1]), base, headers, Some(mapping))
+        let obj = Self::new(id, path, (stat[0], stat[1]), base, headers, Some(mapping))?;
+        Ok((obj, bytes))
     }
     fn new(
         id: usize,
