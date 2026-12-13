@@ -316,9 +316,19 @@ pub unsafe extern "C" fn pthread_once(p: *mut pthread_once_t, init: extern "C" f
     }
     0
 }
+// Keep a destructor callable through concurrent key deletion. The last
+// reference is dropped outside KEYS because unloading can run finalizers.
+struct KeyDestructor(extern "C" fn(*mut c_void));
+#[cfg(feature = "shared-libc")]
+impl Drop for KeyDestructor {
+    fn drop(&mut self) {
+        (crate::dynamic::api().pin)(self.0 as usize, false);
+    }
+}
+
 struct Key {
     id: u32,
-    destructor: Option<extern "C" fn(*mut c_void)>,
+    destructor: Option<alloc::sync::Arc<KeyDestructor>>,
 }
 static KEYS: Mutex<(u32, Vec<Key>)> = Mutex::new((0, Vec::new()));
 #[thread_local]
@@ -328,6 +338,16 @@ pub unsafe extern "C" fn pthread_key_create(
     p: *mut pthread_key_t,
     d: Option<extern "C" fn(*mut c_void)>,
 ) -> c_int {
+    let destructor = if let Some(callback) = d {
+        #[cfg(feature = "shared-libc")]
+        (crate::dynamic::api().pin)(callback as usize, true);
+        let Ok(owner) = alloc::sync::Arc::try_new(KeyDestructor(callback)) else {
+            return 12;
+        };
+        Some(owner)
+    } else {
+        None
+    };
     let mut k = KEYS.lock();
     if k.1.len() >= 128 || k.0 == u32::MAX {
         return 11;
@@ -337,7 +357,7 @@ pub unsafe extern "C" fn pthread_key_create(
     }
     k.0 += 1;
     let id = k.0;
-    k.1.push(Key { id, destructor: d });
+    k.1.push(Key { id, destructor });
     unsafe { p.write(id) };
     0
 }
@@ -347,7 +367,9 @@ pub extern "C" fn pthread_key_delete(id: pthread_key_t) -> c_int {
     let Some(i) = k.1.iter().position(|k| k.id == id) else {
         return 22;
     };
-    k.1.remove(i);
+    let key = k.1.remove(i);
+    drop(k);
+    drop(key);
     0
 }
 #[c_api(header = "pthread.h")]
@@ -391,11 +413,11 @@ pub(crate) fn cleanup() {
                 .1
                 .iter()
                 .find(|k| k.id == id)
-                .and_then(|k| k.destructor);
+                .and_then(|k| k.destructor.clone());
             if value != 0
                 && let Some(d) = d
             {
-                d(value as *mut c_void);
+                (d.0)(value as *mut c_void);
             }
         }
     }

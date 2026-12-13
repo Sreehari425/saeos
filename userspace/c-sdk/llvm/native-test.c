@@ -70,6 +70,10 @@ static int static_elf(const char *path)
     return 1;
 }
 
+#ifdef DYNAMIC_LUA
+#include "../dynamic-lua.h"
+#endif
+
 int main(int argc, char **argv)
 {
     const char *archive = "lua-5.4.9.tar.gz";
@@ -77,10 +81,10 @@ int main(int argc, char **argv)
         return 1;
     if (source("answer.c", "int answer(void) { return 42; }\n") ||
         source("main.c", "int answer(void); int main(void) { return answer() != 42; }\n") ||
-        RUN("cc", "-E", "answer.c", "-o", "answer.i") ||
-        RUN("cc", "-c", "answer.i", "-o", "answer.o") ||
+        RUN("cc", "-static", "-E", "answer.c", "-o", "answer.i") ||
+        RUN("cc", "-static", "-c", "answer.i", "-o", "answer.o") ||
         RUN("ar", "rcs", "libanswer.a", "answer.o") ||
-        RUN("cc", "-o", "answer", "main.c", "libanswer.a") ||
+        RUN("cc", "-static", "-o", "answer", "main.c", "libanswer.a") ||
         !static_elf("answer") || RUN("./answer"))
         return 2;
     if (source("bad.c", "bad syntax;\n") ||
@@ -95,9 +99,14 @@ int main(int argc, char **argv)
         return 4;
     if (access("lua", F_OK) == 0 || access("luac", F_OK) == 0 || access("liblua.a", F_OK) == 0)
         return 5;
-    if (RUN("make", "generic", "CC=cc", "AR=ar rcu", "RANLIB=ranlib", "MYCFLAGS=-DLUA_USE_POSIX") ||
+#ifdef DYNAMIC_LUA
+    int result = dynamic_lua();
+    if (result) return result;
+#else
+    if (RUN("make", "generic", "CC=cc -static", "AR=ar rcu", "RANLIB=ranlib", "MYCFLAGS=-DLUA_USE_POSIX") ||
         !static_elf("lua") || !static_elf("luac") || access("liblua.a", R_OK))
         return 6;
+#endif
     if (RUN("./lua", "/test/lua-check.lua") ||
         source("bytecode.lua", "assert(6 * 7 == 42); print('saeos native Lua bytecode: PASS')\n") ||
         RUN("./luac", "-o", "bytecode.out", "bytecode.lua") ||

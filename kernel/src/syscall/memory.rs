@@ -52,6 +52,24 @@ pub fn mmap<M: UserMemory>(
         let file = context
             .files
             .get(u32::try_from(fd).map_err(|_| Errno::EBADF)?)?;
+        if flags & (MAP_SHARED | MAP_PRIVATE | MAP_FIXED_NOREPLACE) == MAP_PRIVATE {
+            if !file.flags.contains(crate::fs::OpenFlags::READ) {
+                return Err(Errno::EACCES);
+            }
+            let ram = file
+                .inode
+                .as_any()
+                .downcast_ref::<crate::fs::ramfs::RamFile>()
+                .ok_or(Errno::EINVAL)?;
+            return process.mmap_file(
+                hint,
+                length,
+                protection,
+                flags & MAP_FIXED != 0,
+                ram.snapshot(),
+                offset,
+            );
+        }
         let mapping = file.inode.mmap(offset, length)?;
         if flags & (MAP_SHARED | MAP_PRIVATE) != MAP_SHARED || flags & MAP_FIXED_NOREPLACE != 0 {
             return Err(Errno::EINVAL);

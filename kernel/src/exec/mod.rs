@@ -58,12 +58,16 @@ pub struct PreparedImage {
 /// The memory map of a freshly loaded image: its segments and the stack;
 /// the heap starts on the page after the highest segment, and `mmap` uses
 /// the space below the stack guard.
-fn memory_map(plan: &elf::LoadPlan) -> Result<crate::mm::vma::MemoryMap, Errno> {
+fn memory_map(
+    plan: &elf::LoadPlan,
+    interp: Option<&elf::LoadPlan>,
+) -> Result<crate::mm::vma::MemoryMap, Errno> {
     use crate::mm::vma::{MemoryMap, Protection, Region, RegionKind};
-    let mut regions: Vec<Region> = plan
-        .segments
-        .iter()
-        .map(|segment| Region {
+    let mut regions: Vec<Region> = core::iter::once(plan)
+        .chain(interp)
+        .enumerate()
+        .flat_map(|(index, image)| image.segments.iter().map(move |segment| (index, segment)))
+        .map(|(index, segment)| Region {
             start: segment.start,
             end: segment.end,
             protection: Protection {
@@ -71,7 +75,7 @@ fn memory_map(plan: &elf::LoadPlan) -> Result<crate::mm::vma::MemoryMap, Errno> 
                 write: segment.flags.write,
                 execute: segment.flags.execute,
             },
-            kind: RegionKind::Image,
+            kind: RegionKind::Image(index),
         })
         .collect();
     regions.push(Region {
@@ -182,10 +186,25 @@ pub fn prepare_as(
     if file.len() as u64 > MAX_PROGRAM_SIZE {
         return Err(Errno::ENOEXEC);
     }
-    let plan = elf::plan(file, USER_STACK_GUARD)?;
-    let map = memory_map(&plan)?;
-    let entry = plan.entry;
-    let stack = stack::build(
+    let (plan, path_interp) = elf::program(file, USER_STACK_GUARD, false)?;
+    let interpreter = if let Some(name) = path_interp {
+        let inode = crate::fs::VFS.executable(name, credentials)?;
+        let source = inode
+            .as_any()
+            .downcast_ref::<RamFile>()
+            .ok_or(Errno::ENOEXEC)?
+            .snapshot();
+        if source.bytes().len() as u64 > MAX_PROGRAM_SIZE {
+            return Err(Errno::ENOEXEC);
+        }
+        let (plan, _) = elf::program(source.bytes(), USER_STACK_GUARD, true)?;
+        Some(Image { source, plan })
+    } else {
+        None
+    };
+    let map = memory_map(&plan, interpreter.as_ref().map(|i| &i.plan))?;
+    let entry = interpreter.as_ref().map_or(plan.entry, |i| i.plan.entry);
+    let stack = stack::build_exec(
         USER_STACK_TOP,
         argv,
         envp,
@@ -194,17 +213,29 @@ pub fn prepare_as(
             (stack::AT_PHENT, 56),
             (stack::AT_PHNUM, plan.phnum),
             (stack::AT_PAGESZ, PAGE),
-            (stack::AT_ENTRY, entry),
+            (stack::AT_ENTRY, plan.entry),
+            (
+                stack::AT_BASE,
+                if interpreter.is_some() {
+                    elf::INTERP_BASE
+                } else {
+                    0
+                },
+            ),
+            // SaeOS exec currently preserves credentials (no set-ID transition).
+            (stack::AT_SECURE, 0),
         ],
         random_bytes(),
         ARGUMENT_LIMIT,
+        Some(path),
     )?;
 
     let mut space = AddressSpace::new().map_err(|_| Errno::ENOMEM)?;
     let mut copied = 0;
     let mut frames = 0;
     if let Some(snapshot) = snapshot.as_ref().filter(|_| !eager_requested()) {
-        space.set_image(
+        space.bind_image(
+            0,
             Arc::try_new(Image {
                 source: snapshot.clone(),
                 plan,
@@ -220,6 +251,10 @@ pub fn prepare_as(
                 frames += 1;
             }
         }
+    }
+
+    if let Some(image) = interpreter {
+        space.bind_image(1, Arc::try_new(image).map_err(|_| Errno::ENOMEM)?);
     }
 
     // The bytes end at USER_STACK_TOP. Map the pages that hold them and

@@ -1,0 +1,29 @@
+[[file]]
+source = "../../target/saeos-sdk/lib/ld-saeos-x86_64.so.1"
+target = "/lib/ld-saeos-x86_64.so.1"
+mode = 0o755
+
+[[file]]
+source = "../../target/saeos-sdk/lib/libc.so.1"
+target = "/lib/libc.so.1"
+mode = 0o755
+
+[[file]]
+source = "../../target/saeos-sdk/tests/plugin.so"
+target = "/lib/plugin.so"
+mode = 0o755
+
+[[file]]
+source = "../../target/saeos-sdk/tests/broken.so"
+target = "/lib/broken.so"
+
+[[file]]
+source = "plugin.c"
+target = "/lib/malformed.so"
+mode = 0o755
+
+[[file]]
+source = "../../target/saeos-sdk/tests/dynamic"
+target = "/test/dynamic"
+mode = 0o755
+

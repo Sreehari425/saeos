@@ -4,6 +4,7 @@ version = "0.1.0"
 edition.workspace = true
 
 [dependencies]
+saeos-elf = {path="../../shared/elf", optional=true}
 libm = { version = "0.2.16", optional = true, default-features = false }
 saeos-c-api-macros = { path = "../../tools/c-api-macros" }
 
@@ -14,6 +15,7 @@ c-runtime = ["dep:libm"]
 # Never enabled by normal SDK or OpenSSL builds.
 runtime-test-hooks = []
 c-sdk = ["c-runtime"]
+shared-libc = ["c-sdk", "dep:saeos-elf"]
 
 [lib]
 path = "src/lib.rs"

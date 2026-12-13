@@ -78,6 +78,8 @@ def main():
                        QEMU_TEST_EXPECT=("saeos native C toolchain: PASS\n"
                                          "saeos Lua standard libraries: PASS\n"
                                          "saeos native Lua bytecode: PASS"))
+            if os.environ.get("DYNAMIC_LUA_TEST"):
+                env["QEMU_TEST_EXPECT"] += "\nsaeos dynamic Lua plugins PASS"
             try:
                 command = ["./scripts/run-qemu-test.sh", args.runner, args.kernel,
                            "-m", "4G", "-cpu", "host" if args.kvm else "max",

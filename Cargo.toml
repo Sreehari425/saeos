@@ -2,6 +2,8 @@
 resolver = "3"
 members = [
     "shared/crypto",
+    "shared/elf",
+    "userspace/ldso",
     "userspace/libcrypto",
     "userspace/libopenssl",
     "kernel",

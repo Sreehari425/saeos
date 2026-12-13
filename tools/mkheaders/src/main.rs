@@ -21,6 +21,13 @@ use syn::{Item, Visibility};
 const INTERNAL_EXPORTS: &[&str] = &[
     "_start",
     "__saeos_start_c",
+    "__saeos_dynamic_start",
+    "__saeos_loader_allocations",
+    "__tls_get_addr",
+    "dlopen",
+    "dlclose",
+    "dlsym",
+    "dlerror",
     "saeos_main",
     "saeos_sigreturn",
     "__cxa_atexit",
@@ -40,6 +47,7 @@ const COMPILER_BUILTINS_SYMBOLS: &[(&str, &str)] = &[
     ("memmove", "string.h"),
     ("memset", "string.h"),
     ("memcmp", "string.h"),
+    ("bcmp", "strings.h"),
 ];
 
 #[derive(Default)]
@@ -73,6 +81,7 @@ impl HeaderBuckets {
 fn main() -> ExitCode {
     let mut args = env::args().skip(1);
     let mut output: Option<PathBuf> = None;
+    let mut exports = false;
     let mut verify_archive: Option<PathBuf> = None;
     let mut nm_tool = env::var("SAEOS_NM").unwrap_or_else(|_| "llvm-nm".into());
     let mut root = PathBuf::from(".");
@@ -86,6 +95,7 @@ fn main() -> ExitCode {
                 };
                 output = Some(PathBuf::from(path));
             }
+            "--exports" => exports = true,
             "--verify-archive" => {
                 let Some(path) = args.next() else {
                     eprintln!("mkheaders: missing argument for --verify-archive");
@@ -120,7 +130,7 @@ fn main() -> ExitCode {
         }
     }
 
-    if output.is_none() && verify_archive.is_none() {
+    if !exports && output.is_none() && verify_archive.is_none() {
         eprintln!("mkheaders: pass --output <include-dir> and/or --verify-archive <libc.a>");
         return ExitCode::FAILURE;
     }
@@ -133,6 +143,21 @@ fn main() -> ExitCode {
         }
     };
 
+    if exports {
+        println!("{{ global:");
+        for (name, _) in declared_header_symbols(&headers) {
+            println!("{name};");
+        }
+        for &name in INTERNAL_EXPORTS {
+            if !matches!(
+                name,
+                "_start" | "__saeos_start_c" | "saeos_main" | "saeos_sigreturn"
+            ) {
+                println!("{name};")
+            }
+        }
+        println!("local: *; }};");
+    }
     if let Some(output_dir) = &output {
         match write_headers(&headers, output_dir) {
             Ok(count) => {

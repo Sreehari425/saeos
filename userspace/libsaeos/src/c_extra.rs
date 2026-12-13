@@ -189,7 +189,7 @@ extern "C" fn _Unwind_GetLanguageSpecificData(_context: *mut c_void) -> *mut c_v
     ptr::null_mut()
 }
 
-// Thread-local destructors run with the process exit handlers.
+#[cfg(not(feature = "shared-libc"))]
 #[unsafe(no_mangle)]
 unsafe extern "C" fn __cxa_thread_atexit(
     handler: unsafe extern "C" fn(*mut c_void),

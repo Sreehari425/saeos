@@ -118,6 +118,45 @@ pub struct OwnedSpace {
 /// needs roots) never contends with teardown.
 static OWNED: IrqSpinMutex<Vec<(AddressSpaceId, OwnedSpace)>> = IrqSpinMutex::new(Vec::new());
 
+/// Guest regression fixture. Count actual shared DSO text frames, excluding
+/// both the program and its interpreter and never exposing physical addresses.
+#[cfg(all(feature = "user-test", feature = "procfs"))]
+pub fn dynamic_stats() -> Vec<u8> {
+    let current = crate::scheduler::current_address_space();
+    let (regions, shared) = {
+        let spaces = OWNED.lock();
+        let mut frames = alloc::collections::BTreeSet::new();
+        let mut regions = 0;
+        for (id, owned) in spaces.iter() {
+            if Some(*id) == current {
+                regions = owned.map.regions().len();
+            }
+            for region in owned.map.regions() {
+                if !region.protection.execute
+                    || !matches!(region.kind,RegionKind::Image(index) if index>=2)
+                {
+                    continue;
+                }
+                for page in (region.start..region.end).step_by(PAGE_SIZE as usize) {
+                    if let Ok(entry) = owned.space.query(VirtAddr(page)) {
+                        frames.insert((entry & paging::ADDRESS_MASK, Some(*id) == current));
+                    }
+                }
+            }
+        }
+        (
+            regions,
+            frames
+                .iter()
+                .filter(|(frame, ours)| *ours && frames.contains(&(*frame, false)))
+                .count(),
+        )
+    };
+    let free = frame::stats().free_frames;
+    let cached = crate::perf::RESIDENT.load(Ordering::Relaxed);
+    alloc::format!("{regions} {shared} {free} {cached}\n").into_bytes()
+}
+
 /// Register `space` (with an empty memory map) and keep it until [`release`].
 pub fn register_owned(space: crate::mm::paging::AddressSpace) -> AddressSpaceId {
     register_owned_with_map(space, crate::mm::vma::MemoryMap::default())
@@ -267,7 +306,7 @@ impl UserPageAccess {
 }
 
 pub(super) fn can_fault_in(kind: RegionKind) -> bool {
-    matches!(kind, RegionKind::Stack | RegionKind::Image)
+    matches!(kind, RegionKind::Stack | RegionKind::Image(_))
 }
 
 enum LazyPage {
@@ -310,7 +349,9 @@ fn missing_lazy_page(
         Err(paging::AddressSpaceError::NotMapped) => {
             let source = match region.kind {
                 RegionKind::Stack => LazyPage::Stack,
-                RegionKind::Image => LazyPage::Image(owned.space.image().ok_or(Errno::EFAULT)?),
+                RegionKind::Image(index) => {
+                    LazyPage::Image(owned.space.image(index).ok_or(Errno::EFAULT)?)
+                }
                 _ => return Err(Errno::EFAULT),
             };
             Ok(Some((source, region.protection)))

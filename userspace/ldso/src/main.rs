@@ -1,0 +1,329 @@
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+use alloc::{
+    boxed::Box,
+    format,
+    string::{String, ToString},
+    vec,
+    vec::Vec,
+};
+use core::{
+    alloc::{GlobalAlloc, Layout},
+    arch::{asm, global_asm},
+    ffi::CStr,
+    ptr,
+    sync::atomic::{AtomicUsize, Ordering},
+};
+use saeos_elf::Runtime;
+mod object;
+#[allow(dead_code)]
+#[path = "../../libsaeos/src/startinfo.rs"]
+mod startinfo;
+mod state;
+mod tls;
+use state::State;
+type Result<T> = core::result::Result<T, String>;
+
+// ld.lld resolves these RIP-relative references locally. The SDK audit
+// guarantees a single RELA table containing only R_X86_64_RELATIVE.
+global_asm!(
+    r#"
+.hidden __ehdr_start
+.hidden _DYNAMIC
+.global _start
+_start:
+ lea rbx,[rip+__ehdr_start]
+ lea rsi,[rip+_DYNAMIC]
+ xor eax,eax
+ xor ecx,ecx
+1:
+ mov rdi,[rsi]
+ test rdi,rdi
+ jz 2f
+ cmp rdi,7
+ cmove rax,[rsi+8]
+ cmp rdi,8
+ cmove rcx,[rsi+8]
+ add rsi,16
+ jmp 1b
+2:
+ add rax,rbx
+3:
+ test rcx,rcx
+ jz 4f
+ cmp qword ptr [rax+8],8
+ jne 5f
+ mov rdi,[rax]
+ mov rsi,[rax+16]
+ add rsi,rbx
+ mov [rbx+rdi],rsi
+ add rax,24
+ sub rcx,24
+ jmp 3b
+4:
+ mov rdi,rsp
+ mov rsi,rbx
+ call boot
+ lea rdx,[rip+API]
+ xor ebp,ebp
+ jmp rax
+5:
+ ud2
+"#
+);
+
+fn syscall(n: usize, args: [usize; 6]) -> isize {
+    let result: isize;
+    unsafe {
+        asm!(
+            "syscall",
+            inlateout("rax") n => result,
+            in("rdi") args[0], in("rsi") args[1], in("rdx") args[2],
+            in("r10") args[3], in("r8") args[4], in("r9") args[5],
+            out("rcx") _, out("r11") _, options(nostack)
+        )
+    }
+    result
+}
+fn call(n: usize, a: usize, b: usize, c: usize) -> isize {
+    syscall(n, [a, b, c, 0, 0, 0])
+}
+fn output(fd: usize, s: &str) {
+    call(1, fd, s.as_ptr() as usize, s.len());
+}
+fn exit(code: usize) -> ! {
+    call(231, code, 0, 0);
+    unsafe { asm!("ud2", options(noreturn)) }
+}
+fn fatal(s: &str) -> ! {
+    output(2, "ld-saeos: ");
+    output(2, s);
+    output(2, "\n");
+    exit(127)
+}
+#[panic_handler]
+fn panic(_: &core::panic::PanicInfo) -> ! {
+    fatal("internal loader error")
+}
+fn anonymous(size: usize, prot: usize) -> usize {
+    let p = syscall(9, [0, size, prot, 0x22, usize::MAX, 0]);
+    if p <= 0 { 0 } else { p as usize }
+}
+static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
+extern "C" fn live_allocations() -> usize {
+    ALLOCATIONS.load(Ordering::Relaxed)
+}
+
+struct Heap;
+#[global_allocator]
+static HEAP: Heap = Heap;
+unsafe impl GlobalAlloc for Heap {
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        if l.align() > 4096 {
+            return ptr::null_mut();
+        }
+        let address = anonymous(l.size(), 3);
+        if address != 0 {
+            ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        }
+        address as *mut u8
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        call(11, p as usize, l.size(), 0);
+        ALLOCATIONS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+fn string(p: *const u8) -> Result<String> {
+    if p.is_null() {
+        return Err("null string".into());
+    }
+    unsafe { CStr::from_ptr(p.cast()) }
+        .to_str()
+        .map(String::from)
+        .map_err(|_| "invalid path or symbol".into())
+}
+
+// The lock is recursive for constructors. Borrow State only between calls
+// into user code, so nested loads can change the object list.
+static OWNER: AtomicUsize = AtomicUsize::new(0);
+static mut STATE: *mut State = ptr::null_mut();
+struct Guard(bool);
+impl Guard {
+    fn lock() -> Self {
+        let tid = call(186, 0, 0, 0) as usize;
+        loop {
+            match OWNER.compare_exchange(0, tid, Ordering::Acquire, Ordering::Relaxed) {
+                Ok(_) => return Self(true),
+                Err(owner) if owner == tid => return Self(false),
+                _ => {
+                    call(24, 0, 0, 0);
+                }
+            }
+        }
+    }
+    fn state(&mut self) -> &mut State {
+        unsafe { &mut *STATE }
+    }
+}
+impl Drop for Guard {
+    fn drop(&mut self) {
+        if self.0 {
+            OWNER.store(0, Ordering::Release)
+        }
+    }
+}
+fn report<T: Default>(result: Result<T>, buf: *mut u8) -> T {
+    match result {
+        Ok(v) => v,
+        Err(message) => {
+            let len = message.len().min(255);
+            unsafe {
+                ptr::copy_nonoverlapping(message.as_ptr(), buf, len);
+                *buf.add(len) = 0
+            }
+            T::default()
+        }
+    }
+}
+extern "C" fn open(name: *const u8, flags: i32, caller: usize, error: *mut u8) -> usize {
+    let mut guard = Guard::lock();
+    if name.is_null() {
+        return 1;
+    }
+    let result = string(name).and_then(|path| guard.state().open(path, flags, caller));
+    let id = report(result, error);
+    if id != 0 {
+        initialize()
+    }
+    id
+}
+extern "C" fn symbol(handle: usize, name: *const u8, error: *mut u8) -> usize {
+    let mut guard = Guard::lock();
+    let result = string(name).and_then(|s| guard.state().lookup(handle, &s));
+    match result {
+        Ok((id, offset)) if id != 0 => tls::address(id, offset),
+        other => report(other.map(|(_, v)| v), error),
+    }
+}
+extern "C" fn close(handle: usize, error: *mut u8) -> i32 {
+    if handle == 1 {
+        return 0;
+    }
+    let mut guard = Guard::lock();
+    let Some(obj) = guard
+        .state()
+        .objects
+        .iter_mut()
+        .find(|o| o.id == handle && o.refs > 0)
+    else {
+        report::<()>(Err("invalid handle".into()), error);
+        return -1;
+    };
+    obj.refs -= 1;
+    collect(false);
+    0
+}
+extern "C" fn pin(address: usize, add: bool) {
+    let mut guard = Guard::lock();
+    if let Some(obj) = guard
+        .state()
+        .objects
+        .iter_mut()
+        .find(|o| o.contains(address, 1, 1))
+    {
+        if add {
+            obj.pins += 1
+        } else {
+            obj.pins = obj.pins.saturating_sub(1)
+        }
+    }
+    if !add {
+        collect(false)
+    }
+}
+fn invoke(functions: Vec<usize>) {
+    for f in functions {
+        if f != 0 && f != usize::MAX {
+            unsafe { core::mem::transmute::<usize, extern "C" fn()>(f)() }
+        }
+    }
+}
+extern "C" fn initialize() {
+    let mut guard = Guard::lock();
+    // A constructor can dlopen another graph. Give that nested call its own
+    // pending list so it cannot start the outer graph's dependants early.
+    let pending = core::mem::take(&mut guard.state().order);
+    if !guard.state().preinitialized {
+        guard.state().preinitialized = true;
+        invoke(guard.state().objects[0].array(32, 33));
+    }
+    for id in pending {
+        let Some(functions) = guard.state().begin_initializer(id) else {
+            continue;
+        };
+        invoke(functions);
+        guard.state().get_mut(id).pins -= 1;
+    }
+}
+fn collect(all: bool) {
+    let mut guard = Guard::lock();
+    while let Some((id, functions)) = guard.state().next_finalizer(all) {
+        invoke(functions);
+        guard.state().get_mut(id).pins -= 1;
+    }
+    if !all {
+        guard.state().sweep()
+    }
+}
+extern "C" fn finish() {
+    collect(true)
+}
+#[unsafe(no_mangle)]
+static API: Runtime = Runtime {
+    version: 1,
+    init: initialize,
+    fini: finish,
+    alloc_tls: tls::allocate,
+    release_tls: tls::release,
+    tls: tls::address,
+    open,
+    symbol,
+    close,
+    pin,
+    live_allocations,
+};
+
+#[unsafe(no_mangle)]
+extern "C" fn boot(stack: *const u64, base: usize) -> usize {
+    let info = unsafe { startinfo::StartInfo::from_stack(stack) };
+    let mut state = State::new();
+    let mut env = info.envp;
+    state.secure = info.aux(23) == Some(1);
+    while !state.secure && unsafe { !(*env).is_null() } {
+        if let Ok(s) = string(unsafe { *env })
+            && let Some(path) = s.strip_prefix("LD_LIBRARY_PATH=")
+        {
+            state.search = path.into()
+        }
+        env = unsafe { env.add(1) };
+    }
+    object::seal_self(base).unwrap_or_else(|e| fatal(&e));
+    if info.aux(7).unwrap_or(0) == 0 {
+        if info.argc != 2 {
+            fatal("usage: ldd FILE")
+        }
+        let path = string(unsafe { *info.argv.add(1) }).unwrap_or_else(|e| fatal(&e));
+        state.inspect(path).unwrap_or_else(|e| fatal(&e));
+        exit(0)
+    }
+    state.start(&info).unwrap_or_else(|e| fatal(&e));
+    unsafe { STATE = Box::into_raw(Box::new(state)) }
+    let tp = tls::allocate(ptr::null_mut());
+    if tp == 0 || call(158, 0x1002, tp, 0) != 0 {
+        fatal("cannot install TLS")
+    }
+    info.aux(9).unwrap() as usize
+}

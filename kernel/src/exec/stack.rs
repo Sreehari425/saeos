@@ -19,6 +19,9 @@ pub const AT_PHENT: u64 = 4;
 pub const AT_PHNUM: u64 = 5;
 pub const AT_PAGESZ: u64 = 6;
 pub const AT_ENTRY: u64 = 9;
+pub const AT_BASE: u64 = 7;
+pub const AT_SECURE: u64 = 23;
+pub const AT_EXECFN: u64 = 31;
 pub const AT_RANDOM: u64 = 25;
 
 /// The bytes to place so they end at `top`, and the initial rsp.
@@ -37,6 +40,18 @@ pub fn build(
     random: [u8; 16],
     limit: usize,
 ) -> Result<InitialStack, Errno> {
+    build_exec(top, argv, envp, auxv, random, limit, None)
+}
+
+pub fn build_exec(
+    top: u64,
+    argv: &[&str],
+    envp: &[&str],
+    auxv: &[(u64, u64)],
+    random: [u8; 16],
+    limit: usize,
+    path: Option<&str>,
+) -> Result<InitialStack, Errno> {
     // The string area ends at `top`: argv strings, envp strings, then the
     // random bytes, each at a known offset from its start.
     let mut strings = Vec::new();
@@ -53,6 +68,11 @@ pub fn build(
     };
     let argv_offsets = offsets(argv, &mut strings);
     let envp_offsets = offsets(envp, &mut strings);
+    let exec_offset = strings.len();
+    if let Some(name) = path {
+        strings.extend_from_slice(name.as_bytes());
+        strings.push(0);
+    }
     let random_offset = strings.len();
     strings.extend_from_slice(&random);
     let strings_start = top.checked_sub(strings.len() as u64).ok_or(Errno::E2BIG)?;
@@ -62,6 +82,9 @@ pub fn build(
     let envp_addresses: Vec<u64> = envp_offsets.into_iter().map(address).collect();
 
     let mut auxv: Vec<(u64, u64)> = auxv.to_vec();
+    if path.is_some() {
+        auxv.push((AT_EXECFN, address(exec_offset)));
+    }
     auxv.push((AT_RANDOM, random_address));
     auxv.push((AT_NULL, 0));
     let words = 1 + argv.len() + 1 + envp.len() + 1 + auxv.len() * 2;

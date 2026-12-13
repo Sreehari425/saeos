@@ -1,0 +1,12 @@
+[package]
+name = "ldso"
+version = "0.1.0"
+edition.workspace = true
+
+[dependencies]
+saeos-elf = { path = "../../shared/elf" }
+
+[[bin]]
+name = "ldso"
+test = false
+bench = false

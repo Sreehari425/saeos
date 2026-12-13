@@ -1,20 +1,33 @@
 #!/usr/bin/env bash
-# Use Clang's compiler headers and the SDK's C headers. Link with the guest
-# startup and archive explicitly so host startup objects never enter the ELF.
 set -euo pipefail
 sdk="$(cd -- "$(dirname -- "$0")" && pwd)"
 clang="${SAEOS_CLANG:-clang}"
 flags=(--target=x86_64-unknown-linux-gnu -nostdinc
     -isystem "$sdk/include" -isystem "$("$clang" -print-resource-dir)/include"
-    -U__linux__ -U__linux -Ulinux -D__saeos__
-    -fno-pie -fno-stack-protector -ftls-model=local-exec)
-
+    -U__linux__ -U__linux -Ulinux -D__saeos__ -fno-stack-protector)
+link=true
+mode=static
+pic=false
 for arg in "$@"; do
     case "$arg" in
-        -c|-S|-E|-M|-MM|-fsyntax-only|--version|-dump*|-print-*)
-            exec "$clang" "${flags[@]}" "$@"
-            ;;
+        -c|-S|-E|-M|-MM|-fsyntax-only|--version|-dump*|-print-*) link=false ;;
+        -pie|-shared) mode="$arg" ;;
+        -fPIC|-fpic|-fPIE|-fpie) pic=true ;;
     esac
 done
-exec "$clang" "${flags[@]}" -nostdlib -static -fuse-ld=lld \
-    -Wl,-T,"$sdk/lib/user.ld",--no-pie,--gc-sections "$sdk/lib/crt1.o" "$@" "$sdk/lib/libc.a"
+if [[ "$mode" = static ]] && ! "$pic"; then
+    flags+=(-fno-pie -ftls-model=local-exec)
+else
+    flags+=(-D__SAEOS_DYNAMIC__ -fPIC)
+fi
+if ! "$link"; then
+    exec "$clang" "${flags[@]}" "$@"
+fi
+flags+=(-nostdlib -fuse-ld=lld)
+if [[ "$mode" = static ]]; then
+    exec "$clang" "${flags[@]}" -static -Wl,-T,"$sdk/lib/user.ld",--no-pie,--gc-sections "$sdk/lib/crt1.o" "$@" "$sdk/lib/libc.a"
+fi
+if [[ "$mode" = -pie ]]; then
+    flags+=("$sdk/lib/Scrt1.o" -Wl,--dynamic-linker=/lib/ld-saeos-x86_64.so.1)
+fi
+exec "$clang" "${flags[@]}" -L"$sdk/lib" "$sdk/lib/crt-dso.o" -Wl,-z,now,-z,relro,--hash-style=both "$@" -lc

@@ -96,6 +96,17 @@ pub trait ProcessOps {
         protection: Protection,
         fixed: bool,
     ) -> Result<u64, Errno>;
+    fn mmap_file(
+        &self,
+        _hint: u64,
+        _length: u64,
+        _protection: Protection,
+        _fixed: bool,
+        _source: alloc::sync::Arc<crate::fs::ramfs::FileSnapshot>,
+        _offset: u64,
+    ) -> Result<u64, Errno> {
+        Err(Errno::EINVAL)
+    }
     /// Map borrowed device memory, shared; returns its
     /// address.
     fn mmap_device(
@@ -1295,6 +1306,26 @@ mod kernel {
                 length,
                 protection,
                 fixed,
+            )
+        }
+
+        fn mmap_file(
+            &self,
+            hint: u64,
+            length: u64,
+            protection: Protection,
+            fixed: bool,
+            source: alloc::sync::Arc<crate::fs::ramfs::FileSnapshot>,
+            offset: u64,
+        ) -> Result<u64, Errno> {
+            user_memory::mmap_file(
+                current_space().ok_or(Errno::ENOMEM)?,
+                hint,
+                length,
+                protection,
+                fixed,
+                source,
+                offset,
             )
         }
 

@@ -1,0 +1,408 @@
+//! A mapped ELF object owns its reservation until the final handle is closed.
+//! Metadata is addressed through PT_LOAD bounds, independent of section headers.
+use super::*;
+use saeos_elf::{DYNAMIC, LOAD, RELRO, TLS};
+const BAD: &str = "malformed ELF";
+pub const PAGE: usize = 4096;
+fn down(v: usize) -> usize {
+    v & !(PAGE - 1)
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Header {
+    pub kind: u32,
+    flags: u32,
+    offset: usize,
+    pub addr: usize,
+    physical: usize,
+    pub filesz: usize,
+    pub size: usize,
+    pub align: usize,
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Symbol {
+    pub name: u32,
+    pub info: u8,
+    pub other: u8,
+    pub section: u16,
+    pub value: usize,
+    pub size: usize,
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Rela {
+    pub offset: usize,
+    pub info: usize,
+    pub addend: usize,
+}
+
+// Only plain integer records can be borrowed directly from mapped ELF bytes.
+pub trait ElfRecord: Copy {}
+impl ElfRecord for usize {}
+impl ElfRecord for u8 {}
+impl ElfRecord for u32 {}
+impl ElfRecord for [u32; 4] {}
+impl ElfRecord for [u32; 2] {}
+impl ElfRecord for [usize; 2] {}
+impl ElfRecord for Rela {}
+impl ElfRecord for Symbol {}
+
+struct File(usize);
+impl Drop for File {
+    fn drop(&mut self) {
+        call(3, self.0, 0, 0);
+    }
+}
+pub struct Mapping(usize, usize);
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        call(11, self.0, self.1, 0);
+    }
+}
+
+pub struct Object {
+    pub id: usize,
+    pub path: String,
+    pub identity: (usize, usize),
+    pub base: usize,
+    headers: Vec<Header>,
+    _mapping: Option<Mapping>,
+    tags: Vec<[usize; 2]>,
+    pub deps: Vec<usize>,
+    pub bindings: Vec<usize>,
+    pub global: bool,
+    pub refs: usize,
+    pub pins: usize,
+    pub tls_offset: usize,
+    pub initialized: bool,
+}
+
+fn protect(base: usize, headers: &[Header]) -> Result<()> {
+    for h in headers.iter().filter(|h| h.kind == RELRO && h.size != 0) {
+        let start = down(h.addr);
+        let end = h
+            .addr
+            .checked_add(h.size)
+            .and_then(|v| v.checked_next_multiple_of(PAGE))
+            .ok_or(BAD)?;
+        if !headers.iter().any(|l| {
+            l.kind == LOAD
+                && down(l.addr) <= start
+                && (l.addr + l.size).next_multiple_of(PAGE) >= end
+        }) || call(10, base + start, end - start, 1) != 0
+        {
+            return Err("invalid GNU_RELRO".into());
+        }
+    }
+    Ok(())
+}
+pub fn seal_self(base: usize) -> Result<()> {
+    let bytes = unsafe { core::slice::from_raw_parts(base as *const u8, PAGE) };
+    protect(base, &parse_headers(bytes)?)
+}
+fn parse_headers(bytes: &[u8]) -> Result<Vec<Header>> {
+    let headers = saeos_elf::headers(bytes).ok_or(BAD)?;
+    Ok(headers
+        .iter()
+        .map(|h| unsafe { ptr::read_unaligned(h.as_ptr().cast()) })
+        .collect())
+}
+impl Object {
+    pub fn main(info: &startinfo::StartInfo) -> Result<Self> {
+        let ph = info.aux(3).ok_or(BAD)? as usize;
+        let count = info.aux(5).ok_or(BAD)? as usize;
+        if ph == 0 || !ph.is_multiple_of(align_of::<Header>()) || count > 64 {
+            return Err(BAD.into());
+        }
+        let headers = unsafe { core::slice::from_raw_parts(ph as *const Header, count) }.to_vec();
+        let address = headers
+            .iter()
+            .find(|h| h.kind == 6)
+            .map(|h| h.addr)
+            .or_else(|| {
+                headers
+                    .iter()
+                    .find(|h| h.kind == LOAD && h.offset == 0)
+                    .map(|h| h.addr + 64)
+            })
+            .ok_or(BAD)?;
+        let base = ph.checked_sub(address).ok_or(BAD)?;
+        let path = string(info.aux(31).ok_or(BAD)? as *const u8)?;
+        Self::new(1, path, (0, 0), base, headers, None)
+    }
+
+    pub fn load(path: String, id: usize, inspect: bool) -> Result<Self> {
+        let mut name = path.as_bytes().to_vec();
+        name.push(0);
+        let fd = call(2, name.as_ptr() as usize, 0, 0);
+        if fd < 0 {
+            return Err(format!("cannot open {path}"));
+        }
+        let file = File(fd as usize);
+        let mut stat = [0usize; 18];
+        if call(5, file.0, stat.as_mut_ptr() as usize, 0) != 0
+            || stat[6] < 64
+            || stat[6] > 512 * 1024 * 1024
+        {
+            return Err(BAD.into());
+        }
+        let mut bytes = vec![0u8; stat[6].min(8192)];
+        let n = call(0, file.0, bytes.as_mut_ptr() as usize, bytes.len()) as usize;
+        let headers = parse_headers(bytes.get(..n).ok_or(BAD)?)?;
+        if bytes[16..18] != [3, 0] && !(inspect && bytes[16..18] == [2, 0]) {
+            return Err("expected shared object".into());
+        }
+        let mut end = 0;
+        for h in headers.iter().filter(|h| h.kind == LOAD && h.size != 0) {
+            if h.filesz > h.size
+                || h.offset.checked_add(h.filesz).is_none_or(|v| v > stat[6])
+                || h.addr % PAGE != h.offset % PAGE
+                || h.flags & 3 == 3
+                || h.flags & 4 == 0
+                || down(h.addr) < end
+                || h.align > PAGE
+                || !h.align.max(1).is_power_of_two()
+            {
+                return Err(BAD.into());
+            }
+            end = h
+                .addr
+                .checked_add(h.size)
+                .and_then(|v| v.checked_next_multiple_of(PAGE))
+                .ok_or(BAD)?;
+        }
+        if end == 0 || end > 512 * 1024 * 1024 {
+            return Err(BAD.into());
+        }
+        let base = anonymous(end, 0);
+        if base == 0 {
+            return Err("address reservation failed".into());
+        }
+        let mapping = Mapping(base, end);
+        for h in headers.iter().filter(|h| h.kind == LOAD && h.size != 0) {
+            let start = base + down(h.addr);
+            let prot = 1 | (h.flags as usize & 2) | ((h.flags as usize & 1) << 2);
+            let limit = base + h.addr + h.size;
+            let mut tail = start;
+            if h.filesz != 0 {
+                let data_end = base + h.addr + h.filesz;
+                tail = data_end.next_multiple_of(PAGE);
+                let zero = h.size > h.filesz && tail > data_end;
+                let initial = if zero { 3 } else { prot };
+                if syscall(
+                    9,
+                    [start, tail - start, initial, 0x12, file.0, down(h.offset)],
+                ) as usize
+                    != start
+                {
+                    return Err(format!("cannot map {path}"));
+                }
+                if zero {
+                    unsafe { ptr::write_bytes(data_end as *mut u8, 0, tail - data_end) }
+                    if call(10, start, tail - start, prot) != 0 {
+                        return Err(BAD.into());
+                    }
+                }
+            }
+            if tail < limit && call(10, tail, limit - tail, prot) != 0 {
+                return Err(BAD.into());
+            }
+        }
+        Self::new(id, path, (stat[0], stat[1]), base, headers, Some(mapping))
+    }
+    fn new(
+        id: usize,
+        path: String,
+        identity: (usize, usize),
+        base: usize,
+        headers: Vec<Header>,
+        mapping: Option<Mapping>,
+    ) -> Result<Self> {
+        let mut obj = Self {
+            id,
+            path,
+            identity,
+            base,
+            headers,
+            _mapping: mapping,
+            tags: Vec::new(),
+            deps: Vec::new(),
+            bindings: Vec::new(),
+            global: false,
+            refs: 0,
+            pins: 0,
+            tls_offset: 0,
+            initialized: false,
+        };
+        let dynhdr = obj
+            .headers
+            .iter()
+            .find(|h| h.kind == DYNAMIC)
+            .ok_or("missing PT_DYNAMIC")?;
+        let entries = obj.table::<[usize; 2]>(dynhdr.addr, dynhdr.filesz)?;
+        let end = entries.iter().position(|e| e[0] == 0).ok_or(BAD)?;
+        obj.tags = entries[..end].to_vec();
+        if obj.tag(11) != 24 || obj.tag(10) == 0 || obj.tag(5) == 0 || obj.tag(6) == 0 {
+            return Err(BAD.into());
+        }
+        if obj
+            .tags
+            .iter()
+            .any(|e| matches!(e[0], 17 | 22 | 36 | 0x6ffffff0))
+            || obj.tag(30) & 4 != 0
+        {
+            return Err("unsupported dynamic format or text relocation".into());
+        }
+        if let Some(h) = obj.tls()
+            && (h.filesz > h.size
+                || h.size > 1 << 28
+                || !h.align.max(1).is_power_of_two()
+                || h.align > 1 << 20
+                || (h.filesz != 0
+                    && !obj.contains(base.checked_add(h.addr).ok_or(BAD)?, h.filesz, 4)))
+        {
+            return Err("invalid TLS template".into());
+        }
+        for tag in [12, 13] {
+            if obj.tag(tag) != 0 && !obj.contains(base.checked_add(obj.tag(tag)).ok_or(BAD)?, 1, 1)
+            {
+                return Err("invalid DT_INIT or DT_FINI".into());
+            }
+        }
+        for (tag, size) in [(25, 27), (26, 28), (32, 33)] {
+            obj.table::<usize>(obj.tag(tag), obj.tag(size))?;
+        }
+        Ok(obj)
+    }
+    pub fn seal(&self) -> Result<()> {
+        protect(self.base, &self.headers)
+    }
+    pub fn tls(&self) -> Option<Header> {
+        self.headers
+            .iter()
+            .find(|h| h.kind == TLS && h.size > 0)
+            .copied()
+    }
+    pub fn contains(&self, p: usize, n: usize, flags: u32) -> bool {
+        self.headers.iter().any(|h| {
+            h.kind == LOAD
+                && h.size > 0
+                && h.flags & flags == flags
+                && p >= self.base + h.addr
+                && p.checked_add(n)
+                    .is_some_and(|end| end <= self.base + h.addr + h.size)
+        })
+    }
+    pub fn table<T: ElfRecord>(&self, offset: usize, size: usize) -> Result<&[T]> {
+        if size == 0 {
+            return Ok(&[]);
+        }
+        let address = self.base.checked_add(offset).ok_or(BAD)?;
+        if !self.contains(address, size, 4)
+            || !address.is_multiple_of(align_of::<T>())
+            || !size.is_multiple_of(size_of::<T>())
+        {
+            return Err(BAD.into());
+        }
+        Ok(unsafe { core::slice::from_raw_parts(address as *const T, size / size_of::<T>()) })
+    }
+    fn item<T: ElfRecord>(&self, offset: usize, index: usize) -> Result<T> {
+        let addr = index
+            .checked_mul(size_of::<T>())
+            .and_then(|i| offset.checked_add(i))
+            .ok_or(BAD)?;
+        Ok(self.table::<T>(addr, size_of::<T>())?[0])
+    }
+    pub fn tag(&self, tag: usize) -> usize {
+        self.tags.iter().find(|e| e[0] == tag).map_or(0, |e| e[1])
+    }
+    pub fn text(&self, offset: usize) -> Result<&str> {
+        let bytes = self
+            .table::<u8>(self.tag(5), self.tag(10))?
+            .get(offset..)
+            .ok_or(BAD)?;
+        CStr::from_bytes_until_nul(bytes)
+            .map_err(|_| BAD)?
+            .to_str()
+            .map_err(|_| BAD.into())
+    }
+    pub fn needed(&self) -> Result<Vec<String>> {
+        self.tags
+            .iter()
+            .filter(|e| e[0] == 1)
+            .map(|e| self.text(e[1]).map(String::from))
+            .collect()
+    }
+    pub fn symbol(&self, index: usize) -> Result<Symbol> {
+        self.item(self.tag(6), index)
+    }
+    pub fn find(&self, name: &str) -> Result<Option<Symbol>> {
+        let gnu = self.tag(0x6ffffef5);
+        let hash = self.tag(4);
+        let (mut index, chains, offset, needle) = if gnu != 0 {
+            let [count, first, words, _] = self.item::<[u32; 4]>(gnu, 0)?;
+            if count == 0 {
+                return Err(BAD.into());
+            }
+            let buckets = gnu.checked_add(16 + words as usize * 8).ok_or(BAD)?;
+            let needle = saeos_elf::gnu_hash(name.as_bytes());
+            let index = self.item::<u32>(buckets, (needle % count) as usize)?;
+            (index, buckets + count as usize * 4, first, needle)
+        } else if hash != 0 {
+            let [count, _] = self.item::<[u32; 2]>(hash, 0)?;
+            if count == 0 {
+                return Err(BAD.into());
+            }
+            let bucket = saeos_elf::sysv_hash(name.as_bytes()) % count;
+            (
+                self.item::<u32>(hash, 2 + bucket as usize)?,
+                hash + 8 + count as usize * 4,
+                0,
+                0,
+            )
+        } else {
+            return Err("missing symbol hash".into());
+        };
+        for _ in 0..65536 {
+            if index == 0 {
+                return Ok(None);
+            }
+            let chain = self.item::<u32>(chains, index.checked_sub(offset).ok_or(BAD)? as usize)?;
+            if gnu == 0 || chain | 1 == needle | 1 {
+                let sym = self.symbol(index as usize)?;
+                if sym.section != 0
+                    && sym.info >> 4 != 0
+                    && matches!(sym.other & 3, 0 | 3)
+                    && self.text(sym.name as usize)? == name
+                {
+                    return Ok(Some(sym));
+                }
+            }
+            if gnu == 0 {
+                index = chain
+            } else if chain & 1 != 0 {
+                return Ok(None);
+            } else {
+                index = index.checked_add(1).ok_or(BAD)?
+            }
+        }
+        Err(BAD.into())
+    }
+    pub fn array(&self, tag: usize, size: usize) -> Vec<usize> {
+        self.table::<usize>(self.tag(tag), self.tag(size))
+            .unwrap_or_default()
+            .to_vec()
+    }
+    pub fn callbacks(&self, init: bool) -> Vec<usize> {
+        let (func, arr, len) = if init { (12, 25, 27) } else { (13, 26, 28) };
+        let mut calls = self.array(arr, len);
+        if self.tag(func) != 0 {
+            calls.insert(0, self.base + self.tag(func))
+        }
+        if !init {
+            calls.reverse()
+        }
+        calls
+    }
+}

@@ -356,3 +356,34 @@ fn initial_stack_edge_cases() {
         Some(Errno::E2BIG)
     );
 }
+
+#[test]
+fn dynamic_program_and_interpreter_have_distinct_load_biases() {
+    let mut interp = load(R, 0x200, 0x200, 8, 8);
+    interp.kind = 3;
+    let mut dynamic = load(R | W, 0x1000, 0x1000, 16, 16);
+    dynamic.kind = 2;
+    let headers = [
+        load(R | X, 0, 0, 0x400, 0x400),
+        load(R | W, 0x1000, 0x1000, 16, 32),
+        dynamic,
+        interp,
+    ];
+    let mut file = write_elf(0x300, &headers, 0x1010);
+    file[16] = 3;
+    file[0x200..0x208].copy_from_slice(b"/lib/ld\0");
+    file[0x1000..].fill(0);
+    let (main, path) = elf::program(&file, USER_TOP, false).unwrap();
+    assert_eq!(path, Some("/lib/ld"));
+    assert_eq!(main.entry, main.phdr_vaddr + 0x300 - 64);
+    assert_eq!(elf::program(&file, USER_TOP, true), Err(Errno::ENOEXEC));
+    file[0x207] = b'x';
+    assert_eq!(elf::program(&file, USER_TOP, false), Err(Errno::ENOEXEC));
+    file[56] = 3;
+    let (loader, path) = elf::program(&file, USER_TOP, true).unwrap();
+    assert_eq!(path, None);
+    assert_eq!(loader.entry, elf::INTERP_BASE + 0x300);
+    assert!(main.segments.last().unwrap().end < loader.segments[0].start);
+    file[64 + 2 * 56 + 8..64 + 2 * 56 + 16].copy_from_slice(&u64::MAX.to_le_bytes());
+    assert_eq!(elf::program(&file, USER_TOP, true), Err(Errno::ENOEXEC));
+}

@@ -15,6 +15,7 @@ saeos-c-api-macros = { path = "../c-api-macros" }
 argon2 = { version = "0.5.3", default-features = false, features = ["alloc", "password-hash", "zeroize"] }
 
 [dependencies]
+saeos-elf = { path = "../../shared/elf" }
 saeos-crypto = { path = "../../shared/crypto" }
 
 [features]

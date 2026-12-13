@@ -42,7 +42,7 @@ _Static_assert(sizeof(struct timeval) == 16 && offsetof(struct timeval, tv_usec)
                "x86-64 timeval ABI");
 _Static_assert(sizeof(struct tm) == 36, "x86-64 tm ABI");
 _Static_assert(offsetof(struct dirent, d_name) == 19, "x86-64 dirent ABI");
-_Static_assert(sizeof(struct sigaction) == 24 && offsetof(struct sigaction, sa_flags) == 16,
+_Static_assert(sizeof(struct sigaction) == 32 && offsetof(struct sigaction, sa_flags) == 24,
                "x86-64 sigaction ABI");
 _Static_assert(sizeof(struct passwd) == 48 && offsetof(struct passwd, pw_uid) == 16,
                "x86-64 passwd ABI");

@@ -274,6 +274,7 @@ dependencies = [
  "mkinitramfs",
  "saeos-c-api-macros",
  "saeos-crypto",
+ "saeos-elf",
 ]
 
 [[package]]
@@ -349,6 +350,13 @@ name = "kani-ring"
 version = "0.1.0"
 
 [[package]]
+name = "ldso"
+version = "0.1.0"
+dependencies = [
+ "saeos-elf",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.189"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -366,6 +374,7 @@ version = "0.1.0"
 dependencies = [
  "libm",
  "saeos-c-api-macros",
+ "saeos-elf",
 ]
 
 [[package]]
@@ -596,6 +605,7 @@ name = "saeos"
 version = "0.1.0"
 dependencies = [
  "saeos-crypto",
+ "saeos-elf",
 ]
 
 [[package]]
@@ -618,6 +628,10 @@ dependencies = [
 
 [[package]]
 name = "saeos-crypto"
+version = "0.1.0"
+
+[[package]]
+name = "saeos-elf"
 version = "0.1.0"
 
 [[package]]

@@ -15,6 +15,8 @@ const WAYS: usize = 4;
 struct Key {
     generation: u64,
     page: u64,
+    first: u16,
+    end: u16,
 }
 
 struct Entry {
@@ -198,7 +200,9 @@ impl Image {
         }
         let key = Key {
             generation: self.source.id(),
-            page: address,
+            page: (segment.file_offset & !(PAGE_SIZE - 1)) + (address - segment.start),
+            first: segment.vaddr.saturating_sub(address) as u16,
+            end: (segment.vaddr + segment.file_size - address).min(PAGE_SIZE) as u16,
         };
         if let Some(frame) = CACHE
             .lock()
@@ -268,7 +272,7 @@ pub(crate) fn cache_test() -> bool {
     let Ok(inode) = root.create("image", InodeKind::File, Permissions::root(0o755)) else {
         return false;
     };
-    if inode.write_at(0, b"x") != Ok(1) {
+    if inode.write_at(0, &[b'x'; WAYS + 1]) != Ok(WAYS + 1) {
         return false;
     }
     let file = inode
@@ -297,7 +301,7 @@ pub(crate) fn cache_test() -> bool {
                         },
                         vaddr,
                         file_offset: 0,
-                        file_size: 1,
+                        file_size: 1 + index as u64,
                         mem_size: PAGE_SIZE,
                     }
                 })
@@ -309,7 +313,7 @@ pub(crate) fn cache_test() -> bool {
         return false;
     };
     let mut passed = cached && frame::frame_refcount(first) == Some(2);
-    // All addresses alias one set. Keep the first mapping referenced while
+    // Different partial-page lengths alias one cache set. Keep the first mapping referenced while
     // filling the set and forcing its cache entry out.
     for index in 1..=WAYS {
         match image.page(base + index as u64 * stride) {
@@ -322,7 +326,9 @@ pub(crate) fn cache_test() -> bool {
     }
     let first_key = Key {
         generation,
-        page: base,
+        page: 0,
+        first: 0,
+        end: 1,
     };
     let first_evicted = CACHE
         .lock()

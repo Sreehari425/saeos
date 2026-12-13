@@ -67,9 +67,10 @@ pub unsafe extern "C" fn _start() -> ! {
     )
 }
 
-unsafe fn init(stack: *const u64) -> StartInfo {
+pub(crate) unsafe fn init(stack: *const u64) -> StartInfo {
     let info = unsafe { StartInfo::from_stack(stack) };
     // Thread-local storage first: errno lives there.
+    #[cfg(not(feature = "shared-libc"))]
     crate::tls::init(&info);
     crate::env::init(info);
     #[cfg(feature = "c-runtime")]
@@ -89,10 +90,10 @@ unsafe extern "C" fn start(stack: *const u64) -> ! {
     crate::process::exit(unsafe { saeos_main(args) })
 }
 
-#[cfg(feature = "c-sdk")]
+#[cfg(all(feature = "c-sdk", not(feature = "shared-libc")))]
 type InitFn = unsafe extern "C" fn();
 
-#[cfg(feature = "c-sdk")]
+#[cfg(all(feature = "c-sdk", not(feature = "shared-libc")))]
 unsafe fn run_initializers() {
     unsafe extern "C" {
         static __preinit_array_start: InitFn;
@@ -147,7 +148,7 @@ unsafe fn run_initializers() {
     }
 }
 
-#[cfg(feature = "c-sdk")]
+#[cfg(all(feature = "c-sdk", not(feature = "shared-libc")))]
 #[unsafe(no_mangle)]
 unsafe extern "C" fn __saeos_start_c(stack: *const u64) -> ! {
     use core::ffi::{c_char, c_int};

@@ -1,7 +1,6 @@
 //! Applying `brk`/`mmap`/`munmap`/`mprotect` to a process's page tables.
 //! The memory map (`vma.rs`, host-tested) decides which pages change; this
-//! maps, unmaps, or re-protects them, eagerly (every page of a region is
-//! backed by a zeroed frame from the start).
+//! maps, unmaps, or re-protects them. File snapshots are faulted in lazily.
 //!
 //! Every operation takes a copy of the memory map first, so a failure part
 //! way through (out of frames) puts the map and the pages back to a
@@ -147,6 +146,9 @@ pub fn mmap(
         for span in &change.replaced {
             unmap_span(&owned.space, span, &mut dropped);
         }
+        if !change.replaced.is_empty() {
+            owned.space.prune_images(&owned.map);
+        }
         if let Err(error) = map_span(&mut owned.space, &change.new, &mut dropped) {
             // The replaced pages are gone either way (as on Linux, a failed
             // MAP_FIXED leaves a hole); the map must say so.
@@ -158,6 +160,67 @@ pub fn mmap(
     });
     drop(dropped);
     result
+}
+
+pub fn mmap_file(
+    id: AddressSpaceId,
+    hint: u64,
+    length: u64,
+    protection: Protection,
+    fixed: bool,
+    source: Arc<crate::fs::ramfs::FileSnapshot>,
+    offset: u64,
+) -> Result<u64, Errno> {
+    use crate::exec::elf::{LoadPlan, Segment, SegmentFlags};
+    use crate::mm::image::Image;
+    let available = (source.bytes().len() as u64)
+        .checked_sub(offset)
+        .ok_or(Errno::EINVAL)?;
+    let size = length
+        .checked_next_multiple_of(PAGE_SIZE)
+        .ok_or(Errno::ENOMEM)?;
+    if size > available.next_multiple_of(PAGE_SIZE) {
+        return Err(Errno::EINVAL);
+    }
+    let mut dropped = Vec::new();
+    with_space(id, |owned| {
+        let index = owned.space.vacant_image();
+        let mut map = owned.map.clone();
+        let change = map.place(hint, length, protection, fixed, RegionKind::Image(index))?;
+        let start = change.address;
+        let segment = Segment {
+            start,
+            end: change.new.end,
+            vaddr: start,
+            file_offset: offset,
+            file_size: available.min(size),
+            mem_size: size,
+            flags: SegmentFlags {
+                read: protection.read,
+                write: protection.write,
+                execute: protection.execute,
+            },
+        };
+        let image = Arc::try_new(Image {
+            source,
+            plan: LoadPlan {
+                entry: 0,
+                phdr_vaddr: 0,
+                phnum: 0,
+                segments: alloc::vec![segment],
+            },
+        })
+        .map_err(|_| Errno::ENOMEM)?;
+        for span in &change.replaced {
+            unmap_span(&owned.space, span, &mut dropped);
+        }
+        owned.space.bind_image(index, image);
+        owned.map = map;
+        if !change.replaced.is_empty() {
+            owned.space.prune_images(&owned.map);
+        }
+        Ok(start)
+    })
 }
 
 /// Device memory at `physical` (page-aligned) into the process.
@@ -178,6 +241,9 @@ pub fn mmap_device(
             .mmap_device(hint, length, protection, physical, fixed)?;
         for span in &change.replaced {
             unmap_span(&owned.space, span, &mut dropped);
+        }
+        if !change.replaced.is_empty() {
+            owned.space.prune_images(&owned.map);
         }
         // Under `PAT_LAYOUT`:
         // - `(PWT=1, PCD=1)` = PAT index 3 = Strong Uncacheable (`UC`, matches `PageFlags::MMIO`)
@@ -251,6 +317,7 @@ pub fn munmap(id: AddressSpaceId, start: u64, length: u64) -> Result<(), Errno> 
         for span in owned.map.munmap(start, length)? {
             unmap_span(&owned.space, &span, &mut dropped);
         }
+        owned.space.prune_images(&owned.map);
         Ok(())
     });
     drop(dropped);

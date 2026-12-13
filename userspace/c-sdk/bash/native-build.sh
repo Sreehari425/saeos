@@ -25,7 +25,7 @@ test ! -e ./bash
 source "$sdk/configure-flags.sh"
 printf '%s\n' 'Configuring Bash with guest cc'
 # The guest pthread shim does not support the linker's detached worker threads.
-if ! CONFIG_SHELL=/bin/bash CC=cc CC_FOR_BUILD=cc CPPFLAGS=-D_POSIX_VERSION=200809L CFLAGS="-O2 -std=gnu17" LDFLAGS="${LDFLAGS:--Wl,--threads=1}" LD=/bin/ld.lld AR=ar RANLIB=ranlib \
+if ! CONFIG_SHELL=/bin/bash CC='cc -static' CC_FOR_BUILD='cc -static' CPPFLAGS=-D_POSIX_VERSION=200809L CFLAGS="-O2 -std=gnu17" LDFLAGS="${LDFLAGS:--Wl,--threads=1}" LD=/bin/ld.lld AR=ar RANLIB=ranlib \
     /bin/bash ../bash-5.3/configure --build="$target" --host="$target" \
     "${bash_configure_flags[@]}"; then
     printf '%s\n' 'Native Bash configure failed' >&2

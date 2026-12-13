@@ -127,6 +127,11 @@ pub fn mount_devices(boot_info: &BootInfo) {
                     generator(crate::arch::x86_64::vectors::proc_text)
                 ),
                 ("meminfo", generator(proc_meminfo)),
+                #[cfg(feature = "user-test")]
+                (
+                    "dynamic-stats",
+                    generator(crate::mm::address_space::dynamic_stats)
+                ),
                 ("mounts", generator(proc_mounts)),
                 ("fb", generator(crate::drivers::fb::proc_text)),
                 #[cfg(feature = "iommu")]

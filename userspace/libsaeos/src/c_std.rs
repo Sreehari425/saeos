@@ -404,8 +404,20 @@ pub extern "C" fn atexit(handler: extern "C" fn()) -> c_int {
 }
 
 fn register_exit_handler(handler: ExitHandler) -> c_int {
+    // The loader can run constructors that register other handlers. Never
+    // enter it while holding EXIT_HANDLERS.
+    #[cfg(feature = "shared-libc")]
+    let address = match &handler {
+        ExitHandler::Plain(f) => *f as usize,
+        ExitHandler::WithArgument(f, _) => *f as usize,
+    };
+    #[cfg(feature = "shared-libc")]
+    (crate::dynamic::api().pin)(address, true);
     let mut list = EXIT_HANDLERS.lock();
     if list.try_reserve(1).is_err() {
+        drop(list);
+        #[cfg(feature = "shared-libc")]
+        (crate::dynamic::api().pin)(address, false);
         return -1;
     }
     list.push(handler);

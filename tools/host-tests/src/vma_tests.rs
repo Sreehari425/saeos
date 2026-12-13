@@ -21,18 +21,18 @@ fn program() -> MemoryMap {
     };
     MemoryMap::new(
         &[
-            region(IMAGE, IMAGE + PAGE, Protection::READ, RegionKind::Image),
+            region(IMAGE, IMAGE + PAGE, Protection::READ, RegionKind::Image(0)),
             region(
                 IMAGE + PAGE,
                 IMAGE + 2 * PAGE,
                 Protection::READ_EXECUTE,
-                RegionKind::Image,
+                RegionKind::Image(0),
             ),
             region(
                 IMAGE + 2 * PAGE,
                 BRK_START,
                 Protection::READ_WRITE,
-                RegionKind::Image,
+                RegionKind::Image(0),
             ),
             region(
                 MMAP_TOP + PAGE,
@@ -212,7 +212,10 @@ fn munmap_and_mprotect_split_regions() {
     // Across region boundaries, keeping each piece's kind.
     let image = map.mprotect(IMAGE, 2 * PAGE, Protection::READ).unwrap();
     assert_eq!(image.len(), 2);
-    assert_eq!(map.region_at(IMAGE + PAGE).unwrap().kind, RegionKind::Image);
+    assert_eq!(
+        map.region_at(IMAGE + PAGE).unwrap().kind,
+        RegionKind::Image(0)
+    );
     assert_eq!(map.mprotect(base, 0, Protection::READ).unwrap(), []);
     assert_sorted_and_disjoint(&map);
 }

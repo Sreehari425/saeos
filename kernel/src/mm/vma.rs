@@ -13,9 +13,8 @@
 //! USER_TOP
 //! ```
 //!
-//! Every region is backed by pages for its whole extent (the kernel maps
-//! them eagerly, PROT_NONE included), so each operation returns the exact
-//! page ranges the kernel must map, unmap, or re-protect. Regions never
+//! Image regions reference a backing slot preserved across splits. Page faults
+//! resolve offsets relative to the original segment even after mprotect. Regions never
 //! overlap and are kept sorted.
 //!
 //! A device region (`mmap` of `/dev/fb0`) maps device memory instead of
@@ -84,7 +83,7 @@ impl Protection {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RegionKind {
-    Image,
+    Image(usize),
     Heap,
     Stack,
     Anonymous,
@@ -309,7 +308,7 @@ impl MemoryMap {
         )
     }
 
-    fn place(
+    pub(crate) fn place(
         &mut self,
         hint: u64,
         length: u64,

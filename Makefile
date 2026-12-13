@@ -825,6 +825,7 @@ savedefconfig:
 C_SDK := target/saeos-sdk
 C_SDK_SRC := userspace/c-sdk
 C_SDK_GUEST := $(C_SDK_SRC)/guest-sdk.toml
+include userspace/c-sdk/dynamic.mk
 DEV_INITRAMFS_IMAGE := target/initramfs-dev.cpio
 C_PORTS := target/saeos-ports
 SAEOS_CLANG ?= clang
@@ -874,7 +875,7 @@ dev-tools:
 	CARGO_TARGET_DIR=target/dev-tools $(USER_BUILD) -p coreutils --features native-dev --bin cc --bin tar --bin sha256sum
 	@for tool in cc tar sha256sum; do ./scripts/check-user-elf.sh target/dev-tools/x86_64-saeos/release/$$tool || exit; done
 
-initramfs-dev: userspace native-toolchain dev-tools make-port openssl-userspace openssl-ca bash-port bash-build-tools
+initramfs-dev: userspace dynamic-sdk native-toolchain dev-tools make-port openssl-userspace openssl-ca bash-port bash-build-tools
 	python3 scripts/openssl-image.py --dev
 	$(MKINITRAMFS) build target/dev-image.toml -o $(DEV_INITRAMFS_IMAGE)
 
@@ -1173,9 +1174,11 @@ $(LUA_DISTFILE):
 		sha=$$(cut -d' ' -f1 $(C_SDK_SRC)/llvm/lua.sha256); \
 		printf '%s  %s\n' "$$sha" "$$tmp" | sha256sum -c -; mv "$$tmp" "$@"
 
-.PHONY: native-lua-test
-native-lua-test: initramfs-dev $(LUA_DISTFILE)
-	$(C_SDK)/saeos-cc -O2 -Wall -Wextra -Werror $(C_SDK_SRC)/llvm/native-test.c -o target/native-toolchain/native-test
+.PHONY: native-lua-test native-dynamic-lua-test
+native-dynamic-lua-test: LUA_TEST_FLAGS = -DDYNAMIC_LUA
+native-dynamic-lua-test: export DYNAMIC_LUA_TEST = 1
+native-lua-test native-dynamic-lua-test: initramfs-dev $(LUA_DISTFILE)
+	$(C_SDK)/saeos-cc -O2 -Wall -Wextra -Werror $(LUA_TEST_FLAGS) $(C_SDK_SRC)/llvm/native-test.c -o target/native-toolchain/native-test
 	cargo build -p $(KERNEL) --target $(BIOS_TARGET) --features $(BIOS_TEST_FEATURES),e1000,rtc,user-test
 	python3 scripts/native-lua-test.py ./scripts/runner-bios-x86_64.sh target/$(BIOS_TARGET)/debug/$(KERNEL) $(LUA_DISTFILE) $(if $(filter true,$(KVM)),--kvm)
 	cargo build -p $(KERNEL) --target $(UEFI_TARGET) --features $(UEFI_TEST_FEATURES),e1000,rtc,user-test

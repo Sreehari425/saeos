@@ -1,4 +1,4 @@
-//! Clang driver defaults for the installed SaeOS static C SDK.
+//! Clang driver defaults for the installed SaeOS C SDK.
 
 #![no_std]
 #![no_main]
@@ -22,10 +22,15 @@ fn main(_args: Args) -> i32 {
         "-U__linux",
         "-Ulinux",
         "-D__saeos__",
-        "-fno-pie",
         "-fno-stack-protector",
-        "-ftls-model=local-exec",
     ];
+    let static_link = original.contains(&"-static");
+    let shared = original.contains(&"-shared");
+    if static_link {
+        args.extend(["-fno-pie", "-ftls-model=local-exec"]);
+    } else {
+        args.extend(["-fPIC", "-D__SAEOS_DYNAMIC__"]);
+    }
     let mut link = !original.is_empty();
     for &arg in &original {
         if matches!(
@@ -38,14 +43,25 @@ fn main(_args: Args) -> i32 {
         }
     }
     if link {
-        args.extend([
-            "-nostdlib",
-            "-static",
-            "--ld-path=/bin/ld.lld",
-            "-L/usr/lib",
-            "-Wl,-T,/usr/lib/saeos/user.ld,--no-pie,--gc-sections",
-            "/usr/lib/crt1.o",
-        ]);
+        args.extend(["-nostdlib", "--ld-path=/bin/ld.lld", "-L/usr/lib"]);
+        if static_link {
+            args.extend([
+                "-Wl,-T,/usr/lib/saeos/user.ld,--no-pie,--gc-sections",
+                "/usr/lib/crt1.o",
+            ]);
+        } else {
+            args.extend([
+                "-Wl,--threads=1,-z,now,-z,relro,--hash-style=both",
+                "/usr/lib/crt-dso.o",
+            ]);
+            if !shared {
+                args.extend([
+                    "-pie",
+                    "-Wl,--dynamic-linker=/lib/ld-saeos-x86_64.so.1",
+                    "/usr/lib/Scrt1.o",
+                ]);
+            }
+        }
     }
     args.extend(original);
     if link {
@@ -53,7 +69,11 @@ fn main(_args: Args) -> i32 {
             "-x",
             "none",
             "-Wl,--start-group",
-            "/usr/lib/libc.a",
+            if static_link {
+                "/usr/lib/libc.a"
+            } else {
+                "-lc"
+            },
             "/usr/lib/saeos/libclang_rt.builtins.a",
             "-Wl,--end-group",
         ]);

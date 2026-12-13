@@ -55,6 +55,15 @@ def main():
             file(f"{stage}/bin/{name}", f"/bin/{name}", 0o755)
         file(f"{stage}/bin/ar", "/bin/llvm-ar", 0o755)
         file(f"{stage}/bin/ranlib", "/bin/llvm-ranlib", 0o755)
+        runtime = "target/saeos-sdk/lib"
+        loader = "ld-saeos-x86_64.so.1"
+        file(f"{runtime}/{loader}", f"/lib/{loader}", 0o755)
+        file(f"{runtime}/{loader}", "/bin/ldd", 0o755)
+        file(f"{runtime}/libc.so.1", "/lib/libc.so.1", 0o755)
+        for name in ["Scrt1.o", "crt-dso.o"]:
+            file(f"{runtime}/{name}", f"/usr/lib/{name}")
+        for name in ["c", "dl", "m", "pthread"]:
+            file(f"{runtime}/guest-lib.so", f"/usr/lib/lib{name}.so")
         for name in ["cc", "tar", "sha256sum"]:
             file(f"target/dev-tools/x86_64-saeos/release/{name}", f"/bin/{name}", 0o755)
         file("target/saeos-ports/bin/make", "/bin/make", 0o755)

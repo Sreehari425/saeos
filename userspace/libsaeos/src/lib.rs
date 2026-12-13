@@ -47,6 +47,8 @@ pub mod c_types;
 mod c_wide;
 pub mod descriptor;
 pub mod display;
+#[cfg(feature = "shared-libc")]
+mod dynamic;
 pub mod env;
 pub mod errno;
 pub mod fb;

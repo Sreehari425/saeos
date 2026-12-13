@@ -1,29 +1,21 @@
 //! ELF64 executables: validation and a load plan.
 //!
-//! Only what SaeOS can run is accepted: little-endian x86_64 `ET_EXEC`
-//! files with `PT_LOAD` segments that are in bounds, below `USER_TOP`,
-//! page-congruent, non-overlapping, and never writable and executable at
-//! once. Dynamic executables (`PT_INTERP`, `PT_DYNAMIC`) are rejected; there
-//! is no dynamic linker. Every check is an error (`ENOEXEC`), never a panic.
+//! Plan all mappings before replacing the process. Only the interpreter
+//! may be a self-relocating ET_DYN without PT_INTERP.
 
 use crate::fs::Errno;
 use alloc::vec::Vec;
+use saeos_elf::{DYNAMIC as PT_DYNAMIC, INTERP as PT_INTERP, LOAD as PT_LOAD};
 
 pub const PAGE_SIZE: u64 = 4096;
 
-const PT_LOAD: u32 = 1;
-const PT_DYNAMIC: u32 = 2;
-const PT_INTERP: u32 = 3;
 const PT_PHDR: u32 = 6;
 const PF_X: u32 = 1;
 const PF_W: u32 = 2;
 const PF_R: u32 = 4;
 const ET_EXEC: u16 = 2;
-const EM_X86_64: u16 = 62;
-const HEADER_SIZE: usize = 64;
-const PROGRAM_HEADER_SIZE: usize = 56;
-/// Far more than any real static executable has.
-const MAX_PROGRAM_HEADERS: usize = 64;
+pub const INTERP_BASE: u64 = 0x4000_0000_0000;
+const PIE_BASE: u64 = 0x4000_0000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SegmentFlags {
@@ -77,48 +69,78 @@ fn u64_at(file: &[u8], offset: usize) -> Result<u64, Errno> {
 
 /// Validate `file` and describe how to load it below `user_top`.
 pub fn plan(file: &[u8], user_top: u64) -> Result<LoadPlan, Errno> {
-    let header = file.get(..HEADER_SIZE).ok_or(Errno::ENOEXEC)?;
-    // ELF magic, 64-bit, little-endian, version 1.
-    if header[..4] != *b"\x7fELF" || header[4] != 2 || header[5] != 1 || header[6] != 1 {
-        return Err(Errno::ENOEXEC);
-    }
-    if u16_at(file, 16)? != ET_EXEC || u16_at(file, 18)? != EM_X86_64 || u32_at(file, 20)? != 1 {
-        return Err(Errno::ENOEXEC);
-    }
-    let entry = u64_at(file, 24)?;
-    let phoff = u64_at(file, 32)?;
-    let phentsize = usize::from(u16_at(file, 54)?);
-    let phnum = usize::from(u16_at(file, 56)?);
-    if phentsize != PROGRAM_HEADER_SIZE || phnum == 0 || phnum > MAX_PROGRAM_HEADERS {
-        return Err(Errno::ENOEXEC);
-    }
-    let table_start = usize::try_from(phoff).map_err(|_| Errno::ENOEXEC)?;
-    let table_end = table_start
-        .checked_add(phnum * PROGRAM_HEADER_SIZE)
-        .ok_or(Errno::ENOEXEC)?;
-    if table_end > file.len() {
-        return Err(Errno::ENOEXEC);
-    }
+    Ok(program(file, user_top, false)?.0)
+}
 
+pub fn program(
+    file: &[u8],
+    user_top: u64,
+    interpreter: bool,
+) -> Result<(LoadPlan, Option<&str>), Errno> {
+    let headers = saeos_elf::headers(file).ok_or(Errno::ENOEXEC)?;
+    let bias = match (u16_at(file, 16)?, interpreter) {
+        (ET_EXEC, false) => 0,
+        (3, false) => PIE_BASE,
+        (3, true) => INTERP_BASE,
+        _ => return Err(Errno::ENOEXEC),
+    };
+    let relocate = |address: u64| address.checked_add(bias).ok_or(Errno::ENOEXEC);
+    let entry = relocate(u64_at(file, 24)?)?;
+    let phoff = u64_at(file, 32)?;
+    let phnum = headers.len();
+    let mut path = None;
+    let mut dynamic = None;
     let mut segments: Vec<Segment> = Vec::new();
     let mut phdr_vaddr = None;
-    for index in 0..phnum {
-        let base = table_start + index * PROGRAM_HEADER_SIZE;
-        let kind = u32_at(file, base)?;
-        let flags = u32_at(file, base + 4)?;
-        let offset = u64_at(file, base + 8)?;
-        let vaddr = u64_at(file, base + 16)?;
-        let file_size = u64_at(file, base + 32)?;
-        let mem_size = u64_at(file, base + 40)?;
+    for header in headers {
+        let kind = u32_at(header, 0)?;
+        let flags = u32_at(header, 4)?;
+        let offset = u64_at(header, 8)?;
+        let vaddr = u64_at(header, 16)?;
+        let file_size = u64_at(header, 32)?;
+        let mem_size = u64_at(header, 40)?;
         match kind {
-            PT_INTERP | PT_DYNAMIC => return Err(Errno::ENOEXEC),
-            PT_PHDR => phdr_vaddr = Some(vaddr),
+            PT_INTERP => {
+                if interpreter || path.is_some() || !(2..=4096).contains(&file_size) {
+                    return Err(Errno::ENOEXEC);
+                }
+                let bytes = file
+                    .get(offset as usize..)
+                    .and_then(|s| s.get(..file_size as usize))
+                    .ok_or(Errno::ENOEXEC)?;
+                let name = core::ffi::CStr::from_bytes_with_nul(bytes)
+                    .ok()
+                    .and_then(|s| s.to_str().ok())
+                    .ok_or(Errno::ENOEXEC)?;
+                if !name.starts_with('/') {
+                    return Err(Errno::ENOEXEC);
+                }
+                path = Some(name);
+            }
+            PT_DYNAMIC => {
+                if dynamic.is_some()
+                    || file_size < 16
+                    || file_size % 16 != 0
+                    || file_size > mem_size
+                {
+                    return Err(Errno::ENOEXEC);
+                }
+                dynamic = Some((relocate(vaddr)?, offset, file_size));
+            }
+            PT_PHDR => phdr_vaddr = Some(relocate(vaddr)?),
             PT_LOAD => {}
             _ => continue,
         }
         if kind != PT_LOAD || mem_size == 0 {
             continue;
         }
+        let align = u64_at(header, 48)?;
+        if align > 1
+            && (!align.is_power_of_two() || vaddr % align != offset % align || bias % align != 0)
+        {
+            return Err(Errno::ENOEXEC);
+        }
+        let vaddr = relocate(vaddr)?;
         let flags = SegmentFlags {
             read: flags & PF_R != 0,
             write: flags & PF_W != 0,
@@ -177,18 +199,60 @@ pub fn plan(file: &[u8], user_top: u64) -> Result<LoadPlan, Errno> {
                 .iter()
                 .find(|segment| {
                     segment.file_offset <= phoff
-                        && phoff + (phnum * PROGRAM_HEADER_SIZE) as u64
+                        && phoff + (phnum * saeos_elf::PHENT) as u64
                             <= segment.file_offset + segment.file_size
                 })
                 .map(|segment| segment.vaddr + (phoff - segment.file_offset))
         })
         .unwrap_or(0);
-    Ok(LoadPlan {
-        entry,
-        phdr_vaddr,
-        phnum: phnum as u64,
-        segments,
-    })
+    if (bias != 0 || path.is_some()) && dynamic.is_none() {
+        return Err(Errno::ENOEXEC);
+    }
+    if let Some((address, offset, size)) = dynamic {
+        let covers = |addr: u64, off: u64, len: u64| {
+            segments.iter().any(|seg| {
+                seg.flags.read
+                    && off >= seg.file_offset
+                    && off
+                        .checked_add(len)
+                        .is_some_and(|end| end <= seg.file_offset + seg.file_size)
+                    && seg.vaddr + (off - seg.file_offset) == addr
+            })
+        };
+        if !phdr_vaddr.is_multiple_of(8)
+            || !covers(address, offset, size)
+            || !covers(phdr_vaddr, phoff, (phnum * saeos_elf::PHENT) as u64)
+        {
+            return Err(Errno::ENOEXEC);
+        }
+        if !interpreter && path.is_none() {
+            // A standalone static PIE (including ldd) must self-relocate.
+            let tags = file[offset as usize..(offset + size) as usize]
+                .as_chunks::<16>()
+                .0;
+            let mut pie = false;
+            for tag in tags {
+                match u64_at(tag, 0)? {
+                    0 => break,
+                    1 => return Err(Errno::ENOEXEC),
+                    0x6ffffffb => pie = u64_at(tag, 8)? & 0x08000000 != 0,
+                    _ => {}
+                }
+            }
+            if !pie || bias == 0 {
+                return Err(Errno::ENOEXEC);
+            }
+        }
+    }
+    Ok((
+        LoadPlan {
+            entry,
+            phdr_vaddr,
+            phnum: phnum as u64,
+            segments,
+        },
+        path,
+    ))
 }
 
 impl LoadPlan {

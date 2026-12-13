@@ -11,7 +11,41 @@ builds the kernel at optimization level 2 with debug information, debug
 assertions and overflow checks. Set `DEV_KERNEL_PROFILE=dev` to single-step
 an unoptimized kernel or `DEV_KERNEL_PROFILE=release` for a release build.
 
-From the guest shell:
+## Dynamic C programs
+
+Guest `cc` builds PIE executables using `/lib/ld-saeos-x86_64.so.1` and
+`/lib/libc.so.1`. Use `cc -static` for a self-contained executable, including
+when compiling separate objects for a static link. Boot programs remain static.
+The host's `make dynamic-sdk` installs both modes into `target/saeos-sdk`.
+Its `saeos-cc` defaults to static and accepts `-pie` and `-shared`.
+
+For a guest application that calls functions from a library in its directory,
+run these commands from Bash with your own C sources.
+
+```sh
+cc -fPIC -shared physics.c -o libphysics.so
+cc main.c -L. -lphysics -Wl,-rpath,'$ORIGIN' -o demo
+ldd ./demo
+./demo
+```
+
+The loader follows paths containing a slash directly. For bare names it checks
+already loaded SONAMEs, `LD_LIBRARY_PATH`, the referencing object's RUNPATH,
+`/lib`, then `/usr/lib`. Secure execution ignores environment paths and
+RUNPATH. `ldd FILE` lists resolved dependencies without running constructors.
+Startup failures print a diagnostic on stderr and exit with status 127.
+Use `dlerror()` from `<dlfcn.h>` to retrieve a runtime loading error.
+
+The x86-64 loader uses SysV or GNU hashes and eagerly resolves RELA imports,
+including requests for `RTLD_LAZY`. Build plugins with `-fPIC` to use dynamic
+TLS. Initial-exec TLS needs startup allocation. Synchronize all callers before
+closing the final handle. A library stays resident while another live object
+depends on it or a registered destructor needs it. IFUNC, versioned symbols,
+packed relocations, TLSDESC and text relocations are unsupported.
+
+## Lua
+
+For a static Lua build in the guest, run the following commands.
 
 ```sh
 cd /home/sae
@@ -19,15 +53,23 @@ curl https://www.lua.org/ftp/lua-5.4.9.tar.gz > lua-5.4.9.tar.gz
 sha256sum -c /usr/share/saeos-dev/lua.sha256
 tar -xzf lua-5.4.9.tar.gz
 cd lua-5.4.9/src
-make generic CC=cc AR="ar rcu" RANLIB=ranlib MYCFLAGS="-DLUA_USE_POSIX"
+make generic CC="cc -static" AR="ar rcu" RANLIB=ranlib MYCFLAGS="-DLUA_USE_POSIX"
 ./lua -e 'print("Hello from Lua built inside SaeOS")'
 ```
 
 Check the result of each command before continuing. The compiler uses the
 installed SaeOS SDK and produces static x86-64 executables. The guest builds
 `lua`, `luac`, and `liblua.a` in the source tree. The standard libraries use
-the C locale and UTC. Shared C modules and Readline are outside this port.
+the C locale and UTC.
 The guest's source tree and build output live in RAM and disappear on reboot.
+
+On the host, `make native-dynamic-lua-test` boots BIOS and UEFI guests. Each
+guest retrieves the pinned archive from the local HTTPS fixture and builds
+`liblua.so.5.4`, `lua`, `luac`, `game.so` and `libphysics.so`. The test uses
+Lua's `require` to load the plugin and verifies a replacement library in a new
+process. The guest recipe is in `userspace/c-sdk/dynamic-lua.h`.
+`make dynamic-test` also runs the host ELF tests, static SDK tests, dynamic
+runtime checks, and 10,000 launch and plugin reload cycles.
 
 Lua 5.4.9 is distributed under the [Lua license](https://www.lua.org/license.html).
 The checked-in checksum is from the [Lua release archive](https://www.lua.org/ftp/).

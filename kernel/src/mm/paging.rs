@@ -23,7 +23,7 @@ pub const PHYS_MASK_1G: u64 = 0x000f_ffff_c000_0000;
 const PAT: u64 = 1 << 12;
 const PAT_4K: u64 = 1 << 7;
 const LEAF_ATTRIBUTES: u64 = PRESENT | WRITABLE | USER | PWT | PCD | NO_EXECUTE;
-const ADDRESS_MASK: u64 = PHYS_MASK_4K;
+pub(super) const ADDRESS_MASK: u64 = PHYS_MASK_4K;
 
 /// TLB invalidation hooks used by address-space mutation. Inactive roots use
 /// the no-op path; the scheduler can later install shootdown behavior here.
@@ -288,7 +288,7 @@ struct AddressSpaceState {
 /// shared, while all lower-half entries belong exclusively to this root.
 pub struct AddressSpace {
     root: PhysFrame,
-    image: Option<Arc<Image>>,
+    images: Vec<Option<Arc<Image>>>,
     /// Bitmask of logical CPUs currently running with this root loaded in CR3.
     /// Attached lazily by `address_space::register_owned_with_map` so early-boot
     /// `AddressSpace::new()` needs no heap allocation.
@@ -345,7 +345,7 @@ impl AddressSpace {
         }
         Ok(Self {
             root,
-            image: None,
+            images: Vec::new(),
             active_cpus: None,
             state: IrqSpinMutex::new(AddressSpaceState {
                 owned: Vec::new(),
@@ -358,12 +358,35 @@ impl AddressSpace {
         self.root
     }
 
-    pub fn set_image(&mut self, image: Arc<Image>) {
-        self.image = Some(image);
+    pub(super) fn image(&self, index: usize) -> Option<Arc<Image>> {
+        self.images.get(index)?.clone()
     }
 
-    pub(super) fn image(&self) -> Option<Arc<Image>> {
-        self.image.clone()
+    pub(crate) fn vacant_image(&mut self) -> usize {
+        if let Some(i) = self.images.iter().position(Option::is_none) {
+            return i;
+        }
+        self.images.push(None);
+        self.images.len() - 1
+    }
+
+    pub(crate) fn bind_image(&mut self, index: usize, image: Arc<Image>) {
+        self.images
+            .resize_with(self.images.len().max(index + 1), || None);
+        self.images[index] = Some(image);
+    }
+
+    pub(super) fn prune_images(&mut self, map: &super::vma::MemoryMap) {
+        for (index, image) in self.images.iter_mut().enumerate() {
+            if image.is_some()
+                && !map
+                    .regions()
+                    .iter()
+                    .any(|r| r.kind == super::vma::RegionKind::Image(index))
+            {
+                *image = None;
+            }
+        }
     }
 
     /// Attach and return the shared active-CPU bitmask for this address space
@@ -738,7 +761,7 @@ impl AddressSpace {
     /// them from the child's VMA map.
     pub fn fork_cow(&self) -> Result<(AddressSpace, Vec<u64>), AddressSpaceError> {
         let mut child = AddressSpace::new()?;
-        child.image = self.image();
+        child.images = self.images.clone();
         let state = self.state.lock();
         let mut child_state = child.state.lock();
         let mut skipped_dontfork = Vec::new();

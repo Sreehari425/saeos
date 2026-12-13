@@ -67,6 +67,8 @@ where
     let value = func();
     #[cfg(feature = "c-runtime")]
     crate::c_pthread::cleanup();
+    #[cfg(feature = "shared-libc")]
+    crate::dynamic::cleanup();
     unsafe {
         *(*state).result.get() = Some(value);
     }
@@ -291,6 +293,8 @@ pub(crate) fn spawn_c(
 #[cfg(feature = "c-runtime")]
 pub(crate) fn exit_c(value: usize) -> ! {
     crate::c_pthread::cleanup();
+    #[cfg(feature = "shared-libc")]
+    crate::dynamic::cleanup();
     if let Some((state, publish)) = unsafe { C_EXIT } {
         unsafe { publish(state, value) }
     }

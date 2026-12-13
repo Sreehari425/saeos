@@ -112,7 +112,11 @@ pub fn exit(code: i32) -> ! {
     #[cfg(feature = "c-runtime")]
     {
         crate::c_pthread::cleanup();
+        #[cfg(feature = "shared-libc")]
+        crate::dynamic::cleanup();
         crate::c_std::run_exit_handlers();
+        #[cfg(feature = "shared-libc")]
+        (crate::dynamic::api().fini)();
         unsafe { crate::c_stdio::fflush(core::ptr::null_mut()) };
     }
     crate::io::flush();
