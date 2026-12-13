@@ -8,10 +8,36 @@ use crate::sync::RawMutex;
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::UnsafeCell;
 
+// Private auditor heaps do not share the application's brk. Maintain an
+// intrusive list under the allocator lock to undo even a rejected la_version.
+#[cfg(feature = "shared-libc")]
+#[repr(C)]
+struct Region {
+    prev: *mut Region,
+    next: *mut Region,
+    size: usize,
+}
+#[cfg(feature = "shared-libc")]
+static mut REGIONS: *mut Region = core::ptr::null_mut();
+#[cfg(feature = "shared-libc")]
+pub(crate) unsafe fn release_private() {
+    // Only called after the last access to this isolated libc instance.
+    unsafe {
+        while !REGIONS.is_null() {
+            let p = REGIONS;
+            REGIONS = (*p).next;
+            raw::munmap(p as u64, (*p).size as u64);
+        }
+    }
+}
 pub struct SyscallSource;
 
 impl Source for SyscallSource {
     fn grow(&mut self, bytes: usize) -> Option<*mut u8> {
+        #[cfg(feature = "shared-libc")]
+        if crate::dynamic::PRIVATE.load(core::sync::atomic::Ordering::Acquire) {
+            return self.map(bytes);
+        }
         // Ask each time: the program may move the break itself. Growth that
         // is not contiguous with the last is fine (the heap starts afresh).
         let start = raw::brk(0);
@@ -24,11 +50,48 @@ impl Source for SyscallSource {
     }
 
     fn map(&mut self, bytes: usize) -> Option<*mut u8> {
+        #[cfg(feature = "shared-libc")]
+        if crate::dynamic::PRIVATE.load(core::sync::atomic::Ordering::Acquire) {
+            let size = bytes.checked_add(4096)?;
+            let a = raw::mmap_anonymous(0, size as u64, raw::PROT_READ | raw::PROT_WRITE, 0);
+            if a <= 0 {
+                return None;
+            }
+            let r = a as *mut Region;
+            unsafe {
+                r.write(Region {
+                    prev: core::ptr::null_mut(),
+                    next: REGIONS,
+                    size,
+                });
+                if !REGIONS.is_null() {
+                    (*REGIONS).prev = r
+                }
+                REGIONS = r;
+                return Some((r as *mut u8).add(4096));
+            }
+        }
         let address = raw::mmap_anonymous(0, bytes as u64, raw::PROT_READ | raw::PROT_WRITE, 0);
         (address > 0).then_some(address as *mut u8)
     }
 
     fn unmap(&mut self, address: *mut u8, bytes: usize) {
+        #[cfg(feature = "shared-libc")]
+        if crate::dynamic::PRIVATE.load(core::sync::atomic::Ordering::Acquire) {
+            unsafe {
+                let r = address.sub(4096).cast::<Region>();
+                if (*r).prev.is_null() {
+                    REGIONS = (*r).next
+                } else {
+                    (*(*r).prev).next = (*r).next
+                }
+                if !(*r).next.is_null() {
+                    (*(*r).next).prev = (*r).prev
+                }
+                raw::munmap(r as u64, (*r).size as u64);
+            }
+            return;
+        }
         raw::munmap(address as u64, bytes as u64);
     }
 }

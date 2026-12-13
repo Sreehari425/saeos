@@ -18,7 +18,7 @@ struct Dtv {
     blocks: Vec<Block>,
 }
 
-extern "C" fn current() -> usize {
+pub extern "C" fn current() -> usize {
     let tp;
     unsafe { asm!("mov {}, fs:[0]",out(reg)tp,options(nostack,readonly)) }
     tp
@@ -38,7 +38,16 @@ pub extern "C" fn allocate(mapping: *mut u64) -> usize {
             *mapping = base as u64;
             *mapping.add(1) = size as u64
         }
-        for obj in &state.objects {
+        populate(&state.objects, tp);
+        for auditor in &state.audit.modules {
+            populate(&auditor.state().objects, tp);
+        }
+    }
+    tp
+}
+pub unsafe fn populate(objects: &[object::Object], tp: usize) {
+    unsafe {
+        for obj in objects {
             if obj.tls_offset != 0 {
                 let h = obj.tls().unwrap();
                 ptr::copy_nonoverlapping(
@@ -49,7 +58,24 @@ pub extern "C" fn allocate(mapping: *mut u64) -> usize {
             }
         }
     }
-    tp
+}
+pub fn peek(o: &object::Object) -> usize {
+    if o.tls().is_none() {
+        return 0;
+    }
+    let tp = current();
+    if o.tls_offset != 0 {
+        return tp - o.tls_offset;
+    }
+    let p = unsafe { *((tp + 8) as *const *const Dtv) };
+    if p.is_null() {
+        return 0;
+    }
+    unsafe { &*p }
+        .blocks
+        .iter()
+        .find(|b| b.module == o.id)
+        .map_or(0, |b| b.data)
 }
 pub extern "C" fn release(tp: usize) {
     let dtv = unsafe { ptr::replace((tp + 8) as *mut *mut Dtv, ptr::null_mut()) };

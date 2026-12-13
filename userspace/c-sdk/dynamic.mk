@@ -32,10 +32,25 @@ target/v12/.built: scripts/ldso-history.sh
 VER_TEST = $(C_SDK)/tests
 VER_PROVIDER = -shared -fPIC $(C_SDK_SRC)/versions.c -Wl,--version-script=$(C_SDK_SRC)/versions.map,-soname,libversions.so
 VER_CLIENT = $(C_SDK_SRC)/version-client.c -L$(VER_TEST) -lversions -Wl,-z,lazy,-rpath,/test
-dynamic-image: dynamic-sdk target/v12/.built
+target/v13/.built: scripts/ldso-history.sh
+	bash $< v13
+	touch $@
+
+AUDIT_TESTS = ldso-introspection-test ldso-link-map-test ldso-debugger-test ldso-audit-test ldso-audit-binding-test ldso-audit-isolation-test
+.PHONY: $(AUDIT_TESTS) ldso-gdb-test
+$(AUDIT_TESTS): ldso-test
+
+ldso-gdb-test: dynamic-image
+	python3 scripts/ldso-gdb.py target/$(BIOS_TARGET)/debug/$(KERNEL) $(VER_TEST)
+
+dynamic-image: dynamic-sdk target/v12/.built target/v13/.built
 	mkdir -p $(VER_TEST)
 	$(DYN_CC) $(VER_PROVIDER) -Wl,--hash-style=gnu -o $(VER_TEST)/libversions.so
 	$(DYN_CC) $(VER_PROVIDER) -Wl,--hash-style=sysv -o $(VER_TEST)/sysv.so
+	$(DYN_CC) -pie -Wl,--no-pie -g $(C_SDK_SRC)/inspect-test.c -o $(VER_TEST)/inspect
+	$(DYN_CC) -shared -fPIC $(C_SDK_SRC)/audit-helper.c -o $(VER_TEST)/libhelper.so
+	for mode in LOG REDIRECT BAD INVALID SECOND; do $(DYN_CC) -shared -fPIC -D$$mode $(C_SDK_SRC)/auditor.c -L$(VER_TEST) -lhelper -Wl,-rpath,/test -o $(VER_TEST)/$$mode.so || exit; done
+	$(DYN_CC) -pie -Wl,-z,lazy,-rpath,/test $(C_SDK_SRC)/audit-client.c -L$(VER_TEST) -lversions -o $(VER_TEST)/audit-client
 	$(DYN_CC) -shared -fPIC $(VER_CLIENT) -o $(VER_TEST)/ver-client.so
 	$(DYN_CC) -pie -fno-pic -DEXEC $(VER_CLIENT) -Wl,--no-pie -o $(VER_TEST)/copy
 	$(DYN_CC) -shared -fPIC -O2 -DUNRELATED $(C_SDK_SRC)/plugin.c -o $(C_SDK)/tests/plugin.so
@@ -59,9 +74,9 @@ dynamic-image: dynamic-sdk target/v12/.built
 	cargo build -p $(KERNEL) --target $(BIOS_TARGET) --features $(BIOS_TEST_FEATURES),rtc,user-test
 
 ldso-test: dynamic-image
-	INITRAMFS=$(C_SDK)/tests/dynamic.cpio CMDLINE='init=/test/dynamic' QEMU_TEST_EXPECT="$$(printf 'versions: checking TEST_2\nnumber@TEST_1 mode=lazy\nversioning and mixed ABI PASS\nlazy binding and statistics PASS\ndynamic fini PASS\npreload chain PASS\npreload fini PASS\none.so => /test/one.so\nwarning: cannot open preload')" ./scripts/run-qemu-test.sh $(BIOS_TEST_IMAGE) -m 1G -smp 2
+	INITRAMFS=$(C_SDK)/tests/dynamic.cpio CMDLINE='init=/test/dynamic' QEMU_TEST_EXPECT="$$(printf 'loader introspection PASS\naudit lifecycle PASS\naudit client PASS\nversions: checking TEST_2\nnumber@TEST_1 mode=lazy\nversioning and mixed ABI PASS\nlazy binding and statistics PASS\ndynamic fini PASS\npreload chain PASS\npreload fini PASS\none.so => /test/one.so\nwarning: cannot open preload')" ./scripts/run-qemu-test.sh $(BIOS_TEST_IMAGE) -m 1G -smp 2
 	cargo build -p $(KERNEL) --target $(UEFI_TARGET) --features $(UEFI_TEST_FEATURES),rtc,user-test
-	INITRAMFS=$(C_SDK)/tests/dynamic.cpio CMDLINE='init=/test/dynamic' QEMU_TEST_EXPECT="$$(printf 'versions: checking TEST_2\nnumber@TEST_1 mode=lazy\nversioning and mixed ABI PASS\nlazy binding and statistics PASS\ndynamic fini PASS\npreload chain PASS\npreload fini PASS\none.so => /test/one.so\nwarning: cannot open preload')" ./scripts/run-qemu-test.sh $(UEFI_TEST_IMAGE) -m 1G -smp 2
+	INITRAMFS=$(C_SDK)/tests/dynamic.cpio CMDLINE='init=/test/dynamic' QEMU_TEST_EXPECT="$$(printf 'loader introspection PASS\naudit lifecycle PASS\naudit client PASS\nversions: checking TEST_2\nnumber@TEST_1 mode=lazy\nversioning and mixed ABI PASS\nlazy binding and statistics PASS\ndynamic fini PASS\npreload chain PASS\npreload fini PASS\none.so => /test/one.so\nwarning: cannot open preload')" ./scripts/run-qemu-test.sh $(UEFI_TEST_IMAGE) -m 1G -smp 2
 
 ldso-kernel-test dlopen-test ldso-tls-test ldso-preload-test rtld-next-test ldso-lazy-test ldso-debug-test ldso-binding-test: ldso-test
 

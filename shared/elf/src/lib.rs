@@ -28,7 +28,8 @@ pub fn headers(bytes: &[u8]) -> Option<&[[u8; PHENT]]> {
 }
 
 pub const RUNTIME_V2: usize = 2;
-pub const RUNTIME_VERSION: usize = 3;
+pub const RUNTIME_V3: usize = 3;
+pub const RUNTIME_VERSION: usize = 4;
 
 /// Private interface passed by the interpreter to Scrt1 in rdx.
 #[repr(C)]
@@ -97,3 +98,5 @@ pub struct RuntimeV3 {
 }
 
 pub mod version;
+
+pub mod link;

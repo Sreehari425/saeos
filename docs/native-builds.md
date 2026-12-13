@@ -113,7 +113,8 @@ categories produce a warning.
 | `symbols` | Symbol lookup candidates |
 | `bindings` | Caller, provider, symbol and binding mode |
 | `versions` | Required versions, selected versions and providers |
-| `statistics` | Startup and normal-exit summaries |
+| `audit` | Auditor startup, searches, object events, function bindings and redirects |
+| `statistics` | Startup and normal-exit summaries, audit timing and inspection counters |
 | `all` | All diagnostics |
 
 `plt` counts eager plus initially deferred slots. `published` counts first-call
@@ -194,9 +195,11 @@ definitions without invoking the target.
 ### Upgrading libc.so.1
 
 Upgrade the interpreter and its copies at `/lib/ld.so` and `/bin/ldd` first.
-The v1.3 loader supports the original v1.2 libc through private runtime ABI 2.
-Then install the versioned `/lib/libc.so.1` and matching SDK. The new libc
-advertises private ABI 3 through the `SAEOS_RUNTIME_3` capability node.
+The v1.4 loader supports v1.2 and v1.3 libc through private ABIs 2 and 3.
+Then install the versioned `/lib/libc.so.1` and matching SDK. The v1.4 libc
+advertises `SAEOS_RUNTIME_4` and retains `SAEOS_RUNTIME_3` for older clients.
+A v1.3 loader can still start legacy applications with the new libc.
+Introspection and auditors using private libc require the ABI 4 pair.
 The public SONAME remains unchanged.
 
 For an unchanged v1.2 loader, install the host SDK artifact
@@ -207,9 +210,9 @@ imports only after both loader and libc are upgraded.
 
 The source manifests `userspace/c-sdk/SAEOS_1.0` and `SAEOS_1.1` assign
 the 464 existing exports and the new `dlvsym` respectively. Preserve existing
-assignments. Add a new manifest and extend `scripts/libc-abi.py` for the next
+assignments and the four introspection exports in `SAEOS_1.2`. Add a new manifest and extend `scripts/libc-abi.py` for the next
 ABI node. The build checks generated headers and both shared export tables.
-Run `make libc-abi-test` with Git revision `e75f9a4` available locally.
+Run `make libc-abi-test` with Git revisions `e75f9a4` and `30de6e1` available locally.
 The test extracts the historical sources under `target/ldso-history` and
 runs an unchanged executable built with that release's SDK.
 
@@ -306,9 +309,153 @@ The wrapper exports only `simulate@PHYSICS_2.0` and calls that same version
 through `dlvsym(RTLD_NEXT, ...)`. Its retained dependency keeps the provider
 in startup scope. The downgrade affects just one process.
 
-### Comparing loader releases
+### Inspecting a running program
 
-Run `make ldso-perf-test` on an idle host. Each release runs three rounds
+DynaSae v1.4 adds four exports in `SAEOS_1.2`. Include `<link.h>` for
+the ELF records, audit callbacks and iterator. Include `<dlfcn.h>` for
+handle and address queries. These APIs require a dynamic executable.
+
+* `dl_iterate_phdr(callback, data)` visits the main program, interpreter
+  and loaded libraries. It pins the current snapshot through the last
+  callback. Returning a nonzero value ends iteration with that value.
+  Nested iteration and loading are supported. A new snapshot sees later
+  additions and removals. Check the size argument before reading extensions
+  such as `dlpi_adds`, `dlpi_subs` and the calling thread's TLS fields.
+* `dladdr(address, &info)` returns nonzero for a mapped image. The symbol
+  may be absent even on success. `dladdr1` adds a pointer to the symbol
+  record with `RTLD_DL_SYMENT` or the image with `RTLD_DL_LINKMAP`.
+* Pass an open handle to `dlinfo`. Use `RTLD_DI_LINKMAP`, `RTLD_DI_LMID`,
+  `RTLD_DI_ORIGIN` (provide a path-sized buffer), `RTLD_DI_TLS_MODID`,
+  `RTLD_DI_TLS_DATA` or `RTLD_DI_PHDR`. The last request returns the
+  header count. A TLS query can return null before the first TLS access.
+  On failure check `dlerror()`.
+
+Keep a handle open while using pointers into its image. Coordinate with
+other threads before calling `dlclose`. Treat link maps as read-only.
+Use the iterator to inspect a changing graph.
+
+### Auditing Lua
+
+After the bootstrap, run these commands from `lua-native`.
+
+```sh
+LD_AUDIT=./audit.so ./lua-lazy
+```
+
+```lua
+localLoader = require("loader")
+localLoader.modules()
+game = require("game")
+print(game.simulate(100), game.simulate(100))  -- 101 102
+localLoader.modules()
+print(localLoader.changes())
+sym = localLoader.symbol("./libphysics.so", "simulate")
+print(sym.library, localLoader.address(sym.address).symbol)
+print(#localLoader.headers("./game.so"), localLoader.tls("./libphysics.so").module)
+```
+
+The first lazy call binds the function. The second uses the published target.
+The inspector copies metadata into Lua tables. Addresses are valid only
+while the corresponding module remains loaded. Exit Lua before trying
+the other auditors.
+
+```sh
+run='print(require("game").simulate(100))'
+LD_AUDIT=./search.so ./lua -e "$run"                             # 200
+/lib/ld.so --audit ./redirect.so ./lua -e "$run"                 # 9001
+LD_AUDIT=./redirect.so:./audit.so:./counter.so ./lua-lazy -e "$run"
+LD_DEBUG=audit,statistics LD_AUDIT=./counter.so ./lua-lazy -e "$run"
+cd versions
+LD_AUDIT=./audit-v2.so ../lua-lazy -e 'print(require("game").simulate(100), require("game2").simulate(100))'  # 101 9001
+```
+
+The guest sources are in `/usr/share/saeos-dev/lua-audit.c` and
+`lua-inspect.c`. The version-selective auditor uses the defining map's
+version tables and the symbol index. It leaves the old implementation alone.
+
+### Writing an auditor
+
+Build a trusted shared object with `cc -fPIC -shared audit.c -o audit.so`.
+The loader calls `la_version` before auditor constructors. Return
+`LAV_CURRENT` (2) or the supported older revision 1. Other hooks are optional.
+
+| Hook | Purpose |
+| --- | --- |
+| `la_activity` | Observe add, delete and consistent phases |
+| `la_objsearch` | Return a candidate path, rewrite it or return null to reject it |
+| `la_objopen` | Set per-object cookies and request `LA_FLG_BINDFROM` and/or `LA_FLG_BINDTO` |
+| `la_preinit` | Observe the transition to the application with ABI 4 libc |
+| `la_symbind64` | Return the supplied absolute function address or an executable replacement |
+| `la_objclose` | Retire the cookie before unmapping |
+
+A binding needs both the referring object's FROM and the defining object's
+TO flags. Eager binding, first-use PLT resolution, `dlsym` and `dlvsym`
+share this path. `LA_SYMB_DLSYM` marks explicit lookups. Later auditors
+receive the preceding address and `LA_SYMB_ALTVALUE` after a redirect.
+Data and TLS symbols are excluded. There are no per-call PLT entry/exit
+callbacks. Use `LD_BIND_NOT=1` with lazy PLT calls to observe rebinding.
+
+Colon-separated `LD_AUDIT` entries run before repeated `--audit` lists.
+Duplicate files are skipped. Both loader names accept the option. It applies
+to that invocation only. Environment failures warn and skip the auditor.
+An invalid explicit request exits with status 127. Secure execution ignores
+audit requests. Listing and version inspection never execute auditors.
+
+Each accepted auditor and its eager dependencies live in a pinned private
+graph with separate lookup, libc heap and TLS state. Its symbols are absent
+from the application's search scope and debugger list. This isolates names
+within one address space. Only run trusted code. Use private lookups and
+read-only inspection inside hooks. Calls to `dlopen` and `dlclose` from
+auditors fail. Avoid starting threads or waiting for other threads inside
+callbacks. Audited startup TLS has a combined 16 MiB limit.
+
+### Debugging and measuring the loader
+
+The main executable's `DT_DEBUG` points to a version 1 `struct r_debug`.
+Break on its `r_brk` address. At `RT_ADD` or `RT_DELETE` the old list is
+still available. At `RT_CONSISTENT` follow `r_map` and `l_next` to read the
+updated images. Run `make ldso-gdb-test` with Python-enabled GDB and QEMU
+to observe a real guest plugin load and unload over a temporary Unix socket.
+The test reads the guest records directly. The BIOS and UEFI guest checks
+also run under `make ldso-audit-test` and `make ldso-introspection-test`.
+
+On an idle host, run `make ldso-perf-test` to compare v1.3 (30de6e1)
+with v1.4 with auditing disabled. On each firmware and binding mode,
+the five-workload geometric mean may increase by at most 5% and each
+individual median by at most 10%. The report in
+`target/ldso-v1.4-benchmark.csv` uses three rounds of alternating samples.
+Run `make ldso-audit-bench` for a separate comparison of disabled, no-op,
+counting, two-auditor and redirect modes. The reports in
+`target/ldso-v1.4-audit.csv` and `target/ldso-v1.4-micro.csv` include
+separate diagnostic launches and per-operation timings for address queries,
+iteration, handle lookup, cached and uncached PLT calls and plugin churn.
+The microbenchmark checks live loader allocations after warming the cache.
+
+#### v1.4 acceptance measurements
+
+With auditing disabled, the geometric mean of elapsed times relative to
+v1.3 fell by 6.27% (lazy) and 8.59% (eager) on BIOS, and by 3.12% (lazy)
+and 2.28% (eager) on UEFI. The largest individual increase was 3.1% for
+the BIOS lazy repeat workload. These are KVM measurements on one host.
+
+The separate audit run measured these medians in milliseconds for launching
+lazy Lua, importing the plugin, simulating once and exiting.
+
+| Firmware | Disabled | No-op | Counting | No-op + counting | Redirect |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| BIOS | 26.06 | 81.00 | 87.28 | 97.89 | 86.14 |
+| UEFI | 22.15 | 67.32 | 72.66 | 84.46 | 73.92 |
+
+Even a no-op auditor starts a private graph. For short-lived commands this
+can dominate total elapsed time. Redirection also changes the function's
+work. All 20 microbenchmark configurations finished with the same live
+loader allocation count they had after warm-up. See the host repository's
+`docs/ldso-v1.4-benchmark.csv`, `docs/ldso-v1.4-audit.csv` and
+`docs/ldso-v1.4-micro.csv` for the timings and diagnostic counters.
+
+### Reproducing the v1.3 comparison
+
+Run `make ldso-perf-v12-test` on an idle host. Each release runs three rounds
 of the five workloads per firmware. The test uses the v1.2 loader, libc and
 bootstrap from Git for the baseline. Both releases use the same kernel,
 toolchain, benchmark driver and acceleration mode. Each round uses the

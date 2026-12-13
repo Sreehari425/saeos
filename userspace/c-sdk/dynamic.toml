@@ -166,3 +166,58 @@ mode = 0o755
 source = "../../target/saeos-sdk/tests/weak.so"
 target = "/test/weak.so"
 mode = 0o755
+
+[[file]]
+source = "../../target/saeos-sdk/tests/inspect"
+target = "/test/inspect"
+mode = 0o755
+
+[[file]]
+source = "../../target/saeos-sdk/tests/libhelper.so"
+target = "/test/libhelper.so"
+mode = 0o755
+
+[[file]]
+source = "../../target/saeos-sdk/tests/LOG.so"
+target = "/test/LOG.so"
+mode = 0o755
+
+[[file]]
+source = "../../target/saeos-sdk/tests/REDIRECT.so"
+target = "/test/REDIRECT.so"
+mode = 0o755
+
+[[file]]
+source = "../../target/saeos-sdk/tests/INVALID.so"
+target = "/test/INVALID.so"
+mode = 0o755
+
+[[file]]
+source = "../../target/saeos-sdk/tests/BAD.so"
+target = "/test/BAD.so"
+mode = 0o755
+
+[[file]]
+source = "../../target/saeos-sdk/tests/SECOND.so"
+target = "/test/SECOND.so"
+mode = 0o755
+
+[[file]]
+source = "../../target/saeos-sdk/tests/audit-client"
+target = "/test/audit-client"
+mode = 0o755
+
+[[file]]
+source = "../../target/v13/legacy"
+target = "/v13/legacy"
+mode = 0o755
+
+[[file]]
+source = "../../target/v13/libc.so.1"
+target = "/v13/libc.so.1"
+mode = 0o755
+
+[[file]]
+source = "../../target/v13/ld-saeos-x86_64.so.1"
+target = "/v13/ld-saeos-x86_64.so.1"
+mode = 0o755

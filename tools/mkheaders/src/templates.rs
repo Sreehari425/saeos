@@ -53,11 +53,23 @@ static inline char *catgets(nl_catd cat, int set, int msg, const char *dflt) { (
 static inline int catclose(nl_catd cat) { (void)cat; return -1; }",
             post_macros: "",
         },
+        "elf.h"=>HeaderTemplate{guard:Some("_SAEOS_ELF_H"),includes:&["<stdint.h>"],pre_decls:include_str!("elf.h"),mid_macros:"",post_macros:""},
+        "link.h"=>HeaderTemplate{guard:Some("_SAEOS_LINK_H"),includes:&["<stddef.h>","<elf.h>","<dlfcn.h>"],pre_decls:include_str!("link.h"),mid_macros:"",post_macros:""},
         "dlfcn.h" => HeaderTemplate {
             guard: Some("_SAEOS_DLFCN_H"),
             includes: &[],
             pre_decls: "typedef struct { const char *dli_fname; void *dli_fbase; const char *dli_sname; void *dli_saddr; } Dl_info;\n#define RTLD_LAZY 1\n#define RTLD_NOW 2\n#define RTLD_GLOBAL 0x100\n#define RTLD_LOCAL 0",
             mid_macros: "\
+typedef long Lmid_t;
+#define LM_ID_BASE 0
+#define RTLD_DL_SYMENT 1
+#define RTLD_DL_LINKMAP 2
+#define RTLD_DI_LMID 1
+#define RTLD_DI_LINKMAP 2
+#define RTLD_DI_ORIGIN 6
+#define RTLD_DI_TLS_MODID 9
+#define RTLD_DI_TLS_DATA 10
+#define RTLD_DI_PHDR 11
 #define RTLD_DEFAULT ((void *)0)
 #define RTLD_NEXT ((void *)-1)
 #ifdef __SAEOS_DYNAMIC__
@@ -66,14 +78,19 @@ void *dlsym(void *, const char *);
 void *dlvsym(void *, const char *, const char *);
 int dlclose(void *);
 char *dlerror(void);
+int dladdr(const void *, Dl_info *);
+int dladdr1(const void *, Dl_info *, void **, int);
+int dlinfo(void *, int, void *);
 #else
 static inline void *dlopen(const char *path, int flags) { (void)path; (void)flags; return (void *)0; }\n\
 static inline void *dlvsym(void *h, const char *s, const char *v) { (void)h; (void)s; (void)v; return (void *)0; }
 static inline void *dlsym(void *handle, const char *name) { (void)handle; (void)name; return (void *)0; }\n\
 static inline int dlclose(void *handle) { (void)handle; return -1; }\n\
 static inline char *dlerror(void) { return (char *)\"dynamic loading is not supported\"; }\n\
-#endif
-static inline int dladdr(const void *addr, Dl_info *info) { (void)addr; (void)info; return 0; }",
+static inline int dlinfo(void *h,int r,void *p) { (void)h; (void)r; (void)p; return -1; }
+static inline int dladdr1(const void *a,Dl_info *i,void **e,int f) { (void)a;(void)i;(void)e;(void)f;return 0; }
+static inline int dladdr(const void *addr, Dl_info *info) { (void)addr; (void)info; return 0; }
+#endif",
             post_macros: "",
         },
         "limits.h" => HeaderTemplate {

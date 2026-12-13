@@ -5,6 +5,7 @@ use core::{
     fmt::{self, Write},
 };
 
+pub const AUDIT: u8 = 128;
 pub const VERSIONS: u8 = 64;
 pub const LIBS: u8 = 1;
 pub const FILES: u8 = 2;
@@ -35,6 +36,8 @@ fn emit(args: fmt::Arguments) {
 pub struct Debug {
     mask: u8,
     warned: bool,
+    pub inspections: usize,
+    pub indexes: Cell<usize>,
     pub loaded: usize,
     pub unloaded: usize,
     pub ordinary: usize,
@@ -69,12 +72,13 @@ impl Debug {
                 "reloc" => RELOC,
                 "symbols" => SYMBOLS,
                 "bindings" => BINDINGS,
+                "audit" => AUDIT,
                 "versions" => VERSIONS,
                 "statistics" => STATISTICS,
                 "all" => u8::MAX,
                 "help" => {
                     emit(format_args!(
-                        "LD_DEBUG categories: libs files reloc symbols bindings statistics versions all help"
+                        "LD_DEBUG categories: libs files reloc symbols bindings statistics versions audit all help"
                     ));
                     exit(0)
                 }

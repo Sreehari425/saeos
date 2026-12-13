@@ -7,7 +7,8 @@ lib = Path(sys.argv[1])
 compat = lib.parent / "compat/v1.2"
 compat.mkdir(parents=True, exist_ok=True)
 nodes = {}
-for abi in ("SAEOS_1.0", "SAEOS_1.1"):
+abis = ("SAEOS_1.0", "SAEOS_1.1", "SAEOS_1.2")
+for abi in abis:
     names = (Path("userspace/c-sdk") / abi).read_text().splitlines()
     for name in names:
         if name in nodes:
@@ -15,7 +16,7 @@ for abi in ("SAEOS_1.0", "SAEOS_1.1"):
         nodes[name] = abi
 baseline = [k for k, v in nodes.items() if v == "SAEOS_1.0"]
 diff = nodes.keys() ^ set((lib / "exports").read_text().splitlines())
-if diff or len(baseline) != 464:
+if diff or len(baseline) != 464 or nodes.get("dlvsym") != "SAEOS_1.1":
     sys.exit(f"SDK export manifest mismatch {diff}")
 
 
@@ -26,10 +27,11 @@ def exports(names):
 if "--audit" not in sys.argv:
     body = "{ global:\n" + exports(baseline) + "local: *; };\n"
     (lib / "compat.map").write_text(body)
-    (lib / "libc.map").write_text(
-        "SAEOS_1.0 " + body + "SAEOS_1.1 { global:\n"
-        + exports(k for k in nodes if k not in baseline)
-        + "} SAEOS_1.0;\nSAEOS_RUNTIME_3 {};\n")
+    script = "SAEOS_1.0 " + body
+    for parent, abi in zip(abis, abis[1:]):
+        script += abi + " { global:\n" + exports(k for k in nodes if nodes[k] == abi)
+        script += "} " + parent + ";\n"
+    (lib / "libc.map").write_text(script + "SAEOS_RUNTIME_3 {};\nSAEOS_RUNTIME_4 {};\n")
 else:
     for directory, expected in [(lib, {f"{k}@@{v}" for k, v in nodes.items()}),
                                 (compat, set(baseline))]:
@@ -39,7 +41,7 @@ else:
         if diff:
             sys.exit(f"{obj}: unexpected ABI difference {sorted(diff)}")
         versions = subprocess.check_output(["readelf", "-WV", obj], text=True)
-        if directory == lib and "SAEOS_RUNTIME_3" not in versions:
+        if directory == lib and not all(f"SAEOS_RUNTIME_{i}" in versions for i in (3, 4)):
             sys.exit("missing ABI capability")
         if directory == compat and "No version information" not in versions:
             sys.exit("compatibility libc must be unversioned")

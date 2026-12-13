@@ -95,6 +95,7 @@ impl<'a> Query<'a> {
     }
 }
 pub struct Object {
+    pub public: inspect::Public,
     pub meta: versions::Metadata,
     pub preload: bool,
     pub cached_scope: Vec<usize>,
@@ -103,7 +104,7 @@ pub struct Object {
     pub path: String,
     pub identity: (usize, usize),
     pub base: usize,
-    headers: Vec<Header>,
+    pub headers: Vec<Header>,
     _mapping: Option<Mapping>,
     tags: Vec<[usize; 2]>,
     pub deps: Vec<usize>,
@@ -146,6 +147,52 @@ fn parse_headers(bytes: &[u8]) -> Result<Vec<Header>> {
         .collect())
 }
 impl Object {
+    pub fn interpreter(base: usize) -> Result<Self> {
+        let headers =
+            parse_headers(unsafe { core::slice::from_raw_parts(base as *const u8, PAGE) })?;
+        Self::new(
+            0,
+            "/lib/ld-saeos-x86_64.so.1".into(),
+            (0, 0),
+            base,
+            headers,
+            None,
+        )
+    }
+    pub fn symbol_count(&self) -> usize {
+        self.meta.count
+    }
+    pub fn symbol_ptr(&self, i: usize) -> usize {
+        self.base + self.meta.symbols + i * size_of::<Symbol>()
+    }
+    pub fn map_start(&self) -> usize {
+        self.base
+            + self
+                .headers
+                .iter()
+                .filter(|h| h.kind == LOAD)
+                .map(|h| down(h.addr))
+                .min()
+                .unwrap_or(0)
+    }
+    pub fn install_debug(&self, value: usize) -> Result<()> {
+        if let Some(index) = self.tags.iter().position(|t| t[0] == 21) {
+            let addr = self.base
+                + self
+                    .headers
+                    .iter()
+                    .find(|h| h.kind == DYNAMIC)
+                    .ok_or(BAD)?
+                    .addr
+                + 16 * index
+                + 8;
+            if !self.contains(addr, 8, 2) {
+                return Err("DT_DEBUG outside writable data".into());
+            }
+            unsafe { ptr::write(addr as *mut usize, value) }
+        }
+        Ok(())
+    }
     pub fn main(info: &startinfo::StartInfo) -> Result<Self> {
         let ph = info.aux(3).ok_or(BAD)? as usize;
         let count = info.aux(5).ok_or(BAD)? as usize;
@@ -317,7 +364,13 @@ impl Object {
         headers: Vec<Header>,
         mapping: Option<Mapping>,
     ) -> Result<Self> {
+        let dynamic = headers
+            .iter()
+            .find(|h| h.kind == DYNAMIC)
+            .ok_or("missing PT_DYNAMIC")?;
+        let public = inspect::Public::new(&path, base, base.checked_add(dynamic.addr).ok_or(BAD)?)?;
         let mut obj = Self {
+            public,
             id,
             path,
             identity,
@@ -469,7 +522,7 @@ impl Object {
         q: &Query,
         relocation: bool,
         debug: &debug::Debug,
-    ) -> Result<Option<Symbol>> {
+    ) -> Result<Option<(usize, Symbol)>> {
         let h = &self.meta.hash;
         if h.gnu {
             let word = self.item::<usize>(h.bloom, ((q.gnu / 64) & (h.words - 1)) as usize)?;
@@ -520,7 +573,7 @@ impl Object {
                                 ),
                             );
                         }
-                        return Ok(Some(sym));
+                        return Ok(Some((index as usize, sym)));
                     }
                     debug.mismatches.set(debug.mismatches.get() + 1);
                 }

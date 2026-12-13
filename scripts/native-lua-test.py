@@ -61,7 +61,9 @@ def main():
                 )
         image = work / "native-test.cpio"
         dev = root / "target/dev-image.toml"
-        historical = os.environ.get("LDSO_HISTORICAL") == "1"
+        historical = os.environ.get("LDSO_HISTORICAL")
+        if historical not in (None, "v12", "v13"):
+            raise ValueError("invalid historical loader")
         if historical:
             # Keep the kernel, compiler, guest settings and benchmark driver identical.
             text = dev.read_text()
@@ -70,7 +72,7 @@ def main():
                 original = str(root / path)
                 if original not in text:
                     raise ValueError(f"missing dev image input {path}")
-                text = text.replace(original, str(root / "target/v12" / Path(path).name))
+                text = text.replace(original, str(root / "target" / historical / Path(path).name))
             dev = work / "historical.toml"
             dev.write_text(text)
         subprocess.run(
@@ -93,8 +95,10 @@ def main():
                                          "saeos native Lua bytecode: PASS"))
             if os.environ.get("DYNAMIC_LUA_TEST"):
                 env["QEMU_TEST_EXPECT"] += "\nsaeos Lua preload demos PASS\nsaeos Lua lazy binding PASS\nsaeos dynamic Lua plugins PASS"
-                if not historical:
+                if historical != "v12":
                     env["QEMU_TEST_EXPECT"] += "\nsaeos Lua ABI versions PASS"
+                if not historical:
+                    env["QEMU_TEST_EXPECT"] += "\nsaeos Lua auditing and introspection PASS"
             if os.environ.get("LDSO_BENCH"):
                 env["QEMU_TEST_EXPECT"] += "\nldso-bench PASS"
                 env["QEMU_TEST_TIMEOUT"] = "1800"

@@ -42,3 +42,12 @@ inspect(tests / "dynamic", False)
 inspect(tests / "lazy", True)
 inspect(tests / "client.so", True)
 print("SDK PLT and RELRO layout PASS")
+
+# The SDK must give the loader a writable DT_DEBUG slot before RELRO.
+for name in ("dynamic", "lazy", "inspect", "audit-client", "fixed"):
+    path = tests / name
+    dyn = subprocess.check_output(["readelf", "-Wd", path], text=True)
+    ph = subprocess.check_output(["readelf", "-Wl", path], text=True)
+    if "(DEBUG)" not in dyn or not any("W" in row for row in ph.splitlines()
+                                      if row.strip().startswith("DYNAMIC")):
+        sys.exit(f"{path}: missing writable DT_DEBUG")

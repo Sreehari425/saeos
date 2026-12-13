@@ -241,3 +241,55 @@ echo 'From lua-native run cd versions and then ../lua'
 echo 'Or run LD_PRELOAD=./versioned-wrapper.so LD_DEBUG=versions,bindings ../lua-lazy'
 echo 'print(require("game").simulate(100), require("game2").simulate(100))'
 )
+
+echo 'Building the loader inspector and audit modules'
+dev=/usr/share/saeos-dev
+cc -shared -fPIC -I"$src" "$dev/lua-inspect.c" -L. -llua -ldl '-Wl,-rpath,$ORIGIN' -o loader.so
+cat > audit-helper.c <<'C'
+int audit_helper(void) { return 73; }
+int simulate(int x) { (void)x; return -42; }
+C
+cc -shared -fPIC audit-helper.c -o libaudithelper.so
+auditor() {
+    cc -shared -O2 -fPIC "$dev/lua-audit.c" "$@" -ldl
+}
+auditor -DLOGGER -L. -laudithelper '-Wl,-rpath,$ORIGIN' -o audit.so
+auditor -DCOUNTER -o counter.so
+auditor -DCOUNTER -DQUIET -o count.so
+auditor -DREDIRECT -o redirect.so
+auditor -DSEARCH -o search.so
+auditor -DNOOP -o noop.so
+auditor -DVERSIONED -DREDIRECT -o versions/audit-v2.so
+echo 'int simulate(int x){return x*2;}' > double.c
+cc -shared -fPIC double.c -o double.so
+
+inspect='local l=require("loader")
+local before=l.changes()
+local g=require("game")
+assert(g.simulate(100)==101)
+assert(l.changes()>=before+2)
+local p=l.symbol("./libphysics.so","simulate")
+assert(p.symbol=="simulate" and l.address(p.address).library==p.library)
+assert(#l.headers("./game.so")>0 and l.tls("./libphysics.so").data~=0)
+for _,m in ipairs(l.list()) do assert(not m.name:find("audit")) end
+l.modules()
+assert(g.simulate(100)==102)'
+LD_AUDIT=./audit.so ./lua-lazy -e "$inspect" 2>audit.log || { cat audit.log >&2; exit 1; }
+/usr/libexec/saeos-bash/awk '/BIND .*game[.]so -> .*libphysics[.]so : simulate/{n++} END{exit n!=1}' audit.log
+LD_AUDIT=./counter.so check_physics 101 102 ./lua-lazy
+LD_AUDIT=./redirect.so check_physics 9001 9001 ./lua-lazy
+check_physics 9001 9001 /lib/ld.so --audit ./redirect.so ./lua
+LD_AUDIT=./search.so check_physics 200 200 ./lua
+LD_AUDIT=./audit.so:./counter.so:./redirect.so check_physics 9001 9001 ./lua-lazy
+LD_AUDIT=./redirect.so:./audit.so:./counter.so check_physics 9001 9001 ./lua-lazy 2>chain.log || { cat chain.log >&2; exit 1; }
+/usr/libexec/saeos-bash/awk '/simulate alternate/{a++} /simulations=1 alternate=1/{b++} END{exit a!=1 || b!=1}' chain.log
+(
+cd versions
+LD_AUDIT=./audit-v2.so ../lua-lazy -e 'assert(require("game").simulate(100)==101 and require("game2").simulate(100)==9001)'
+)
+check_physics 101 102 ./lua-lazy
+echo 'saeos Lua auditing and introspection PASS'
+echo 'From lua-native run LD_AUDIT=./audit.so ./lua-lazy'
+echo 'loader=require("loader"); loader.modules()'
+echo 'game=require("game"); print(game.simulate(100)); loader.modules()'
+echo 'For redirection run /lib/ld.so --audit ./redirect.so ./lua'

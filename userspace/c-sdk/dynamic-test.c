@@ -175,6 +175,19 @@ int main(int argc, char **argv)
         CHECK(snapshot().shared > 0);
         return 0;
     }
+    char *empty_env[]={NULL};
+    loader((char *[]){"/v13/legacy",NULL},empty_env,0);
+    loader((char *[]){"/v13/legacy",NULL},(char *[]){"LD_LIBRARY_PATH=/v13",NULL},0);
+    loader((char *[]){"/v13/ld-saeos-x86_64.so.1","/v13/legacy",NULL},empty_env,0);
+    loader((char *[]){"/test/inspect",NULL},empty_env,0);
+    loader((char *[]){"/test/audit-client",argc>1?"stress":"normal",NULL},
+        (char *[]){"LD_AUDIT=/test/BAD.so:/absent.so:/test/LOG.so:/test/LOG.so",argc>1?"LD_DEBUG=statistics":"LD_DEBUG=audit,statistics",NULL},0);
+    loader((char *[]){"/lib/ld.so","--audit","/test/REDIRECT.so","--audit","/test/SECOND.so","/test/audit-client","redirect",NULL},
+        (char *[]){"LD_BIND_NOW=1",NULL},0);
+    loader((char *[]){"/test/audit-client",NULL},(char *[]){"LD_AUDIT=/test/LOG.so","LD_BIND_NOT=1",NULL},0);
+    loader((char *[]){"/lib/ld.so","--audit","/test/BAD.so","/test/audit-client",NULL},empty_env,127);
+    loader((char *[]){"/lib/ld.so","--audit","/test/INVALID.so","/test/audit-client",NULL},empty_env,127);
+    loader((char *[]){"/lib/ld.so","--list","--audit","/test/BAD.so","/test/audit-client",NULL},empty_env,0);
     version_checks();
     lazy_checks();
     commands();

@@ -1,4 +1,5 @@
 #![no_std]
+#![feature(once_cell_try)]
 #![no_main]
 
 extern crate alloc;
@@ -18,8 +19,10 @@ use core::{
 };
 use saeos_elf::Runtime;
 mod arena;
+mod audit;
 mod command;
 mod debug;
+mod inspect;
 mod object;
 mod plt;
 #[allow(dead_code)]
@@ -173,7 +176,7 @@ impl Guard {
         }
     }
     fn state(&mut self) -> &mut State {
-        unsafe { &mut *STATE }
+        unsafe { &mut *audit::active(STATE) }
     }
 }
 impl Drop for Guard {
@@ -198,6 +201,9 @@ fn report<T: Default>(result: Result<T>, buf: *mut u8) -> T {
 }
 extern "C" fn open(name: *const u8, flags: i32, caller: usize, error: *mut u8) -> usize {
     let mut guard = Guard::lock();
+    if guard.state().namespace != 0 {
+        return report(Err("dlopen from auditor unsupported".into()), error);
+    }
     if name.is_null() {
         if flags & 2 != 0 {
             return report(guard.state().promote(1).map(|()| 1), error);
@@ -241,10 +247,14 @@ fn lookup(
     }
 }
 extern "C" fn close(handle: usize, error: *mut u8) -> i32 {
+    let mut guard = Guard::lock();
+    if guard.state().namespace != 0 {
+        report::<()>(Err("dlclose from auditor unsupported".into()), error);
+        return -1;
+    }
     if handle == 1 {
         return 0;
     }
-    let mut guard = Guard::lock();
     let Some(obj) = guard
         .state()
         .objects
@@ -314,6 +324,15 @@ extern "C" fn finish() {
     collect(true);
     let mut guard = Guard::lock();
     let state = guard.state();
+    if !state.audit.modules.is_empty() {
+        state.audit.activity(&state.objects[0], 2, &state.debug);
+        for o in state.images().collect::<Vec<_>>().into_iter().rev() {
+            state.audit.close(o, &state.debug)
+        }
+        state.audit.activity(&state.objects[0], 0, &state.debug);
+        state.audit.shutdown(&state.debug);
+    }
+    state.audit.summary(state);
     state.debug.summary("final", &state.objects);
 }
 #[unsafe(no_mangle)]
@@ -335,10 +354,20 @@ const fn runtime(version: usize) -> Runtime {
 }
 static API2: Runtime = runtime(saeos_elf::RUNTIME_V2);
 static API3: saeos_elf::RuntimeV3 = saeos_elf::RuntimeV3 {
-    base: runtime(saeos_elf::RUNTIME_VERSION),
+    base: runtime(saeos_elf::RUNTIME_V3),
     versioned_symbol,
 };
 
+static API4: saeos_elf::link::RuntimeV4 = saeos_elf::link::RuntimeV4 {
+    prefix: saeos_elf::RuntimeV3 {
+        base: runtime(4),
+        versioned_symbol,
+    },
+    address: inspect::address,
+    info: inspect::info,
+    iterate: inspect::iterate,
+    preinit: audit::preinit,
+};
 #[unsafe(no_mangle)]
 extern "C" fn boot(stack: *mut u64, base: usize) -> usize {
     let info = unsafe { startinfo::StartInfo::from_stack(stack) };
@@ -347,7 +376,9 @@ extern "C" fn boot(stack: *mut u64, base: usize) -> usize {
     state.policy.secure = info.aux(23) == Some(1);
     while !state.policy.secure && unsafe { !(*env).is_null() } {
         if let Ok(s) = string(unsafe { *env }) {
-            if let Some(path) = s.strip_prefix("LD_LIBRARY_PATH=") {
+            if let Some(list) = s.strip_prefix("LD_AUDIT=") {
+                state.request(list, false)
+            } else if let Some(path) = s.strip_prefix("LD_LIBRARY_PATH=") {
                 state.search = path.into()
             } else if let Some(list) = s.strip_prefix("LD_PRELOAD=") {
                 state.preload(list, false);
@@ -363,7 +394,7 @@ extern "C" fn boot(stack: *mut u64, base: usize) -> usize {
     }
     let start = state.debug.time();
     object::seal_self(base).unwrap_or_else(|e| fatal(&e));
-    let (main, entry) = if info.aux(7).unwrap_or(0) == 0 {
+    let (mut main, entry) = if info.aux(7).unwrap_or(0) == 0 {
         command::run(&mut state, stack, info, base).unwrap_or_else(|e| fatal(&e))
     } else {
         (
@@ -371,23 +402,29 @@ extern "C" fn boot(stack: *mut u64, base: usize) -> usize {
             info.aux(9).unwrap() as usize,
         )
     };
+    state
+        .prepare_debug(&main, base)
+        .unwrap_or_else(|e| fatal(&e));
+    let early = audit::bootstrap(&mut state, &mut main, stack).unwrap_or_else(|e| fatal(&e));
     state.start(main).unwrap_or_else(|e| fatal(&e));
-    // Read the libc-owned capability node directly, never through global lookup.
-    let v3 = state.objects.iter().any(|o| {
-        o.tag(14) != 0
-            && o.text(o.tag(14)) == Ok("libc.so.1")
-            && o.meta
-                .nodes
-                .iter()
-                .any(|n| n.file.is_none() && o.text(n.name as usize) == Ok("SAEOS_RUNTIME_3"))
-    });
+    let api = if state.capability("SAEOS_RUNTIME_4") {
+        &API4.prefix.base
+    } else if state.capability("SAEOS_RUNTIME_3") {
+        &API3.base
+    } else {
+        &API2
+    };
     unsafe {
-        SELECTED_API = if v3 { &API3.base } else { &API2 };
+        SELECTED_API = api;
         STATE = Box::into_raw(Box::new(state))
     }
-    let tp = tls::allocate(ptr::null_mut());
-    if tp == 0 || call(158, 0x1002, tp, 0) != 0 {
-        fatal("cannot install TLS")
+    if early == 0 {
+        let tp = tls::allocate(ptr::null_mut());
+        if tp == 0 || call(158, 0x1002, tp, 0) != 0 {
+            fatal("cannot install TLS")
+        }
+    } else {
+        unsafe { tls::populate(&(*STATE).objects, early) }
     }
     let state = unsafe { &mut *STATE };
     state.debug.startup_ns = state.debug.time().saturating_sub(start);

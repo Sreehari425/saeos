@@ -11,6 +11,12 @@ enum Binding {
 
 #[derive(Default)]
 pub struct State {
+    pub namespace: usize,
+    pub interpreter: Option<Box<Object>>,
+    pub rendezvous: Box<saeos_elf::link::Rendezvous>,
+    pub adds: usize,
+    pub subs: usize,
+    pub audit: audit::Registry,
     pub objects: Vec<Object>,
     pub search: String,
     pub policy: ldso::Policy,
@@ -20,7 +26,7 @@ pub struct State {
     pub order: Vec<usize>,
     initialized: Vec<usize>,
     // Promotion order can differ from mapping order.
-    globals: Vec<usize>,
+    pub globals: Vec<usize>,
     local_roots: Vec<usize>,
     scope_epoch: usize,
     pub generation: usize,
@@ -51,11 +57,22 @@ impl State {
         self.try_resolve(name, parent)?
             .ok_or_else(|| format!("missing library {name}"))
     }
-    fn try_resolve(&mut self, name: &str, parent: usize) -> Result<Option<usize>> {
-        self.debug.log(
-            LIBS,
-            format_args!("libs: {} needs {name}", self.get(parent).path),
-        );
+    pub fn try_resolve(&mut self, name: &str, parent: usize) -> Result<Option<usize>> {
+        let redirected;
+        let mut name = name;
+        if !self.audit.modules.is_empty() {
+            let Some(path) = self.audit.search(self.get(parent), name, 1, &self.debug)? else {
+                return Ok(None);
+            };
+            redirected = path;
+            name = &redirected;
+        }
+        if parent != 0 {
+            self.debug.log(
+                LIBS,
+                format_args!("libs: {} needs {name}", self.get(parent).path),
+            );
+        }
         if !name.contains('/') {
             for obj in &self.objects {
                 if obj.tag(14) != 0 && obj.text(obj.tag(14))? == name {
@@ -73,30 +90,42 @@ impl State {
             {
                 return Err("untrusted library path".into());
             }
-            paths.push(name.to_string())
+            paths.push((name.to_string(), 0))
         } else {
             if !self.policy.secure {
-                let obj = self.get(parent);
-                let origin = obj.path.rsplit_once('/').map_or(".", |v| v.0);
-                let run = if obj.tag(29) != 0 {
-                    obj.text(obj.tag(29))?
+                let (origin, run) = if parent == 0 {
+                    (".", "")
                 } else {
-                    ""
+                    let obj = self.get(parent);
+                    (
+                        obj.path.rsplit_once('/').map_or(".", |v| v.0),
+                        if obj.tag(29) != 0 {
+                            obj.text(obj.tag(29))?
+                        } else {
+                            ""
+                        },
+                    )
                 };
-                for dir in self
-                    .search
-                    .split(':')
-                    .chain(run.split(':'))
-                    .filter(|s| !s.is_empty())
-                {
-                    let dir = dir.replace("${ORIGIN}", origin).replace("$ORIGIN", origin);
-                    paths.push(format!("{dir}/{name}"))
+                for (path, source) in [(&*self.search, 2), (run, 4)] {
+                    for dir in path.split(':').filter(|s| !s.is_empty()) {
+                        let dir = dir.replace("${ORIGIN}", origin).replace("$ORIGIN", origin);
+                        paths.push((format!("{dir}/{name}"), source))
+                    }
                 }
             }
-            paths.push(format!("/lib/{name}"));
-            paths.push(format!("/usr/lib/{name}"));
+            paths.push((format!("/lib/{name}"), 64));
+            paths.push((format!("/usr/lib/{name}"), 64));
         }
-        for path in paths {
+        for (mut path, source) in paths {
+            if source != 0 && !self.audit.modules.is_empty() {
+                let Some(next) = self
+                    .audit
+                    .search(self.get(parent), &path, source, &self.debug)?
+                else {
+                    continue;
+                };
+                path = next;
+            }
             self.debug.log(LIBS, format_args!("libs: trying {path}"));
             if let Some(obj) = self.objects.iter().find(|o| o.path == path) {
                 self.debug
@@ -104,7 +133,7 @@ impl State {
                 return Ok(Some(obj.id));
             }
             let id = self.generation + 1;
-            let Some(obj) = Object::library(path, id)? else {
+            let Some(mut obj) = Object::library(path, id)? else {
                 continue;
             };
             if let Some(existing) = self.objects.iter().find(|o| o.identity == obj.identity) {
@@ -117,12 +146,13 @@ impl State {
             self.debug
                 .log(FILES, format_args!("files: mapped {} id={id}", obj.path));
             self.generation = id;
+            self.audit.open(&mut obj, &self.debug);
             self.objects.push(obj);
             return Ok(Some(id));
         }
         Ok(None)
     }
-    fn dependencies(&mut self, mut pos: usize) -> Result<()> {
+    pub fn dependencies(&mut self, mut pos: usize) -> Result<()> {
         while pos < self.objects.len() {
             let id = self.objects[pos].id;
             for name in self.objects[pos].needed()? {
@@ -136,6 +166,12 @@ impl State {
     fn discover(&mut self, main: Object) -> Result<()> {
         self.debug
             .log(FILES, format_args!("files: main {}", main.path));
+        let mut main = main;
+        self.audit.open(&mut main, &self.debug);
+        self.audit.activity(&main, 1, &self.debug);
+        if let Some(o) = &mut self.interpreter {
+            self.audit.open(o, &self.debug)
+        }
         self.objects.push(main);
         // Seed the BFS queue before resolving any DT_NEEDED. Treat preloads
         // as leading main dependencies for the existing postorder init walk.
@@ -230,6 +266,9 @@ impl State {
         Ok(())
     }
     pub fn inspect(&mut self, path: String, list: bool) -> Result<()> {
+        for (name, _) in &self.audit.requests {
+            output(1, &format!("audit: {name} inactive during inspection\n"));
+        }
         self.discover(Object::inspect(path)?)?;
         for o in &self.objects[1..] {
             let name = if o.tag(14) != 0 {
@@ -242,18 +281,14 @@ impl State {
         self.validate_versions(0, list)
     }
     pub fn start(&mut self, main: Object) -> Result<()> {
+        let skip = if main.tls_offset != 0 { 1 } else { 0 };
         self.discover(main)?;
-        for obj in &mut self.objects {
-            self.globals.push(obj.id);
-            obj.pins = 1;
-            if let Some(h) = obj.tls() {
-                let align = h.align.max(1);
-                self.align = self.align.max(align);
-                self.static_size = (self.static_size + h.size).next_multiple_of(align);
-                obj.tls_offset = self.static_size;
-            }
-        }
-        self.link(0, 1, false)
+        self.layout(skip)?;
+        self.link(0, 1, false)?;
+        self.transition(1);
+        self.publish_maps();
+        self.audit.activity(&self.objects[0], 0, &self.debug);
+        Ok(())
     }
     pub fn open(&mut self, path: String, flags: i32, caller: usize) -> Result<usize> {
         if flags & !259 != 0 || !matches!(flags & 3, 1 | 2) {
@@ -261,12 +296,23 @@ impl State {
         }
         let first = self.objects.len();
         let parent = self.caller_id(caller).unwrap_or(1);
-        let root = self.resolve(&path, parent)?;
+        self.audit.activity(&self.objects[0], 1, &self.debug);
+        let root = match self.resolve(&path, parent) {
+            Ok(id) => id,
+            Err(e) => {
+                self.audit.activity(&self.objects[0], 0, &self.debug);
+                return Err(e);
+            }
+        };
         if let Err(e) = self
             .dependencies(first)
             .and_then(|_| self.link(first, root, flags & 2 != 0))
         {
+            for o in self.objects[first..].iter().rev() {
+                self.audit.close(o, &self.debug)
+            }
             self.objects.truncate(first);
+            self.audit.activity(&self.objects[0], 0, &self.debug);
             self.scope_epoch += 1;
             return Err(e);
         }
@@ -282,6 +328,11 @@ impl State {
         }
         self.scope_epoch += 1;
         self.get_mut(root).refs += 1;
+        if self.objects.len() != first {
+            self.transition(1);
+            self.publish_maps();
+        }
+        self.audit.activity(&self.objects[0], 0, &self.debug);
         Ok(root)
     }
     fn scope(&self, root: usize) -> Vec<usize> {
@@ -318,7 +369,7 @@ impl State {
         skip: usize,
         version: Option<&str>,
         relocation: bool,
-    ) -> Result<Option<(usize, Symbol)>> {
+    ) -> Result<Option<(usize, usize, Symbol)>> {
         let q = object::Query::new(name, version);
         self.debug.lookups.set(self.debug.lookups.get() + 1);
         for &id in scope {
@@ -328,17 +379,17 @@ impl State {
             let obj = self.get(id);
             self.debug
                 .log(SYMBOLS, format_args!("symbols: {name} in {}", obj.path));
-            if let Some(s) = obj.find(&q, relocation, &self.debug)? {
+            if let Some((index, s)) = obj.find(&q, relocation, &self.debug)? {
                 if s.info & 15 == 10 {
                     return Err("IFUNC unsupported".into());
                 }
-                return Ok(Some((id, s)));
+                return Ok(Some((id, index, s)));
             }
         }
         self.debug.failed.set(self.debug.failed.get() + 1);
         Ok(None)
     }
-    fn value(&self, id: usize, s: Symbol) -> usize {
+    pub fn value(&self, id: usize, s: Symbol) -> usize {
         if s.section == 0xfff1 || s.info & 15 == 6 {
             s.value
         } else {
@@ -362,20 +413,29 @@ impl State {
         } else {
             return Err("invalid handle".into());
         };
-        let (id, s) = self.find(&ids, name, 0, version, false)?.ok_or_else(|| {
+        let (id, index, s) = self.find(&ids, name, 0, version, false)?.ok_or_else(|| {
             format!(
                 "undefined symbol {name}{}{}",
                 if version.is_some() { "@" } else { "" },
                 version.unwrap_or("")
             )
         })?;
-        Ok((if s.info & 15 == 6 { id } else { 0 }, self.value(id, s)))
+        if self.namespace != 0 {
+            self.audit.suppressed.set(self.audit.suppressed.get() + 1)
+        }
+        let value = if self.audit.modules.is_empty() {
+            self.value(id, s)
+        } else {
+            self.audited(self.caller_id(caller).unwrap_or(1), id, index, s, true)?
+                .0
+        };
+        Ok((if s.info & 15 == 6 { id } else { 0 }, value))
     }
-    fn relocation(&self, id: usize, r: Rela, scope: &[usize]) -> Result<(usize, usize)> {
+    fn relocation(&self, id: usize, r: Rela, scope: &[usize]) -> Result<(usize, usize, usize)> {
         let obj = self.get(id);
         let kind = r.info as u32;
         if kind == 0 {
-            return Ok((0, 0));
+            return Ok((0, 0, 0));
         }
         let target = obj.base.checked_add(r.offset).ok_or("bad relocation")?;
         if kind != 5 && !obj.contains(target, 8, 2) {
@@ -383,12 +443,13 @@ impl State {
         }
         let index = r.info >> 32;
         let sym = obj.symbol(index)?;
+        let mut alternate = 0;
         let mut owner = id;
         let mut value = 0;
         if index != 0 {
             let name = obj.text(sym.name as usize)?;
             let resolved = if sym.section != 0 && (sym.other & 3 != 0 || sym.info >> 4 == 0) {
-                Some((id, sym))
+                Some((id, index, sym))
             } else {
                 self.find(
                     scope,
@@ -398,11 +459,17 @@ impl State {
                     true,
                 )?
             };
-            if let Some((provider, def)) = resolved {
+            if let Some((provider, def_index, def)) = resolved {
                 owner = provider;
                 value = self.value(owner, def);
                 if kind == 7 && !self.get(owner).contains(value, 1, 1) {
                     return Err(format!("non-executable PLT target {name} in {}", obj.path));
+                }
+                if !self.audit.modules.is_empty()
+                    && matches!(kind, 1 | 6 | 7)
+                    && !(sym.section != 0 && (sym.other & 3 != 0 || sym.info >> 4 == 0))
+                {
+                    (value, alternate) = self.audited(id, owner, def_index, def, false)?;
                 }
                 if kind == 5 {
                     if def.size < sym.size
@@ -414,13 +481,13 @@ impl State {
                     unsafe {
                         ptr::copy_nonoverlapping(value as *const u8, target as *mut u8, sym.size)
                     }
-                    return Ok((owner, value));
+                    return Ok((owner, value, 0));
                 }
             } else if sym.info >> 4 != 2 {
                 return Err(format!("undefined symbol {name} in {}", obj.path));
             } else if kind == 7 {
                 // An undefined weak reference has no provider.
-                return Ok((0, 0));
+                return Ok((0, 0, 0));
             }
         }
         let result = ldso::relocation(
@@ -432,7 +499,7 @@ impl State {
             self.get(owner).tls_offset,
         )
         .map_err(|reason| format!("{reason} {kind} in {}", obj.path))?;
-        Ok((owner, result))
+        Ok((owner, result, alternate))
     }
 
     fn trace_binding(&self, id: usize, r: Rela, owner: usize, mode: &str) {
@@ -481,7 +548,15 @@ impl State {
         alloc::borrow::Cow::Owned(ids)
     }
 
-    fn publish(&mut self, id: usize, index: usize, owner: usize, value: usize, binding: Binding) {
+    fn publish(
+        &mut self,
+        id: usize,
+        index: usize,
+        owner: usize,
+        value: usize,
+        alternate: usize,
+        binding: Binding,
+    ) {
         let mode = match binding {
             Binding::FirstCall => {
                 self.debug.published += 1;
@@ -499,6 +574,9 @@ impl State {
         let obj = self.get_mut(id);
         if owner != 0 && owner != id && !obj.bindings.contains(&owner) {
             obj.bindings.push(owner)
+        }
+        if alternate != 0 && alternate != id && !obj.bindings.contains(&alternate) {
+            obj.bindings.push(alternate)
         }
         let slot = &mut obj.slots[index];
         let r = slot.rela;
@@ -540,13 +618,13 @@ impl State {
             }
             &self.get(id).cached_scope
         };
-        let (owner, value) = self.relocation(id, slot.rela, scope)?;
+        let (owner, value, alternate) = self.relocation(id, slot.rela, scope)?;
         let mode = if self.policy.no_cache {
             Binding::Repeated
         } else {
             Binding::FirstCall
         };
-        self.publish(id, index, owner, value, mode);
+        self.publish(id, index, owner, value, alternate, mode);
         self.debug.resolver_allocs += TOTAL.load(Ordering::Relaxed) - before;
         Ok(value)
     }
@@ -563,18 +641,18 @@ impl State {
             let scope = self.binding_scope(id);
             for (index, slot) in obj.slots.iter().enumerate() {
                 if slot.bound.is_none() {
-                    let (owner, value) = self.relocation(id, slot.rela, &scope)?;
-                    changes.push((id, index, owner, value));
+                    let (owner, value, alternate) = self.relocation(id, slot.rela, &scope)?;
+                    changes.push((id, index, owner, value, alternate));
                 }
             }
         }
-        for (id, index, owner, value) in changes {
-            self.publish(id, index, owner, value, Binding::Promotion);
+        for (id, index, owner, value, alternate) in changes {
+            self.publish(id, index, owner, value, alternate, Binding::Promotion);
         }
         Ok(())
     }
 
-    fn link(&mut self, first: usize, root: usize, now: bool) -> Result<()> {
+    pub fn link(&mut self, first: usize, root: usize, now: bool) -> Result<()> {
         self.validate_versions(first, false)?;
         let mut scope = self.globals.clone();
         if first != 0 {
@@ -614,7 +692,7 @@ impl State {
                     if tag == 23 && kind != 7 {
                         return Err("unsupported PLT relocation".into());
                     }
-                    let (owner, value) = self.relocation(obj.id, r, &scope)?;
+                    let (owner, value, alternate) = self.relocation(obj.id, r, &scope)?;
                     if kind != 5 {
                         unsafe { ptr::write_unaligned((obj.base + r.offset) as *mut usize, value) }
                     }
@@ -622,6 +700,9 @@ impl State {
                         eager += 1;
                     } else {
                         ordinary += 1;
+                    }
+                    if alternate != 0 && alternate != obj.id && !bindings.contains(&alternate) {
+                        bindings.push(alternate)
                     }
                     self.trace_binding(obj.id, r, owner, "eager");
                     if owner != 0 && owner != obj.id && !bindings.contains(&owner) {
@@ -709,6 +790,14 @@ impl State {
     pub fn sweep(&mut self) {
         self.scope_epoch += 1;
         let live = self.live();
+        let changed = live.len() != self.objects.len();
+        if changed {
+            self.audit.activity(&self.objects[0], 2, &self.debug);
+            for o in self.objects.iter().rev().filter(|o| !live.contains(&o.id)) {
+                self.audit.close(o, &self.debug)
+            }
+            self.transition(2);
+        }
         self.objects.retain(|o| {
             if live.contains(&o.id) {
                 return true;
@@ -721,6 +810,10 @@ impl State {
         self.order.retain(|id| live.contains(id));
         self.globals.retain(|id| live.contains(id));
         self.local_roots.retain(|id| live.contains(id));
+        if changed {
+            self.publish_maps();
+            self.audit.activity(&self.objects[0], 0, &self.debug);
+        }
         self.generation += 1;
     }
 }

@@ -25,7 +25,11 @@ static int dynamic_lua(char *url)
             "assert(require('game').simulate(100)==101)"))
         return 8;
 #ifdef LDSO_BENCH
-#ifdef LDSO_PERF
+#ifdef LDSO_AUDIT_BENCH
+    if (RUN("cc", "-O2", "/usr/share/saeos-dev/audit-bench.c", "-L.", "-lphysics",
+            "-Wl,-rpath,$ORIGIN", "-Wl,-z,lazy", "-o", "micro")) return 13;
+    benchmark_auditors();
+#elif defined(LDSO_PERF)
     for (int round = 0; round < 3; ++round) benchmark_lua();
 #else
     benchmark_lua();

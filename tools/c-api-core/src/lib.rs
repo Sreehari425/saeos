@@ -53,6 +53,8 @@ pub const ALLOWED_HEADERS: &[&str] = &[
     "sysexits.h",
     "nl_types.h",
     "dlfcn.h",
+    "elf.h",
+    "link.h",
     "limits.h",
     "sys/utsname.h",
     "sys/statvfs.h",

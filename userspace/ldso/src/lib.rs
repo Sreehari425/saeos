@@ -172,3 +172,17 @@ mod tests {
         assert!(resolve(37).is_err());
     }
 }
+
+pub fn audit_names(list: &str, secure: bool) -> impl Iterator<Item = &str> {
+    list.split(':').filter(move |s| !secure && !s.is_empty())
+}
+pub fn audit_version(v: u32) -> bool {
+    matches!(v, 1 | 2)
+}
+
+#[test]
+fn auditor_policy() {
+    assert_eq!(audit_names("a::b", false).collect::<Vec<_>>(), ["a", "b"]);
+    assert_eq!(audit_names("a:b", true).count(), 0);
+    assert!(audit_version(1) && audit_version(2) && !audit_version(0) && !audit_version(3));
+}

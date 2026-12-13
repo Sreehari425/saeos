@@ -4,7 +4,91 @@ use core::{
     ptr,
     sync::atomic::{AtomicPtr, Ordering},
 };
-use saeos_elf::Runtime;
+use saeos_elf::{
+    Runtime,
+    link::{IteratorFn, RuntimeV4},
+};
+pub(crate) static PRIVATE: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+// A redirected function can execute outside an audit callback. Restore
+// this libc's namespace for its loader requests, including __tls_get_addr.
+static CONTEXT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+struct Namespace(usize);
+fn enter() -> Option<Namespace> {
+    let ctx = CONTEXT.load(Ordering::Relaxed);
+    if ctx == 0 {
+        return None;
+    }
+    let old: usize;
+    unsafe {
+        core::arch::asm!("mov {}, fs:[16]","mov fs:[16], {}",out(reg) old,in(reg) ctx,options(nostack,preserves_flags))
+    }
+    Some(Namespace(old))
+}
+impl Drop for Namespace {
+    fn drop(&mut self) {
+        unsafe {
+            core::arch::asm!("mov fs:[16], {}",in(reg) self.0,options(nostack,preserves_flags))
+        }
+    }
+}
+fn v4() -> Option<&'static RuntimeV4> {
+    if api().version < 4 {
+        return None;
+    }
+    Some(unsafe { &*API.load(Ordering::Acquire).cast::<RuntimeV4>() })
+}
+fn unsupported() -> i32 {
+    let msg = b"introspection requires loader ABI 4\0";
+    unsafe {
+        ptr::copy_nonoverlapping(msg.as_ptr(), error_buffer(), msg.len());
+        PENDING = true;
+    }
+    -1
+}
+#[unsafe(no_mangle)]
+extern "C" fn dladdr(a: usize, out: *mut usize) -> i32 {
+    let _namespace = enter();
+    v4().map_or_else(
+        || {
+            unsupported();
+            0
+        },
+        |t| (t.address)(a, out, ptr::null_mut(), 0),
+    )
+}
+#[unsafe(no_mangle)]
+extern "C" fn dladdr1(a: usize, out: *mut usize, extra: *mut usize, flags: i32) -> i32 {
+    let _namespace = enter();
+    if !matches!(flags, 1 | 2) || extra.is_null() {
+        return 0;
+    }
+    v4().map_or_else(
+        || {
+            unsupported();
+            0
+        },
+        |t| (t.address)(a, out, extra, flags),
+    )
+}
+#[unsafe(no_mangle)]
+extern "C" fn dlinfo(handle: usize, request: i32, out: *mut usize) -> i32 {
+    let _namespace = enter();
+    let Some(t) = v4() else { return unsupported() };
+    let r = (t.info)(handle, request, out, error_buffer());
+    if r < 0 {
+        unsafe { PENDING = true }
+    }
+    r
+}
+#[unsafe(no_mangle)]
+extern "C" fn dl_iterate_phdr(callback: Option<IteratorFn>, data: usize) -> i32 {
+    let _namespace = enter();
+    let (Some(t), Some(f)) = (v4(), callback) else {
+        return unsupported();
+    };
+    (t.iterate)(f, data)
+}
 
 static API: AtomicPtr<Runtime> = AtomicPtr::new(ptr::null_mut());
 pub fn api() -> &'static Runtime {
@@ -18,18 +102,33 @@ pub fn api() -> &'static Runtime {
 #[unsafe(no_mangle)]
 unsafe extern "C" fn __saeos_dynamic_start(
     stack: *const u64,
-    main: unsafe extern "C" fn(c_int, *mut *mut c_char, *mut *mut c_char) -> c_int,
+    main: Option<unsafe extern "C" fn(c_int, *mut *mut c_char, *mut *mut c_char) -> c_int>,
     table: *mut Runtime,
-) -> ! {
+) {
+    if stack.is_null() && main.is_none() && PRIVATE.load(Ordering::Acquire) {
+        unsafe { crate::allocator::release_private() }
+        return;
+    }
     API.store(table, Ordering::Release);
     if !matches!(
         api().version,
-        saeos_elf::RUNTIME_VERSION | saeos_elf::RUNTIME_V2
+        saeos_elf::RUNTIME_VERSION | saeos_elf::RUNTIME_V3 | saeos_elf::RUNTIME_V2
     ) {
         crate::raw::exit_now(127)
     }
+    // A null entry initializes a private auditor libc without taking exit ownership.
+    if main.is_none() {
+        let ctx: usize;
+        unsafe { core::arch::asm!("mov {}, fs:[16]",out(reg) ctx,options(readonly,nostack)) }
+        CONTEXT.store(ctx, Ordering::Release);
+        PRIVATE.store(true, Ordering::Release);
+    }
     let info = unsafe { crate::start::init(stack) };
+    let Some(main) = main else { return };
     (api().init)();
+    if let Some(t) = v4() {
+        (t.preinit)()
+    }
     let status = unsafe {
         main(
             info.argc as i32,
@@ -42,6 +141,7 @@ unsafe extern "C" fn __saeos_dynamic_start(
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn __tls_get_addr(index: *const usize) -> usize {
+    let _namespace = enter();
     unsafe { (api().tls)(*index, *index.add(1)) }
 }
 
@@ -72,6 +172,7 @@ extern "C" fn dlopen(_path: *const u8, _flags: i32) -> usize {
     core::arch::naked_asm!("mov rdx, [rsp]", "jmp {}", sym open_from);
 }
 extern "C" fn open_from(path: *const u8, flags: i32, caller: usize) -> usize {
+    let _namespace = enter();
     let value = (api().open)(path, flags, caller, error_buffer());
     if value == 0 {
         unsafe { PENDING = true }
@@ -85,6 +186,7 @@ extern "C" fn dlsym(_handle: usize, _symbol: *const u8) -> usize {
     core::arch::naked_asm!("mov rdx, [rsp]", "jmp {}", sym symbol_from);
 }
 extern "C" fn symbol_from(handle: usize, symbol: *const u8, caller: usize) -> usize {
+    let _namespace = enter();
     let value = (api().symbol)(handle, symbol, caller, error_buffer());
     if value == 0 {
         unsafe { PENDING = true }
@@ -102,7 +204,8 @@ extern "C" fn versioned_from(
     version: *const u8,
     caller: usize,
 ) -> usize {
-    if api().version != saeos_elf::RUNTIME_VERSION {
+    let _namespace = enter();
+    if api().version < saeos_elf::RUNTIME_V3 {
         let msg = b"dlvsym requires loader ABI 3\0";
         unsafe {
             ptr::copy_nonoverlapping(msg.as_ptr(), error_buffer(), msg.len());
@@ -120,6 +223,7 @@ extern "C" fn versioned_from(
 }
 #[unsafe(no_mangle)]
 extern "C" fn dlclose(handle: usize) -> i32 {
+    let _namespace = enter();
     let status = (api().close)(handle, error_buffer());
     if status != 0 {
         unsafe { PENDING = true }
