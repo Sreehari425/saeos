@@ -297,6 +297,10 @@ fn mount_fstab() {
         }
         match fs::mount(&entry.source, &entry.target, &entry.fstype, entry.read_only) {
             Ok(()) => {
+                if !entry.read_only && entry.target == "/mnt/virtio" {
+                    let _ = fs::chown(&entry.target, Some(1000), Some(1000));
+                    let _ = fs::chmod(&entry.target, 0o775);
+                }
                 println!(
                     "init: mounted {} ({}) on {}",
                     entry.source, entry.fstype, entry.target
