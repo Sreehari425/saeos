@@ -45,6 +45,30 @@ packed relocations, TLSDESC and text relocations are unsupported.
 
 ## Lua
 
+From a writable guest directory such as `/home/sae`, run
+
+```sh
+bash /usr/share/saeos-dev/lua.sh
+```
+
+The script downloads Lua 5.4.9 over HTTPS, checks its SHA-256 digest, builds
+dynamic Lua and luac, and tests a native plugin with a TLS counter. It creates
+`lua-native` in the current directory and refuses to overwrite an existing
+build. Everything stays in RAM. No root login is needed.
+
+```sh
+cd lua-native
+./lua
+```
+
+At the Lua prompt, try the following. Each new process starts its own counter.
+
+```lua
+game = require("game")
+print(game.simulate(100))  -- 101
+print(game.simulate(100))  -- 102
+```
+
 For a static Lua build in the guest, run the following commands.
 
 ```sh
@@ -67,7 +91,8 @@ On the host, `make native-dynamic-lua-test` boots BIOS and UEFI guests. Each
 guest retrieves the pinned archive from the local HTTPS fixture and builds
 `liblua.so.5.4`, `lua`, `luac`, `game.so` and `libphysics.so`. The test uses
 Lua's `require` to load the plugin and verifies a replacement library in a new
-process. The guest recipe is in `userspace/c-sdk/dynamic-lua.h`.
+process. The test runs `userspace/c-sdk/lua.sh` with the fixture URL and CA,
+then checks system installation and replacement in `userspace/c-sdk/dynamic-lua.h`.
 `make dynamic-test` also runs the host ELF tests, static SDK tests, dynamic
 runtime checks, and 10,000 launch and plugin reload cycles.
 

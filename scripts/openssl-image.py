@@ -82,6 +82,7 @@ def main():
         tree(f"{stage}/lib/clang", "/usr/lib/clang")
         tree(f"{stage}/share/licenses/llvm", "/usr/share/licenses/llvm")
         file("userspace/c-sdk/llvm/lua.sha256", "/usr/share/saeos-dev/lua.sha256")
+        file("userspace/c-sdk/lua.sh", "/usr/share/saeos-dev/lua.sh")
         file("docs/native-builds.md", "/usr/share/saeos-dev/README")
     lines = []
     for kind, items in image.items():

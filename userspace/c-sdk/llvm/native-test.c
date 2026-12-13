@@ -76,7 +76,6 @@ static int static_elf(const char *path)
 
 int main(int argc, char **argv)
 {
-    const char *archive = "lua-5.4.9.tar.gz";
     if (argc != 2 || mkdir("/tmp/native-test", 0755) || chdir("/tmp/native-test"))
         return 1;
     if (source("answer.c", "int answer(void) { return 42; }\n") ||
@@ -93,16 +92,17 @@ int main(int argc, char **argv)
         return 3;
     puts("saeos native C toolchain: PASS");
 
+#ifdef DYNAMIC_LUA
+    int result = dynamic_lua(argv[1]);
+    if (result) return result;
+#else
+    const char *archive = "lua-5.4.9.tar.gz";
     if (run((char *const[]){"curl", "--cacert", "/test/fixture-ca.pem", argv[1], NULL}, archive) ||
         RUN("sha256sum", "-c", "/usr/share/saeos-dev/lua.sha256") ||
         RUN("tar", "-xzf", (char *)archive) || chdir("lua-5.4.9/src"))
         return 4;
     if (access("lua", F_OK) == 0 || access("luac", F_OK) == 0 || access("liblua.a", F_OK) == 0)
         return 5;
-#ifdef DYNAMIC_LUA
-    int result = dynamic_lua();
-    if (result) return result;
-#else
     if (RUN("make", "generic", "CC=cc -static", "AR=ar rcu", "RANLIB=ranlib", "MYCFLAGS=-DLUA_USE_POSIX") ||
         !static_elf("lua") || !static_elf("luac") || access("liblua.a", R_OK))
         return 6;
