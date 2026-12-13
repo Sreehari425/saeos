@@ -121,7 +121,7 @@ pub unsafe extern "C" fn msync(address: *mut c_void, length: usize, flags: c_int
         )
     };
     if r < 0 {
-        crate::errno::set_errno(crate::errno::Errno::from_code((-r) as i32));
+        crate::errno::set_errno(crate::errno::Errno((-r) as i32));
         -1
     } else {
         0
@@ -228,7 +228,6 @@ unsafe extern "C" fn __cxa_thread_atexit(
 }
 
 const AT_FDCWD: c_int = -100;
-const AT_REMOVEDIR: c_int = 0x200;
 
 fn is_abs_path(path: *const c_char) -> bool {
     !path.is_null() && unsafe { *path as u8 } == b'/'
@@ -260,7 +259,7 @@ pub unsafe extern "C" fn openat(
         )
     };
     if r < 0 {
-        crate::errno::set_errno(crate::errno::Errno::from_code((-r) as i32));
+        crate::errno::set_errno(crate::errno::Errno((-r) as i32));
         -1
     } else {
         r as c_int
@@ -278,7 +277,7 @@ pub unsafe extern "C" fn unlinkat(dirfd: c_int, path: *const c_char, flags: c_in
         )
     };
     if r < 0 {
-        crate::errno::set_errno(crate::errno::Errno::from_code((-r) as i32));
+        crate::errno::set_errno(crate::errno::Errno((-r) as i32));
         -1
     } else {
         0
@@ -304,7 +303,7 @@ pub unsafe extern "C" fn symlink(target: *const c_char, linkpath: *const c_char)
     let r =
         unsafe { crate::raw::syscall3(crate::raw::nr::SYMLINK, target as u64, linkpath as u64, 0) };
     if r < 0 {
-        crate::errno::set_errno(crate::errno::Errno::from_code((-r) as i32));
+        crate::errno::set_errno(crate::errno::Errno((-r) as i32));
         -1
     } else {
         0
@@ -316,7 +315,7 @@ pub unsafe extern "C" fn link(oldpath: *const c_char, newpath: *const c_char) ->
     let r =
         unsafe { crate::raw::syscall3(crate::raw::nr::LINK, oldpath as u64, newpath as u64, 0) };
     if r < 0 {
-        crate::errno::set_errno(crate::errno::Errno::from_code((-r) as i32));
+        crate::errno::set_errno(crate::errno::Errno((-r) as i32));
         -1
     } else {
         0
@@ -352,7 +351,7 @@ pub unsafe extern "C" fn statvfs(path: *const c_char, buf: *mut c_void) -> c_int
         )
     };
     if r < 0 {
-        crate::errno::set_errno(crate::errno::Errno::from_code((-r) as i32));
+        crate::errno::set_errno(crate::errno::Errno((-r) as i32));
         return -1;
     }
     // Map Linux statfs fields into POSIX struct statvfs (unsigned long fields).
@@ -388,7 +387,7 @@ pub unsafe extern "C" fn truncate(path: *const c_char, length: crate::c_types::o
 pub unsafe extern "C" fn utimes(path: *const c_char, times: *const crate::c_fs::Timeval) -> c_int {
     let r = unsafe { crate::raw::syscall3(crate::raw::nr::UTIMES, path as u64, times as u64, 0) };
     if r < 0 {
-        crate::errno::set_errno(crate::errno::Errno::from_code((-r) as i32));
+        crate::errno::set_errno(crate::errno::Errno((-r) as i32));
         -1
     } else {
         0
@@ -416,7 +415,7 @@ pub unsafe extern "C" fn utimensat(
         )
     };
     if r < 0 {
-        crate::errno::set_errno(crate::errno::Errno::from_code((-r) as i32));
+        crate::errno::set_errno(crate::errno::Errno((-r) as i32));
         -1
     } else {
         0
