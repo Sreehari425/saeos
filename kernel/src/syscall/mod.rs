@@ -408,6 +408,19 @@ pub fn dispatch<M: UserMemory>(context: &Context<M>, number: u64, args: [u64; 6]
         FSYNC => fd(a0).and_then(|fd| context.vfs.fsync(context.files, fd, false).map(|()| 0)),
         FDATASYNC => fd(a0).and_then(|fd| context.vfs.fsync(context.files, fd, true).map(|()| 0)),
         SYNC => context.vfs.sync_all().map(|()| 0),
+        MSYNC => msync_syscall(context, a0, a1, a2),
+        STATFS => statfs_syscall(context, a0, a1),
+        FSTATFS => fstatfs_syscall(context, a0, a1),
+        UTIMES => utimes_syscall(context, a0, a1),
+        OPENAT => openat_syscall(context, a0, a1, a2, a3),
+        MKDIRAT => mkdirat_syscall(context, a0, a1, a2),
+        NEWFSTATAT => newfstatat_syscall(context, a0, a1, a2, a3),
+        UNLINKAT => unlinkat_syscall(context, a0, a1, a2),
+        RENAMEAT => renameat_syscall(context, a0, a1, a2, a3),
+        LINKAT => linkat_syscall(context, a0, a1, a2, a3, a4),
+        SYMLINKAT => symlinkat_syscall(context, a0, a1, a2),
+        READLINKAT => readlinkat_syscall(context, a0, a1, a2, a3),
+        UTIMENSAT => utimensat_syscall(context, a0, a1, a2, a3),
         MOUNT => mount_syscall(context, a0, a1, a2, a3),
         UMOUNT2 => umount_syscall(context, a0),
         CHMOD => path(context, a0).and_then(|path| {
@@ -504,6 +517,322 @@ fn umount_syscall<M: UserMemory>(context: &Context<M>, target_ptr: u64) -> Resul
     let target = path(context, target_ptr)?;
     context.vfs.unmount(&target)?;
     Ok(0)
+}
+
+const AT_FDCWD: i32 = -100;
+const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
+const AT_REMOVEDIR: u64 = 0x200;
+const AT_EMPTY_PATH: u64 = 0x1000;
+const UTIME_NOW: i64 = 0x3fff_ffff;
+const UTIME_OMIT: i64 = 0x3fff_fffe;
+
+fn path_at<M: UserMemory>(
+    context: &Context<M>,
+    dirfd_raw: u64,
+    path_ptr: u64,
+) -> Result<String, Errno> {
+    let raw = context.memory.read_cstr(path_ptr, PATH_MAX - 1)?;
+    if raw.is_empty() {
+        return Err(Errno::ENOENT);
+    }
+    if raw.starts_with('/') {
+        return Ok(crate::fs::path::resolve("/", &raw));
+    }
+    let dirfd = dirfd_raw as i32;
+    if dirfd == AT_FDCWD {
+        return Ok(crate::fs::path::resolve(&context.process.cwd(), &raw));
+    }
+    let dir_file = context.files.get(fd(dirfd_raw)?)?;
+    if dir_file.inode.kind() != crate::fs::InodeKind::Directory {
+        return Err(Errno::ENOTDIR);
+    }
+    let base = dir_file.path.as_deref().ok_or(Errno::ENOENT)?;
+    Ok(crate::fs::path::resolve(base, &raw))
+}
+
+fn msync_syscall<M: UserMemory>(
+    context: &Context<M>,
+    addr: u64,
+    _len: u64,
+    flags: u64,
+) -> Result<u64, Errno> {
+    if !addr.is_multiple_of(4096) || (flags & !0x7) != 0 {
+        return Err(Errno::EINVAL);
+    }
+    // MS_SYNC (4): flush dirty pages across mounts.
+    if flags & 4 != 0 {
+        context.vfs.sync_all()?;
+    }
+    Ok(0)
+}
+
+fn statfs_syscall<M: UserMemory>(
+    context: &Context<M>,
+    path_ptr: u64,
+    out_ptr: u64,
+) -> Result<u64, Errno> {
+    let resolved = path(context, path_ptr)?;
+    let st = context
+        .vfs
+        .statfs(&resolved, &context.process.credentials())?;
+    let bytes = abi::encode_statfs(&st);
+    context.memory.write(out_ptr, &bytes)?;
+    Ok(0)
+}
+
+fn fstatfs_syscall<M: UserMemory>(
+    context: &Context<M>,
+    fd_raw: u64,
+    out_ptr: u64,
+) -> Result<u64, Errno> {
+    let st = context.vfs.fstatfs(context.files, fd(fd_raw)?)?;
+    let bytes = abi::encode_statfs(&st);
+    context.memory.write(out_ptr, &bytes)?;
+    Ok(0)
+}
+
+fn parse_timespec_pair<M: UserMemory>(
+    context: &Context<M>,
+    times_ptr: u64,
+) -> Result<(Option<u64>, Option<u64>), Errno> {
+    let now = context.process.realtime_ns().unwrap_or(0);
+    if times_ptr == 0 {
+        return Ok((Some(now), Some(now)));
+    }
+    let mut raw = [0u8; 32];
+    context.memory.read(times_ptr, &mut raw)?;
+    let parse_one = |off: usize| -> Result<Option<u64>, Errno> {
+        let sec = i64::from_le_bytes(raw[off..off + 8].try_into().unwrap());
+        let nsec = i64::from_le_bytes(raw[off + 8..off + 16].try_into().unwrap());
+        if nsec == UTIME_OMIT {
+            Ok(None)
+        } else if nsec == UTIME_NOW {
+            Ok(Some(now))
+        } else if !(0..1_000_000_000).contains(&nsec) || sec < 0 {
+            Err(Errno::EINVAL)
+        } else {
+            Ok(Some(
+                (sec as u64).saturating_mul(1_000_000_000) + nsec as u64,
+            ))
+        }
+    };
+    Ok((parse_one(0)?, parse_one(16)?))
+}
+
+fn utimes_syscall<M: UserMemory>(
+    context: &Context<M>,
+    path_ptr: u64,
+    times_ptr: u64,
+) -> Result<u64, Errno> {
+    let resolved = path(context, path_ptr)?;
+    let now = context.process.realtime_ns().unwrap_or(0);
+    let (atime, mtime) = if times_ptr == 0 {
+        (Some(now), Some(now))
+    } else {
+        let mut raw = [0u8; 32];
+        context.memory.read(times_ptr, &mut raw)?;
+        let parse_tv = |off: usize| -> Result<u64, Errno> {
+            let sec = i64::from_le_bytes(raw[off..off + 8].try_into().unwrap());
+            let usec = i64::from_le_bytes(raw[off + 8..off + 16].try_into().unwrap());
+            if sec < 0 || !(0..1_000_000).contains(&usec) {
+                return Err(Errno::EINVAL);
+            }
+            Ok((sec as u64)
+                .saturating_mul(1_000_000_000)
+                .saturating_add((usec as u64) * 1000))
+        };
+        (Some(parse_tv(0)?), Some(parse_tv(16)?))
+    };
+    context.vfs.set_times_as(
+        &resolved,
+        atime,
+        mtime,
+        true,
+        &context.process.credentials(),
+    )?;
+    Ok(0)
+}
+
+fn utimensat_syscall<M: UserMemory>(
+    context: &Context<M>,
+    dirfd_raw: u64,
+    path_ptr: u64,
+    times_ptr: u64,
+    flags: u64,
+) -> Result<u64, Errno> {
+    let (atime, mtime) = parse_timespec_pair(context, times_ptr)?;
+    if path_ptr == 0 {
+        context.vfs.fset_times(
+            context.files,
+            fd(dirfd_raw)?,
+            atime,
+            mtime,
+            &context.process.credentials(),
+        )?;
+        return Ok(0);
+    }
+    let resolved = path_at(context, dirfd_raw, path_ptr)?;
+    let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
+    context.vfs.set_times_as(
+        &resolved,
+        atime,
+        mtime,
+        follow,
+        &context.process.credentials(),
+    )?;
+    Ok(0)
+}
+
+fn openat_syscall<M: UserMemory>(
+    context: &Context<M>,
+    dirfd_raw: u64,
+    path_ptr: u64,
+    flags_raw: u64,
+    mode_raw: u64,
+) -> Result<u64, Errno> {
+    let resolved = path_at(context, dirfd_raw, path_ptr)?;
+    let flags = abi::open_flags(flags_raw)?;
+    let mode = mode_raw as u16 & !context.process.file_creation_mask(None);
+    context
+        .vfs
+        .open_as(
+            context.files,
+            &resolved,
+            flags,
+            mode,
+            &context.process.credentials(),
+        )
+        .map(u64::from)
+}
+
+fn mkdirat_syscall<M: UserMemory>(
+    context: &Context<M>,
+    dirfd_raw: u64,
+    path_ptr: u64,
+    mode_raw: u64,
+) -> Result<u64, Errno> {
+    let resolved = path_at(context, dirfd_raw, path_ptr)?;
+    let mode = mode_raw as u16 & !context.process.file_creation_mask(None);
+    context
+        .vfs
+        .mkdir_as(&resolved, mode, &context.process.credentials())
+        .map(|()| 0)
+}
+
+fn newfstatat_syscall<M: UserMemory>(
+    context: &Context<M>,
+    dirfd_raw: u64,
+    path_ptr: u64,
+    out_ptr: u64,
+    flags: u64,
+) -> Result<u64, Errno> {
+    let stat = if flags & AT_EMPTY_PATH != 0
+        && context
+            .memory
+            .read_cstr(path_ptr, 1)
+            .is_ok_and(|s| s.is_empty())
+    {
+        context.vfs.fstat(context.files, fd(dirfd_raw)?)?
+    } else {
+        let resolved = path_at(context, dirfd_raw, path_ptr)?;
+        if flags & AT_SYMLINK_NOFOLLOW != 0 {
+            context
+                .vfs
+                .lstat_as(&resolved, &context.process.credentials())?
+        } else {
+            context
+                .vfs
+                .stat_as(&resolved, &context.process.credentials())?
+        }
+    };
+    let bytes = abi::encode_stat(&stat);
+    context.memory.write(out_ptr, &bytes)?;
+    Ok(0)
+}
+
+fn unlinkat_syscall<M: UserMemory>(
+    context: &Context<M>,
+    dirfd_raw: u64,
+    path_ptr: u64,
+    flags: u64,
+) -> Result<u64, Errno> {
+    let resolved = path_at(context, dirfd_raw, path_ptr)?;
+    if flags & AT_REMOVEDIR != 0 {
+        context
+            .vfs
+            .rmdir_as(&resolved, &context.process.credentials())
+            .map(|()| 0)
+    } else {
+        context
+            .vfs
+            .unlink_as(&resolved, &context.process.credentials())
+            .map(|()| 0)
+    }
+}
+
+fn renameat_syscall<M: UserMemory>(
+    context: &Context<M>,
+    olddirfd: u64,
+    oldpath_ptr: u64,
+    newdirfd: u64,
+    newpath_ptr: u64,
+) -> Result<u64, Errno> {
+    let old = path_at(context, olddirfd, oldpath_ptr)?;
+    let new = path_at(context, newdirfd, newpath_ptr)?;
+    context
+        .vfs
+        .rename_as(&old, &new, &context.process.credentials())
+        .map(|()| 0)
+}
+
+fn linkat_syscall<M: UserMemory>(
+    context: &Context<M>,
+    olddirfd: u64,
+    oldpath_ptr: u64,
+    newdirfd: u64,
+    newpath_ptr: u64,
+    _flags: u64,
+) -> Result<u64, Errno> {
+    let old = path_at(context, olddirfd, oldpath_ptr)?;
+    let new = path_at(context, newdirfd, newpath_ptr)?;
+    context
+        .vfs
+        .link_as(&old, &new, &context.process.credentials())
+        .map(|()| 0)
+}
+
+fn symlinkat_syscall<M: UserMemory>(
+    context: &Context<M>,
+    target_ptr: u64,
+    newdirfd: u64,
+    linkpath_ptr: u64,
+) -> Result<u64, Errno> {
+    let target = context.memory.read_cstr(target_ptr, PATH_MAX - 1)?;
+    let linkpath = path_at(context, newdirfd, linkpath_ptr)?;
+    context
+        .vfs
+        .symlink_as(&target, &linkpath, &context.process.credentials())
+        .map(|()| 0)
+}
+
+fn readlinkat_syscall<M: UserMemory>(
+    context: &Context<M>,
+    dirfd_raw: u64,
+    path_ptr: u64,
+    buf_ptr: u64,
+    buf_len: u64,
+) -> Result<u64, Errno> {
+    if buf_len == 0 {
+        return Err(Errno::EINVAL);
+    }
+    let resolved = path_at(context, dirfd_raw, path_ptr)?;
+    let target = context
+        .vfs
+        .readlink_as(&resolved, &context.process.credentials())?;
+    let bytes = target.as_bytes();
+    let count = bytes.len().min(buf_len as usize);
+    context.memory.write(buf_ptr, &bytes[..count])?;
+    Ok(count as u64)
 }
 
 fn change_id<M: UserMemory>(

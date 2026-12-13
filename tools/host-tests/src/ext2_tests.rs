@@ -317,6 +317,156 @@ fn ext2_mkfs_torture_passes_e2fsck_clean() {
     );
 }
 
+#[test]
+fn ext2_readahead_statfs_timestamps_and_nofollow() {
+    use crate::fs::block::CrashDisk;
+    use crate::fs::credentials::Credentials;
+
+    let raw = make_minimal_ext2_image(256).bytes_snapshot();
+    let disk = Arc::new(CrashDisk::from_bytes(512, raw).unwrap());
+    let vfs = Vfs::new();
+    let files = FileTable::new();
+    vfs.mount("/", RamFs::new()).unwrap();
+    vfs.mkdir("/mnt").unwrap();
+    let fs = Ext2Fs::mount(disk.clone(), false).unwrap();
+    vfs.mount("/mnt", fs).unwrap();
+
+    // statfs reports EXT2 magic and non-zero blocks/inodes.
+    let sfs = vfs.statfs("/mnt", &Credentials::ROOT).unwrap();
+    assert_eq!(sfs.fs_type, 0xEF53);
+    assert_eq!(sfs.bsize, 4096);
+    assert_eq!(sfs.blocks, 256);
+    assert!(sfs.bfree > 0 && sfs.ffree > 0);
+
+    // O_NOFOLLOW & dangling-symlink O_CREAT | O_EXCL.
+    vfs.symlink("nonexistent_target", "/mnt/dangling").unwrap();
+    assert_eq!(
+        vfs.open(
+            &files,
+            "/mnt/dangling",
+            OpenFlags::READ_WRITE | OpenFlags::CREATE | OpenFlags::EXCL
+        ),
+        Err(Errno::EEXIST)
+    );
+    assert_eq!(
+        vfs.open(
+            &files,
+            "/mnt/dangling",
+            OpenFlags::READ | OpenFlags::NOFOLLOW
+        ),
+        Err(Errno::ELOOP)
+    );
+
+    // Timestamps via set_times_as.
+    let fd = vfs
+        .open(
+            &files,
+            "/mnt/seq.bin",
+            OpenFlags::READ_WRITE | OpenFlags::CREATE,
+        )
+        .unwrap();
+    let data = vec![0x42u8; 32 * 4096];
+    vfs.write(&files, fd, &data).unwrap();
+    vfs.close(&files, fd).unwrap();
+    vfs.set_times_as(
+        "/mnt/seq.bin",
+        Some(1_700_000_123_000_000_000),
+        Some(1_700_000_456_000_000_000),
+        true,
+        &Credentials::ROOT,
+    )
+    .unwrap();
+    assert_eq!(
+        vfs.stat("/mnt/seq.bin").unwrap().mtime_ns,
+        1_700_000_456_000_000_000
+    );
+
+    // Remount on fresh cache and verify sequential read-ahead batches reads.
+    vfs.unmount("/mnt").unwrap();
+    let fs2 = Ext2Fs::mount(disk.clone(), false).unwrap();
+    vfs.mount("/mnt", fs2).unwrap();
+    let reads_before = disk.stats().0;
+    let rfd = vfs.open(&files, "/mnt/seq.bin", OpenFlags::READ).unwrap();
+    let mut buf = [0u8; 4096];
+    for _ in 0..32 {
+        assert_eq!(vfs.read(&files, rfd, &mut buf).unwrap(), 4096);
+        assert!(buf.iter().all(|&b| b == 0x42));
+    }
+    vfs.close(&files, rfd).unwrap();
+    let reads_after = disk.stats().0;
+    // Without read-ahead, 32 pages would take >= 32 disk read ops; with read-ahead it takes far fewer!
+    assert!(
+        reads_after - reads_before < 16,
+        "expected read-ahead coalescing, got {} disk reads for 32 pages",
+        reads_after - reads_before
+    );
+    vfs.unmount("/mnt").unwrap();
+}
+
+#[cfg(not(miri))]
+#[test]
+fn ext2_large_dir_index_500_entries_e2fsck_clean() {
+    use std::process::Command;
+
+    let tmp_dir = std::env::temp_dir();
+    let img_path = tmp_dir.join(format!("saeos-ext2-bigdir-{}.img", std::process::id()));
+    let _cleanup = DeferRemove(img_path.clone());
+
+    std::fs::write(&img_path, vec![0u8; 8 * 1024 * 1024]).unwrap();
+    assert!(
+        Command::new("mkfs.ext2")
+            .args(["-F", "-b", "4096", "-q"])
+            .arg(&img_path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let disk = Arc::new(RamDisk::from_bytes(512, std::fs::read(&img_path).unwrap()).unwrap());
+    {
+        let vfs = Vfs::new();
+        let files = FileTable::new();
+        vfs.mount("/", RamFs::new()).unwrap();
+        vfs.mkdir("/mnt").unwrap();
+        vfs.mount("/mnt", Ext2Fs::mount(disk.clone(), false).unwrap())
+            .unwrap();
+        vfs.mkdir("/mnt/big").unwrap();
+        for i in 0..500u32 {
+            let p = format!("/mnt/big/llvm_header_file_{i:04}.h");
+            let fd = vfs
+                .open(&files, &p, OpenFlags::READ_WRITE | OpenFlags::CREATE)
+                .unwrap();
+            vfs.close(&files, fd).unwrap();
+        }
+        // Exercises multi-block dir_index lookups, removals, and renames.
+        for i in (0..500u32).step_by(3) {
+            vfs.unlink(&format!("/mnt/big/llvm_header_file_{i:04}.h"))
+                .unwrap();
+        }
+        vfs.rename(
+            "/mnt/big/llvm_header_file_0499.h",
+            "/mnt/big/llvm_header_file_0000.h",
+        )
+        .unwrap();
+        assert!(vfs.stat("/mnt/big/llvm_header_file_0000.h").is_ok());
+        assert_eq!(
+            vfs.stat("/mnt/big/llvm_header_file_0499.h"),
+            Err(Errno::ENOENT)
+        );
+        vfs.unmount("/mnt").unwrap();
+    }
+    std::fs::write(&img_path, disk.bytes_snapshot()).unwrap();
+    let fsck = Command::new("e2fsck")
+        .args(["-f", "-n"])
+        .arg(&img_path)
+        .output()
+        .unwrap();
+    assert!(
+        fsck.status.success(),
+        "e2fsck failed:\n{}",
+        String::from_utf8_lossy(&fsck.stdout)
+    );
+}
+
 #[cfg(not(miri))]
 struct DeferRemove(std::path::PathBuf);
 #[cfg(not(miri))]

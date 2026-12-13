@@ -12,7 +12,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 const SHARDS: usize = 64;
-const MAX_PER_SHARD: usize = 256;
+const MAX_PER_SHARD: usize = 128;
 
 pub static DCACHE_POS_HITS: AtomicU64 = AtomicU64::new(0);
 pub static DCACHE_NEG_HITS: AtomicU64 = AtomicU64::new(0);

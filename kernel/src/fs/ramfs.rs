@@ -14,7 +14,9 @@
 
 use super::credentials::Permissions;
 use super::errno::{Errno, FsResult};
-use super::inode::{DirEntry, FileSystem, Inode, InodeKind, Stat, check_name, new_fs_id};
+use super::inode::{
+    DirEntry, FileSystem, FsStat, Inode, InodeKind, NAME_MAX, Stat, check_name, new_fs_id,
+};
 use super::lock::Mutex;
 use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
@@ -117,6 +119,22 @@ impl FileSystem for RamFs {
 
     fn name(&self) -> &'static str {
         "ramfs"
+    }
+
+    fn statfs(&self) -> FsStat {
+        let total_blocks = self.shared.limit / 4096;
+        let used_blocks = self.shared.used.load(Ordering::Relaxed).div_ceil(4096);
+        let free_blocks = total_blocks.saturating_sub(used_blocks);
+        FsStat {
+            fs_type: 0x8584_58f6, // RAMFS_MAGIC
+            bsize: 4096,
+            blocks: total_blocks,
+            bfree: free_blocks,
+            bavail: free_blocks,
+            files: 0,
+            ffree: 0,
+            namelen: NAME_MAX as u64,
+        }
     }
 }
 
@@ -304,6 +322,13 @@ impl Inode for RamFile {
         }
         self.mtime_ns
             .store(self.shared.mtime_now(), Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn set_times(&self, _atime_ns: Option<u64>, mtime_ns: Option<u64>) -> FsResult<()> {
+        if let Some(m) = mtime_ns {
+            self.mtime_ns.store(m, Ordering::Relaxed);
+        }
         Ok(())
     }
 
@@ -619,6 +644,13 @@ impl Inode for RamDir {
 
     fn cacheable_lookups(&self) -> bool {
         true
+    }
+
+    fn set_times(&self, _atime_ns: Option<u64>, mtime_ns: Option<u64>) -> FsResult<()> {
+        if let Some(m) = mtime_ns {
+            self.mtime_ns.store(m, Ordering::Relaxed);
+        }
+        Ok(())
     }
 
     fn entries(&self) -> FsResult<Vec<DirEntry>> {

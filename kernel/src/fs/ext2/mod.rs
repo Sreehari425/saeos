@@ -13,11 +13,11 @@ use self::format::{
 pub use self::inode::Ext2Inode;
 use crate::fs::block::BlockDevice;
 use crate::fs::cache::{
-    BlockCache, CACHE_PAGE_SIZE, CacheParticipant, CachedPage, PageCache, WRITEBACK_BATCHES,
-    register_participant,
+    BlockCache, CacheParticipant, CachedPage, PageCache, WRITEBACK_BATCHES,
+    recommended_block_cache_entries, recommended_page_cache_entries, register_participant,
 };
 use crate::fs::errno::{Errno, FsResult};
-use crate::fs::inode::{FileSystem, Inode, new_fs_id};
+use crate::fs::inode::{FileSystem, FsStat, Inode, NAME_MAX, new_fs_id};
 use crate::fs::lock::{Mutex, SleepMutex};
 use ::alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use ::alloc::sync::{Arc, Weak};
@@ -70,6 +70,8 @@ pub(super) struct Ext2Inner {
     pub(super) block_cache: BlockCache,
     pub(super) page_cache: PageCache,
     pub(super) allocator: Allocator,
+    pub(super) blocks_count: u32,
+    pub(super) inodes_count: u32,
     pub(super) inode_size: u16,
     pub(super) has_filetype: bool,
     pub(super) read_only: bool,
@@ -180,8 +182,6 @@ impl Ext2Inner {
         resolved.sort_unstable_by_key(|(phys, _)| *phys);
 
         let mut flushed = 0usize;
-        let mut staging: Vec<[u8; CACHE_PAGE_SIZE]> = Vec::new();
-        let mut seqs: Vec<u64> = Vec::new();
         let mut i = 0usize;
         while i < resolved.len() {
             let start_phys = resolved[i].0;
@@ -193,21 +193,24 @@ impl Ext2Inner {
                 end += 1;
             }
             let batch = &resolved[i..end];
-            staging.clear();
-            seqs.clear();
+            // Zero-copy writeback: hold read locks directly on the PageCache
+            // frames in ascending physical LBA order and pass their slices to
+            // `write_blocks_vec`.
+            let mut guards = Vec::with_capacity(batch.len());
+            let mut seqs = Vec::with_capacity(batch.len());
             for (_, page) in batch {
-                let mut buf = [0u8; CACHE_PAGE_SIZE];
-                let seq = page.snapshot_for_writeback(&mut buf)?;
-                staging.push(buf);
+                let (guard, seq) = page.read_guard_for_writeback()?;
+                guards.push(guard);
                 seqs.push(seq);
             }
-            let slices: Vec<&[u8]> = staging.iter().map(|b| &b[..]).collect();
+            let slices: Vec<&[u8]> = guards.iter().map(|g| &g[..]).collect();
             let dev_lba = u64::from(start_phys) * self.dev_blocks_per_page;
             self.device.write_blocks_vec(dev_lba, &slices)?;
             WRITEBACK_BATCHES.fetch_add(1, Ordering::Relaxed);
             for ((_, page), seq) in batch.iter().zip(seqs.iter().copied()) {
                 page.clear_dirty_if_unchanged(seq);
             }
+            drop(guards);
             flushed += batch.len();
             i = end;
         }
@@ -288,9 +291,9 @@ impl Ext2Fs {
             return Err(Errno::EINVAL);
         }
         let dev_blocks_per_page = (EXT2_BLOCK_SIZE / bs) as u64;
-        // Budget cache sizes generously for LLVM builds (reclaimable under pressure).
-        let block_cache = BlockCache::new(device.clone(), 16_384)?;
-        let page_cache = PageCache::new(65_536);
+        // Budget cache sizes dynamically from usable RAM (reclaimable under pressure).
+        let block_cache = BlockCache::new(device.clone(), recommended_block_cache_entries())?;
+        let page_cache = PageCache::new(recommended_page_cache_entries());
 
         let sb = block_cache.read_block(0, |blk| Superblock::parse(&blk[1024..2048]))??;
         let read_only = read_only || device.is_read_only() || sb.requires_read_only();
@@ -315,6 +318,8 @@ impl Ext2Fs {
             block_cache,
             page_cache,
             allocator,
+            blocks_count: sb.blocks_count,
+            inodes_count: sb.inodes_count,
             inode_size: sb.inode_size,
             has_filetype: sb.has_filetype(),
             read_only,
@@ -379,6 +384,21 @@ impl FileSystem for Ext2Fs {
 
     fn is_read_only(&self) -> bool {
         self.inner.read_only
+    }
+
+    fn statfs(&self) -> FsStat {
+        let free_blocks = u64::from(self.inner.allocator.free_blocks());
+        let free_inodes = u64::from(self.inner.allocator.free_inodes());
+        FsStat {
+            fs_type: u64::from(format::EXT2_MAGIC),
+            bsize: EXT2_BLOCK_SIZE as u64,
+            blocks: u64::from(self.inner.blocks_count),
+            bfree: free_blocks,
+            bavail: free_blocks,
+            files: u64::from(self.inner.inodes_count),
+            ffree: free_inodes,
+            namelen: NAME_MAX as u64,
+        }
     }
 
     fn sync(&self) -> FsResult<()> {

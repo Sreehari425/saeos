@@ -25,6 +25,64 @@ pub static CACHE_HITS: AtomicU64 = AtomicU64::new(0);
 pub static CACHE_MISSES: AtomicU64 = AtomicU64::new(0);
 pub static WRITEBACK_BATCHES: AtomicU64 = AtomicU64::new(0);
 pub static RECLAIMED_PAGES: AtomicU64 = AtomicU64::new(0);
+pub static DIRTY_THROTTLES: AtomicU64 = AtomicU64::new(0);
+
+/// Usable physical frames reported at boot (defaults to 256 MiB in host tests).
+static USABLE_FRAMES: AtomicUsize = AtomicUsize::new(65_536);
+
+/// Configure the cache memory budget from usable physical RAM frames.
+pub fn init_memory_budget(usable_frames: usize) {
+    USABLE_FRAMES.store(usable_frames.max(4096), Ordering::Release);
+}
+
+pub fn usable_frames() -> usize {
+    USABLE_FRAMES.load(Ordering::Acquire)
+}
+
+/// Recommended max resident entries for a filesystem's `PageCache`.
+/// Capped to keep per-entry `Arc<CachedPage>` metadata comfortably inside the
+/// kernel's 10 MiB small-object heap while still caching 64 MiB of hot file data.
+pub fn recommended_page_cache_entries() -> usize {
+    (usable_frames() / 4).clamp(2_048, 16_384)
+}
+
+/// Recommended max resident entries for a filesystem's `BlockCache` (up to 16 MiB).
+pub fn recommended_block_cache_entries() -> usize {
+    (usable_frames() / 16).clamp(512, 4_096)
+}
+
+/// Background writeback wake threshold: 25% of page-cache budget.
+pub fn dirty_bg_limit() -> usize {
+    (recommended_page_cache_entries() / 4).max(256)
+}
+
+/// Synchronous writer throttle threshold: 50% of page-cache budget so at least
+/// half of cached pages remain clean and immediately evictable.
+pub fn dirty_throttle_limit() -> usize {
+    (recommended_page_cache_entries() / 2).max(512)
+}
+
+/// Called on file write paths to keep dirty pages bounded so `mm::frame` always
+/// has clean reclaimable pages and never OOMs during large write bursts.
+pub fn balance_dirty_pages() {
+    let dirty = DIRTY_PAGES.load(Ordering::Relaxed);
+    if dirty < dirty_bg_limit() {
+        return;
+    }
+    let throttle = dirty_throttle_limit();
+    if dirty >= throttle {
+        DIRTY_THROTTLES.fetch_add(1, Ordering::Relaxed);
+        let target = throttle * 4 / 5;
+        for _ in 0..8 {
+            if DIRTY_PAGES.load(Ordering::Acquire) <= target {
+                break;
+            }
+            if writeback_all() == 0 {
+                break;
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct CacheStats {
@@ -97,13 +155,18 @@ pub fn writeback_all() -> usize {
     flushed
 }
 
-/// Spawn the periodic background writeback kernel worker (wakes every 2 s).
+/// Spawn the periodic background writeback kernel worker.
+/// Wakes every 250 ms to check dirty watermarks (flushing immediately above 20%
+/// dirty RAM) and performs a full periodic flush every 2 s.
 #[cfg(not(host_model))]
 pub fn start_writeback_worker() {
     fn writeback_loop() -> ! {
+        let mut ticks = 0u32;
         loop {
-            crate::scheduler::sleep_ms(2000);
-            if DIRTY_PAGES.load(Ordering::Relaxed) > 0 {
+            crate::scheduler::sleep_ms(250);
+            ticks = ticks.wrapping_add(1);
+            let dirty = DIRTY_PAGES.load(Ordering::Relaxed);
+            if dirty >= dirty_bg_limit() || (dirty > 0 && ticks % 8 == 0) {
                 let _ = writeback_all();
             }
         }

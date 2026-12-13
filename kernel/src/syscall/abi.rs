@@ -16,6 +16,7 @@ pub const O_APPEND: u64 = 0o2000;
 pub const O_NONBLOCK: u64 = 0o4000;
 pub const O_CLOEXEC: u64 = 0o2000000;
 pub const O_DIRECTORY: u64 = 0o200000;
+pub const O_NOFOLLOW: u64 = 0o400000;
 
 /// Translate Linux `open` flags. Flags such as `O_NOCTTY` and `O_LARGEFILE`
 /// are accepted for callers that pass them.
@@ -34,6 +35,7 @@ pub fn open_flags(flags: u64) -> Result<OpenFlags, Errno> {
         (O_DIRECTORY, OpenFlags::DIRECTORY),
         (O_NONBLOCK, OpenFlags::NONBLOCK),
         (O_CLOEXEC, OpenFlags::CLOEXEC),
+        (O_NOFOLLOW, OpenFlags::NOFOLLOW),
     ] {
         if flags & bit != 0 {
             result = result | flag;
@@ -90,6 +92,27 @@ pub fn encode_stat(stat: &Stat) -> [u8; STAT_SIZE] {
     put(56, &4096u64.to_le_bytes()); // st_blksize
     put(64, &stat.size.div_ceil(512).to_le_bytes()); // st_blocks
     put(88, &super::time::encode_timespec(stat.mtime_ns)); // st_mtim
+    bytes
+}
+
+/// `sizeof(struct statfs)` on Linux x86_64.
+pub const STATFS_SIZE: usize = 120;
+
+/// Encode Linux x86_64 `struct statfs`.
+pub fn encode_statfs(stat: &crate::fs::inode::FsStat) -> [u8; STATFS_SIZE] {
+    let mut bytes = [0u8; STATFS_SIZE];
+    let mut put = |offset: usize, value: u64| {
+        bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+    };
+    put(0, stat.fs_type); // f_type
+    put(8, stat.bsize); // f_bsize
+    put(16, stat.blocks); // f_blocks
+    put(24, stat.bfree); // f_bfree
+    put(32, stat.bavail); // f_bavail
+    put(40, stat.files); // f_files
+    put(48, stat.ffree); // f_ffree
+    put(64, stat.namelen); // f_namelen
+    put(72, stat.bsize); // f_frsize
     bytes
 }
 

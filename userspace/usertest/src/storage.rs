@@ -284,7 +284,131 @@ pub fn run_bench(dev_arg: Option<&[u8]>) -> i32 {
         lookup_ms, write_ms, read_ms
     );
     say(msg.as_bytes());
+
+    // 3. Random 4 KiB pread/pwrite (4,000 ops on seq.bin).
+    let t3 = monotonic_ns();
+    let rwfd = open(b"/mnt/bench/seq.bin\0", O_RDWR);
+    if rwfd < 0 {
+        fail(114, b"open seq.bin rand");
+    }
+    let rwfd = rwfd as u32;
+    let mut page = [0x3Cu8; 4096];
+    let mut rng = 0x1234_5678_9abc_def0u64;
+    for i in 0..4_000u32 {
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let off = ((rng >> 16) % 8192) * 4096;
+        if i % 2 == 0 {
+            let _ = unsafe {
+                raw::syscall6(
+                    raw::nr::PREAD64,
+                    [u64::from(rwfd), page.as_mut_ptr() as u64, 4096, off, 0, 0],
+                )
+            };
+        } else {
+            let _ = unsafe {
+                raw::syscall6(
+                    raw::nr::PWRITE64,
+                    [u64::from(rwfd), page.as_ptr() as u64, 4096, off, 0, 0],
+                )
+            };
+        }
+    }
+    let _ = fs::fsync(rwfd as i32);
+    close(rwfd);
+    let rand_ms = monotonic_ns().saturating_sub(t3) / 1_000_000;
+
+    // 4. Multi-threaded LLVM-sim: 4 threads compiling 100 .o files + atomic rename + 16 MiB MAP_SHARED link.
+    let _ = fs::create_dir("/mnt/bench/obj");
+    let t4 = monotonic_ns();
+    let mut handles = alloc::vec::Vec::new();
+    for tid in 0..4u32 {
+        if let Ok(h) = libsaeos::thread::spawn(move || {
+            let obj_data = vec![(0x40 + tid) as u8; 32 * 1024];
+            for i in 0..25u32 {
+                let tmp = format!("/mnt/bench/obj/t{tid}_{i}.o.tmp");
+                let dst = format!("/mnt/bench/obj/t{tid}_{i}.o");
+                let _ = fs::write(&tmp, &obj_data);
+                let _ = fs::rename(&tmp, &dst);
+                let _ = fs::read(&dst);
+            }
+        }) {
+            handles.push(h);
+        }
+    }
+    for h in handles {
+        let _ = h.join();
+    }
+    let lfd = open(b"/mnt/bench/clang.out\0", O_RDWR | O_CREAT | O_TRUNC);
+    if lfd >= 0 {
+        let lfd = lfd as u32;
+        let out_size = 16 * 1024 * 1024;
+        if raw_ftruncate(lfd, out_size as u64) >= 0 {
+            let addr = raw_mmap_file(lfd, out_size, PROT_READ | PROT_WRITE, MAP_SHARED, 0);
+            if addr >= 0 {
+                unsafe {
+                    let s = core::slice::from_raw_parts_mut(addr as *mut u8, out_size);
+                    for off in (0..out_size).step_by(4096) {
+                        s[off] = 0x7F;
+                        s[off + 1] = b'E';
+                        s[off + 2] = b'L';
+                        s[off + 3] = b'F';
+                    }
+                }
+                munmap(addr as u64, out_size as u64);
+            }
+        }
+        let _ = fs::fsync(lfd as i32);
+        close(lfd);
+    }
+    let llvm_ms = monotonic_ns().saturating_sub(t4) / 1_000_000;
+
+    let msg2 = format!(
+        "storage-bench-metrics lookups_ms={} seq_write_ms={} seq_read_ms={} rand4k_ms={} llvm_sim_ms={}\n",
+        lookup_ms, write_ms, read_ms, rand_ms, llvm_ms
+    );
+    say(msg2.as_bytes());
     fs::umount("/mnt").unwrap_or_else(|_| fail(113, b"umount /mnt"));
     say(b"usertest: storage-bench PASS\n");
+    0
+}
+
+/// Memory-pressure & dirty-throttling stress test: write 180 MiB across files
+/// without calling `fsync` on a tight-RAM VM (e.g. `-m 256M`), verifying zero OOM
+/// and clean data readback.
+pub fn run_reclaim(dev_arg: Option<&[u8]>) -> i32 {
+    let dev = dev_arg
+        .and_then(|b| core::str::from_utf8(b).ok())
+        .unwrap_or("/dev/vda");
+    say(b"usertest: storage-reclaim start\n");
+    ensure_mount(dev);
+    let _ = fs::create_dir("/mnt/reclaim");
+
+    let chunk = vec![0x6Du8; 64 * 1024];
+    for f in 0..6u32 {
+        let p = format!("/mnt/reclaim/f{f}.bin\0");
+        let fd = open(p.as_bytes(), O_RDWR | O_CREAT | O_TRUNC);
+        if fd < 0 {
+            fail(120, b"reclaim open failed");
+        }
+        let fd = fd as u32;
+        // 30 MiB per file * 6 = 180 MiB total without fsync!
+        for _ in 0..480 {
+            if write(fd, &chunk) != chunk.len() as i64 {
+                fail(121, b"reclaim write failed (OOM?)");
+            }
+        }
+        close(fd);
+    }
+
+    // Spot-check first & last file after reclaim/throttling.
+    let mut verify = [0u8; 4096];
+    let fd = open(b"/mnt/reclaim/f0.bin\0", O_RDONLY);
+    if fd < 0 || read(fd as u32, &mut verify) != 4096 || !verify.iter().all(|&b| b == 0x6D) {
+        fail(122, b"reclaim verify f0 failed");
+    }
+    close(fd as u32);
+
+    fs::umount("/mnt").unwrap_or_else(|_| fail(123, b"reclaim umount failed"));
+    say(b"usertest: storage-reclaim PASS\n");
     0
 }

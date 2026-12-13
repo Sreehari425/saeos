@@ -84,6 +84,7 @@ fn main(args: Args) -> i32 {
         Some(b"storage-write") => return storage::run_write(args.get(2)),
         Some(b"storage-verify") => return storage::run_verify(args.get(2)),
         Some(b"storage-bench") => return storage::run_bench(args.get(2)),
+        Some(b"storage-reclaim") => return storage::run_reclaim(args.get(2)),
         Some(b"ssh-window") => return ssh::run(true),
         Some(b"ssh-relay") => return ssh::run(false),
         Some(b"terminal-io") => return terminal_io::run(),

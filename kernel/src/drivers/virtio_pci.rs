@@ -269,6 +269,21 @@ mod registers {
         }
 
         #[allow(dead_code)]
+        pub(crate) fn read_config_u16(
+            self,
+            device: &PciDevice,
+            field: u32,
+        ) -> Result<u16, &'static str> {
+            let aligned = field & !3;
+            let shift = (field & 3) * 8;
+            if field & 1 != 0 {
+                return Err("unaligned VirtIO u16 config field");
+            }
+            let word = self.read_config_u32(device, aligned)?;
+            Ok(((word >> shift) & 0xffff) as u16)
+        }
+
+        #[allow(dead_code)]
         pub(crate) fn read_config_u32(
             self,
             device: &PciDevice,

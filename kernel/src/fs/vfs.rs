@@ -12,7 +12,7 @@ use super::credentials::{Credentials, EXECUTE, Permissions, READ, WRITE};
 use super::dcache::{Dcache, DcacheHit};
 use super::errno::{Errno, FsResult};
 use super::file::{Fd, FileTable, OpenFile, OpenFlags, Whence};
-use super::inode::{DirEntry, FileSystem, Inode, InodeKind, NAME_MAX, Stat};
+use super::inode::{DirEntry, FileSystem, FsStat, Inode, InodeKind, NAME_MAX, Stat};
 use super::lock::SleepRwLock;
 use alloc::collections::VecDeque;
 use alloc::string::{String, ToString};
@@ -433,6 +433,64 @@ impl Vfs {
         file.inode.sync(data_only)
     }
 
+    pub fn statfs(&self, path: &str, credentials: &Credentials) -> FsResult<FsStat> {
+        let (inode, _) = self.walk(path, credentials)?;
+        let fs_id = inode.stat().fs_id;
+        let mounts = self.mounts.read();
+        mounts
+            .iter()
+            .find(|m| m.root.stat().fs_id == fs_id)
+            .map(|m| m.filesystem.statfs())
+            .ok_or(Errno::ENOENT)
+    }
+
+    pub fn fstatfs(&self, files: &FileTable, fd: Fd) -> FsResult<FsStat> {
+        let file = files.get(fd)?;
+        let fs_id = file.inode.stat().fs_id;
+        let mounts = self.mounts.read();
+        mounts
+            .iter()
+            .find(|m| m.root.stat().fs_id == fs_id)
+            .map(|m| m.filesystem.statfs())
+            .ok_or(Errno::EBADF)
+    }
+
+    pub fn set_times_as(
+        &self,
+        path: &str,
+        atime_ns: Option<u64>,
+        mtime_ns: Option<u64>,
+        follow_symlinks: bool,
+        credentials: &Credentials,
+    ) -> FsResult<()> {
+        let (inode, _) = if follow_symlinks {
+            self.walk(path, credentials)?
+        } else {
+            self.walk_nofollow(path, credentials)?
+        };
+        let perms = inode.permissions();
+        if credentials.uid != 0 && credentials.uid != perms.uid {
+            perms.check(credentials, WRITE)?;
+        }
+        inode.set_times(atime_ns, mtime_ns)
+    }
+
+    pub fn fset_times(
+        &self,
+        files: &FileTable,
+        fd: Fd,
+        atime_ns: Option<u64>,
+        mtime_ns: Option<u64>,
+        credentials: &Credentials,
+    ) -> FsResult<()> {
+        let file = files.get(fd)?;
+        let perms = file.inode.permissions();
+        if credentials.uid != 0 && credentials.uid != perms.uid {
+            perms.check(credentials, WRITE)?;
+        }
+        file.inode.set_times(atime_ns, mtime_ns)
+    }
+
     pub fn access(&self, path: &str, mode: u16, credentials: &Credentials) -> FsResult<()> {
         let (inode, _) = self.walk(path, credentials)?;
         let permissions = inode.permissions();
@@ -518,12 +576,27 @@ impl Vfs {
         if !flags.contains(OpenFlags::READ) && !flags.contains(OpenFlags::WRITE) {
             return Err(Errno::EINVAL);
         }
-        let (inode, created) = match self.walk(path, credentials) {
-            Ok((inode, _)) => {
+        let follow = !flags.contains(OpenFlags::NOFOLLOW);
+        // POSIX: `O_CREAT | O_EXCL` on a dangling symlink must fail with `EEXIST`.
+        if flags.contains(OpenFlags::CREATE | OpenFlags::EXCL)
+            && self.walk_nofollow(path, credentials).is_ok()
+        {
+            return Err(Errno::EEXIST);
+        }
+        let walk_res = if follow {
+            self.walk(path, credentials)
+        } else {
+            self.walk_nofollow(path, credentials)
+        };
+        let (inode, normalized, created) = match walk_res {
+            Ok((inode, normalized)) => {
                 if flags.contains(OpenFlags::CREATE | OpenFlags::EXCL) {
                     return Err(Errno::EEXIST);
                 }
-                (inode, false)
+                if !follow && inode.kind() == InodeKind::Symlink {
+                    return Err(Errno::ELOOP);
+                }
+                (inode, normalized, false)
             }
             Err(Errno::ENOENT) if flags.contains(OpenFlags::CREATE) => {
                 if path.ends_with('/') {
@@ -537,12 +610,12 @@ impl Vfs {
                 {
                     Ok(inode) => {
                         self.invalidate_dentry(&parent.directory, &parent.name);
-                        (inode, true)
+                        (inode, parent.path, true)
                     }
                     // Lost a race with another creator.
                     Err(Errno::EEXIST) if !flags.contains(OpenFlags::EXCL) => {
                         self.invalidate_dentry(&parent.directory, &parent.name);
-                        (parent.directory.lookup(&parent.name)?, false)
+                        (parent.directory.lookup(&parent.name)?, parent.path, false)
                     }
                     Err(error) => return Err(error),
                 }
@@ -576,7 +649,7 @@ impl Vfs {
             InodeKind::Socket | InodeKind::Pipe => return Err(Errno::EOPNOTSUPP),
         }
         let session = inode.open(flags, credentials)?;
-        files.insert(OpenFile::from_open(inode, session, flags))
+        files.insert(OpenFile::from_open(inode, session, flags, Some(normalized)))
     }
 
     pub fn close(&self, files: &FileTable, fd: Fd) -> FsResult<()> {
@@ -597,6 +670,15 @@ impl Vfs {
             return file.inode.read_stream(buf, file.nonblocking());
         }
         let mut offset = file.offset.lock();
+        if file.inode.kind() == InodeKind::File
+            && !buf.is_empty()
+            && let Some((ra_start, ra_pages)) = file.advance_readahead(*offset / 4096)
+        {
+            let fetched = file.inode.advise_readahead(ra_start, ra_pages);
+            if fetched > 0 {
+                file.note_readahead(ra_start + u64::from(fetched));
+            }
+        }
         let count = file.inode.read_at(*offset, buf)?;
         *offset += count as u64;
         Ok(count)

@@ -1,10 +1,10 @@
 //! Modern VirtIO 1.0 PCI block device driver (`virtio-blk`).
 //!
-//! Supports pipelined in-flight requests, multi-descriptor scatter-gather DMA
+//! Supports multi-queue (`VIRTIO_BLK_F_MQ`) per-CPU virtqueues with MSI-X
+//! affinity, pipelined in-flight requests, multi-descriptor scatter-gather DMA
 //! (zero-copy over direct-mapped frames when the IOMMU is bypassed, and a
 //! pre-mapped per-slot DMA pool when `VIRTIO_F_ACCESS_PLATFORM` is active),
-//! MSI-X completion interrupts with `VIRTIO_RING_F_EVENT_IDX`, and
-//! `VIRTIO_BLK_T_FLUSH` durability barriers.
+//! `VIRTIO_RING_F_EVENT_IDX`, and `VIRTIO_BLK_T_FLUSH` durability barriers.
 
 /// VirtIO block request types (VirtIO 1.0 §5.2.6).
 pub const REQ_IN: u32 = 0;
@@ -22,6 +22,7 @@ pub const F_SEG_MAX: u32 = 1 << 2;
 pub const F_RO: u32 = 1 << 5;
 pub const F_BLK_SIZE: u32 = 1 << 6;
 pub const F_FLUSH: u32 = 1 << 9;
+pub const F_MQ: u32 = 1 << 12;
 pub const F_RING_EVENT_IDX: u32 = 1 << 29;
 
 /// VirtIO split-ring descriptor flags.
@@ -52,7 +53,6 @@ impl RingLayout {
         let q = queue_size as u64;
         let desc_offset = 0;
         let avail_offset = q * 16;
-        // Align used ring to a 64-byte cache line boundary (also satisfies 4-byte spec alignment).
         let avail_end = avail_offset + 6 + q * 2;
         let used_offset = (avail_end + 63) & !63;
         let used_end = used_offset + 6 + q * 8;
@@ -79,11 +79,11 @@ pub const fn encode_header(req_type: u32, sector: u64) -> [u8; 16] {
 #[cfg(not(host_model))]
 mod driver {
     use super::{
-        DESC_F_NEXT, DESC_F_WRITE, F_BLK_SIZE, F_FLUSH, F_RING_EVENT_IDX, F_RO, F_SEG_MAX,
+        DESC_F_NEXT, DESC_F_WRITE, F_BLK_SIZE, F_FLUSH, F_MQ, F_RING_EVENT_IDX, F_RO, F_SEG_MAX,
         F_SIZE_MAX, REQ_FLUSH, REQ_IN, REQ_OUT, RingLayout, STATUS_OK, STATUS_UNSUPP,
         encode_header, vring_need_event,
     };
-    use crate::arch::x86_64::cpu;
+    use crate::arch::x86_64::{cpu, percpu};
     use crate::drivers::pci::{self, device::PciDevice};
     use crate::drivers::virtio_pci::{Transport, read, write};
     use crate::fs::block::{
@@ -97,17 +97,17 @@ mod driver {
     use crate::sync::IrqSpinMutex;
     use crate::task::{DYNAMIC_WAIT_ID_BASE, WaitQueue};
     use alloc::format;
-    use alloc::string::String;
     use alloc::sync::Arc;
     use alloc::vec;
     use alloc::vec::Vec;
     use core::sync::atomic::{AtomicU8, Ordering, fence};
 
-    const MAX_DISKS: usize = 8;
+    const MAX_DISKS: usize = 4;
+    const MAX_QUEUES_PER_DISK: usize = 8;
     const MAX_QUEUE_SIZE: u16 = 256;
-    const MAX_SLOTS: usize = 32;
+    const MAX_SLOTS_PER_QUEUE: usize = 16;
     const STAGING_BYTES: usize = 64 * 1024;
-    const CTRL_STRIDE: usize = 64; // 16-byte header + 1-byte status, cache-line padded
+    const CTRL_STRIDE: usize = 64;
     const STATUS_OFFSET: usize = 16;
 
     const SLOT_FREE: u8 = 0;
@@ -118,12 +118,11 @@ mod driver {
         state: AtomicU8,
         status: AtomicU8,
         wait: IrqSpinMutex<WaitQueue>,
-        /// Pre-mapped staging buffer used when IOMMU is active or when caller
-        /// slices cannot be mapped directly as zero-copy scatter-gather pages.
         staging: DmaBuffer,
     }
 
     struct QueueState {
+        queue_index: u16,
         ring_dma: DmaBuffer,
         layout: RingLayout,
         ctrl_dma: DmaBuffer,
@@ -175,10 +174,8 @@ mod driver {
             }
             let mut allocated = [0u16; 64];
             debug_assert!(descs.len() <= allocated.len());
-            for (i, slot_desc) in allocated.iter_mut().take(descs.len()).enumerate() {
-                let d = self.free_descs.pop().unwrap();
-                *slot_desc = d;
-                let _ = i;
+            for slot_desc in allocated.iter_mut().take(descs.len()) {
+                *slot_desc = self.free_descs.pop().unwrap();
             }
             for i in 0..descs.len() {
                 let (addr, len, mut flags) = descs[i];
@@ -209,11 +206,10 @@ mod driver {
             let should_notify = if self.event_idx {
                 vring_need_event(self.read_avail_event(), new_idx, old_idx)
             } else {
-                // Check VRING_USED_F_NO_NOTIFY (bit 0 of used.flags).
                 read::<u16>(base, self.layout.used_offset) & 1 == 0
             };
             if should_notify {
-                write(self.notify, 0, 0u16);
+                write(self.notify, 0, self.queue_index);
             }
             Ok(())
         }
@@ -226,8 +222,7 @@ mod driver {
             }
         }
 
-        /// Drain all completed used-ring entries and return `(slot_index, status)` pairs.
-        fn drain_used(&mut self, completed: &mut [(usize, u8); MAX_SLOTS]) -> usize {
+        fn drain_used(&mut self, completed: &mut [(usize, u8); MAX_SLOTS_PER_QUEUE]) -> usize {
             self.ring_dma.sync_for_cpu();
             let base = self.base();
             let mut count = 0;
@@ -261,67 +256,15 @@ mod driver {
         }
     }
 
-    pub struct VirtioBlkDevice {
-        id: u64,
-        transport: Transport,
-        block_size: usize,
-        blocks: u64,
-        read_only: bool,
-        has_flush: bool,
-        seg_max: usize,
-        size_max: usize,
-        msix_enabled: bool,
-        _msix: Option<pci::Msix>,
+    struct BlkQueue {
         slots: Vec<RequestSlot>,
         slot_wait: IrqSpinMutex<WaitQueue>,
         queue: IrqSpinMutex<QueueState>,
     }
 
-    static DISKS: [IrqSpinMutex<Option<Arc<VirtioBlkDevice>>>; MAX_DISKS] = [
-        IrqSpinMutex::new(None),
-        IrqSpinMutex::new(None),
-        IrqSpinMutex::new(None),
-        IrqSpinMutex::new(None),
-        IrqSpinMutex::new(None),
-        IrqSpinMutex::new(None),
-        IrqSpinMutex::new(None),
-        IrqSpinMutex::new(None),
-    ];
-
-    macro_rules! disk_irq_handler {
-        ($name:ident, $idx:expr) => {
-            fn $name(_vector: u8) {
-                handle_irq($idx);
-            }
-        };
-    }
-
-    disk_irq_handler!(irq_0, 0);
-    disk_irq_handler!(irq_1, 1);
-    disk_irq_handler!(irq_2, 2);
-    disk_irq_handler!(irq_3, 3);
-    disk_irq_handler!(irq_4, 4);
-    disk_irq_handler!(irq_5, 5);
-    disk_irq_handler!(irq_6, 6);
-    disk_irq_handler!(irq_7, 7);
-
-    const IRQ_HANDLERS: [fn(u8); MAX_DISKS] =
-        [irq_0, irq_1, irq_2, irq_3, irq_4, irq_5, irq_6, irq_7];
-
-    fn handle_irq(disk_index: usize) {
-        let dev = {
-            let guard = DISKS[disk_index].lock();
-            match guard.as_ref() {
-                Some(d) => d.clone(),
-                None => return,
-            }
-        };
-        dev.complete_used();
-    }
-
-    impl VirtioBlkDevice {
+    impl BlkQueue {
         fn complete_used(&self) {
-            let mut completed = [(0usize, 0u8); MAX_SLOTS];
+            let mut completed = [(0usize, 0u8); MAX_SLOTS_PER_QUEUE];
             let count = {
                 let mut q = self.queue.lock();
                 q.drain_used(&mut completed)
@@ -334,7 +277,7 @@ mod driver {
             }
         }
 
-        fn acquire_slot(&self) -> usize {
+        fn acquire_slot(&self, msix_enabled: bool) -> usize {
             loop {
                 if let Some(slot) = self.queue.lock().free_slots.pop() {
                     self.slots[slot]
@@ -342,7 +285,7 @@ mod driver {
                         .store(SLOT_PENDING, Ordering::Release);
                     return slot;
                 }
-                if self.msix_enabled && cpu::interrupts_enabled() {
+                if msix_enabled && cpu::interrupts_enabled() {
                     wait_event(&self.slot_wait, || !self.queue.lock().free_slots.is_empty());
                 } else {
                     self.complete_used();
@@ -357,9 +300,9 @@ mod driver {
             wake_one(&self.slot_wait);
         }
 
-        fn wait_slot(&self, slot_id: usize) -> FsResult<()> {
+        fn wait_slot(&self, slot_id: usize, msix_enabled: bool) -> FsResult<()> {
             let slot = &self.slots[slot_id];
-            if self.msix_enabled && cpu::interrupts_enabled() {
+            if msix_enabled && cpu::interrupts_enabled() {
                 wait_event(&slot.wait, || {
                     slot.state.load(Ordering::Acquire) == SLOT_DONE
                 });
@@ -377,22 +320,22 @@ mod driver {
             }
         }
 
-        /// Submit a single request using `slot_id`'s pre-mapped staging buffer (IOMMU / bounce path).
         fn execute_staged(
             &self,
+            transport: Transport,
+            msix_enabled: bool,
             req_type: u32,
             sector: u64,
             data_len: usize,
             write_fn: Option<&dyn Fn(&mut [u8])>,
             read_fn: Option<&dyn Fn(&[u8])>,
         ) -> FsResult<()> {
-            if !self.transport.ready() {
+            if !transport.ready() {
                 return Err(Errno::EIO);
             }
-            let slot_id = self.acquire_slot();
+            let slot_id = self.acquire_slot(msix_enabled);
             let slot = &self.slots[slot_id];
             if let Some(fill) = write_fn {
-                // SAFETY: slot_id is exclusively owned by this caller until release_slot.
                 let staging =
                     unsafe { core::slice::from_raw_parts_mut(slot.staging.as_ptr(), data_len) };
                 fill(staging);
@@ -428,7 +371,7 @@ mod driver {
                 if result.is_ok() {
                     break;
                 }
-                if self.msix_enabled && cpu::interrupts_enabled() {
+                if msix_enabled && cpu::interrupts_enabled() {
                     wait_event(&self.slot_wait, || self.queue.lock().free_descs.len() >= 3);
                 } else {
                     self.complete_used();
@@ -436,7 +379,7 @@ mod driver {
                 }
             }
 
-            let outcome = self.wait_slot(slot_id);
+            let outcome = self.wait_slot(slot_id, msix_enabled);
             if outcome.is_ok()
                 && let Some(extract) = read_fn
             {
@@ -449,17 +392,18 @@ mod driver {
             outcome
         }
 
-        /// Zero-copy scatter-gather fast path (used when IOMMU is bypassed).
         fn execute_zero_copy(
             &self,
+            transport: Transport,
+            msix_enabled: bool,
             req_type: u32,
             sector: u64,
             segments: &[(u64, u32)],
         ) -> FsResult<()> {
-            if !self.transport.ready() {
+            if !transport.ready() {
                 return Err(Errno::EIO);
             }
-            let slot_id = self.acquire_slot();
+            let slot_id = self.acquire_slot(msix_enabled);
             let hdr = encode_header(req_type, sector);
             let data_flags = if req_type == REQ_IN { DESC_F_WRITE } else { 0 };
             let needed = segments.len() + 2;
@@ -494,7 +438,7 @@ mod driver {
                 } else {
                     drop(q);
                 }
-                if self.msix_enabled && cpu::interrupts_enabled() {
+                if msix_enabled && cpu::interrupts_enabled() {
                     wait_event(&self.slot_wait, || {
                         self.queue.lock().free_descs.len() >= needed
                     });
@@ -504,15 +448,83 @@ mod driver {
                 }
             }
 
-            let outcome = self.wait_slot(slot_id);
+            let outcome = self.wait_slot(slot_id, msix_enabled);
             fence(Ordering::SeqCst);
             self.release_slot(slot_id);
             outcome
         }
+    }
 
-        /// Translate a slice into physical page-bounded DMA segments, splitting
-        /// across 4 KiB page boundaries. Returns `None` if any address fails
-        /// translation or exceeds descriptor limits.
+    pub struct VirtioBlkDevice {
+        id: u64,
+        transport: Transport,
+        block_size: usize,
+        blocks: u64,
+        read_only: bool,
+        has_flush: bool,
+        seg_max: usize,
+        size_max: usize,
+        msix_enabled: bool,
+        _msix: Option<pci::Msix>,
+        queues: Vec<BlkQueue>,
+    }
+
+    static DISKS: [IrqSpinMutex<Option<Arc<VirtioBlkDevice>>>; MAX_DISKS] = [
+        IrqSpinMutex::new(None),
+        IrqSpinMutex::new(None),
+        IrqSpinMutex::new(None),
+        IrqSpinMutex::new(None),
+    ];
+
+    macro_rules! disk_queue_handlers {
+        ($disk:expr, $($q:expr => $name:ident),* $(,)?) => {
+            $(
+                fn $name(_vector: u8) {
+                    handle_irq($disk, $q);
+                }
+            )*
+        };
+    }
+
+    disk_queue_handlers!(0, 0 => irq_d0_q0, 1 => irq_d0_q1, 2 => irq_d0_q2, 3 => irq_d0_q3, 4 => irq_d0_q4, 5 => irq_d0_q5, 6 => irq_d0_q6, 7 => irq_d0_q7);
+    disk_queue_handlers!(1, 0 => irq_d1_q0, 1 => irq_d1_q1, 2 => irq_d1_q2, 3 => irq_d1_q3, 4 => irq_d1_q4, 5 => irq_d1_q5, 6 => irq_d1_q6, 7 => irq_d1_q7);
+    disk_queue_handlers!(2, 0 => irq_d2_q0, 1 => irq_d2_q1, 2 => irq_d2_q2, 3 => irq_d2_q3, 4 => irq_d2_q4, 5 => irq_d2_q5, 6 => irq_d2_q6, 7 => irq_d2_q7);
+    disk_queue_handlers!(3, 0 => irq_d3_q0, 1 => irq_d3_q1, 2 => irq_d3_q2, 3 => irq_d3_q3, 4 => irq_d3_q4, 5 => irq_d3_q5, 6 => irq_d3_q6, 7 => irq_d3_q7);
+
+    const IRQ_HANDLERS: [[fn(u8); MAX_QUEUES_PER_DISK]; MAX_DISKS] = [
+        [
+            irq_d0_q0, irq_d0_q1, irq_d0_q2, irq_d0_q3, irq_d0_q4, irq_d0_q5, irq_d0_q6, irq_d0_q7,
+        ],
+        [
+            irq_d1_q0, irq_d1_q1, irq_d1_q2, irq_d1_q3, irq_d1_q4, irq_d1_q5, irq_d1_q6, irq_d1_q7,
+        ],
+        [
+            irq_d2_q0, irq_d2_q1, irq_d2_q2, irq_d2_q3, irq_d2_q4, irq_d2_q5, irq_d2_q6, irq_d2_q7,
+        ],
+        [
+            irq_d3_q0, irq_d3_q1, irq_d3_q2, irq_d3_q3, irq_d3_q4, irq_d3_q5, irq_d3_q6, irq_d3_q7,
+        ],
+    ];
+
+    fn handle_irq(disk_index: usize, queue_index: usize) {
+        let dev = {
+            let guard = DISKS[disk_index].lock();
+            match guard.as_ref() {
+                Some(d) => d.clone(),
+                None => return,
+            }
+        };
+        if let Some(q) = dev.queues.get(queue_index) {
+            q.complete_used();
+        }
+    }
+
+    impl VirtioBlkDevice {
+        fn current_queue(&self) -> &BlkQueue {
+            let idx = percpu::cpu_index() % self.queues.len();
+            &self.queues[idx]
+        }
+
         fn collect_phys_segments(
             &self,
             ptrs: &[(*const u8, usize)],
@@ -526,7 +538,6 @@ mod driver {
                     let page_off = (va & 0xfff) as usize;
                     let chunk = remaining.min(4096 - page_off).min(self.size_max);
                     let phys = translate_kernel(VirtAddr(va))?.0;
-                    // Merge with previous segment if physically contiguous and within size_max.
                     if count > 0
                         && out[count - 1].0 + u64::from(out[count - 1].1) == phys
                         && (out[count - 1].1 as usize) + chunk <= self.size_max
@@ -601,6 +612,7 @@ mod driver {
                 return Err(Errno::EINVAL);
             }
             let base_sector = self.validate_range(start_block, total)?;
+            let queue = self.current_queue();
 
             if !self.transport.uses_iommu() && bufs.len() <= 62 {
                 let mut ptrs = [(core::ptr::null::<u8>(), 0usize); 62];
@@ -610,11 +622,16 @@ mod driver {
                 let mut segs = [(0u64, 0u32); 62];
                 if let Some(seg_count) = self.collect_phys_segments(&ptrs[..bufs.len()], &mut segs)
                 {
-                    return self.execute_zero_copy(REQ_IN, base_sector, &segs[..seg_count]);
+                    return queue.execute_zero_copy(
+                        self.transport,
+                        self.msix_enabled,
+                        REQ_IN,
+                        base_sector,
+                        &segs[..seg_count],
+                    );
                 }
             }
 
-            // Pre-mapped staging path (IOMMU active or very large scatter list).
             let mut sector = base_sector;
             let mut slice_idx = 0usize;
             let mut slice_off = 0usize;
@@ -635,13 +652,14 @@ mod driver {
                 }
                 let chunk_len = remaining_bytes - (remaining_bytes % self.block_size);
                 let dst_buf = vec![0u8; chunk_len];
-                self.execute_staged(
+                queue.execute_staged(
+                    self.transport,
+                    self.msix_enabled,
                     REQ_IN,
                     sector,
                     chunk_len,
                     None,
                     Some(&|src| {
-                        // Copy directly into dst_buf inside callback.
                         let dst_ptr = dst_buf.as_ptr() as *mut u8;
                         unsafe {
                             core::ptr::copy_nonoverlapping(src.as_ptr(), dst_ptr, chunk_len);
@@ -677,6 +695,7 @@ mod driver {
                 return Err(Errno::EINVAL);
             }
             let base_sector = self.validate_range(start_block, total)?;
+            let queue = self.current_queue();
 
             if !self.transport.uses_iommu() && bufs.len() <= 62 {
                 let mut ptrs = [(core::ptr::null::<u8>(), 0usize); 62];
@@ -686,7 +705,13 @@ mod driver {
                 let mut segs = [(0u64, 0u32); 62];
                 if let Some(seg_count) = self.collect_phys_segments(&ptrs[..bufs.len()], &mut segs)
                 {
-                    return self.execute_zero_copy(REQ_OUT, base_sector, &segs[..seg_count]);
+                    return queue.execute_zero_copy(
+                        self.transport,
+                        self.msix_enabled,
+                        REQ_OUT,
+                        base_sector,
+                        &segs[..seg_count],
+                    );
                 }
             }
 
@@ -711,7 +736,9 @@ mod driver {
                 chunk_len -= chunk_len % self.block_size;
                 let start_si = slice_idx;
                 let start_so = slice_off;
-                self.execute_staged(
+                queue.execute_staged(
+                    self.transport,
+                    self.msix_enabled,
                     REQ_OUT,
                     sector,
                     chunk_len,
@@ -751,7 +778,15 @@ mod driver {
             if !self.has_flush || self.read_only {
                 return Ok(());
             }
-            self.execute_staged(REQ_FLUSH, 0, 0, None, None)
+            self.current_queue().execute_staged(
+                self.transport,
+                self.msix_enabled,
+                REQ_FLUSH,
+                0,
+                0,
+                None,
+                None,
+            )
         }
     }
 
@@ -765,7 +800,8 @@ mod driver {
         };
 
         let mut transport = Transport::open(device)?;
-        let optional = F_SIZE_MAX | F_SEG_MAX | F_RO | F_BLK_SIZE | F_FLUSH | F_RING_EVENT_IDX;
+        let optional =
+            F_SIZE_MAX | F_SEG_MAX | F_RO | F_BLK_SIZE | F_FLUSH | F_MQ | F_RING_EVENT_IDX;
         let accepted = match transport.negotiate_features(optional) {
             Ok(f) => f,
             Err(e) => {
@@ -795,66 +831,111 @@ mod driver {
         } else {
             512
         };
+        let device_queues = if accepted & F_MQ != 0 {
+            usize::from(transport.read_config_u16(device, 0x22)?).max(1)
+        } else {
+            1
+        };
+        let online_cpus = percpu::online_count().max(1);
+        let num_queues = device_queues.min(online_cpus).min(MAX_QUEUES_PER_DISK);
+
         let sectors_per_block = (block_size / 512) as u64;
         let blocks = capacity_sectors / sectors_per_block;
         let read_only = accepted & F_RO != 0;
         let has_flush = accepted & F_FLUSH != 0;
         let event_idx = accepted & F_RING_EVENT_IDX != 0;
 
-        let max_q = transport.queue_max_size(0)?;
-        let queue_size = max_q.min(MAX_QUEUE_SIZE);
-        let queue_size = if queue_size.is_power_of_two() {
-            queue_size
-        } else {
-            1u16 << (15 - queue_size.leading_zeros())
+        // Allocate one MSI-X vector per queue with per-CPU affinity; fall back to
+        // single-queue MSI-X or polled mode if fewer vectors are available.
+        let mut active_queues = num_queues;
+        let mut msix_handlers: Vec<(&'static str, fn(u8), usize)> = (0..active_queues)
+            .map(|q| ("virtio-blk", IRQ_HANDLERS[disk_index][q], q % online_cpus))
+            .collect();
+        let msix = match pci::enable_msix_with_affinity(device, &msix_handlers) {
+            Ok(m) => Some(m),
+            Err(_) if active_queues > 1 => {
+                active_queues = 1;
+                msix_handlers.truncate(1);
+                pci::enable_msix_with_affinity(device, &msix_handlers).ok()
+            }
+            Err(_) => None,
         };
-        let layout = RingLayout::new(queue_size).ok_or("invalid VirtIO queue size")?;
-
-        let msix = pci::enable_msix(device, &[("virtio-blk", IRQ_HANDLERS[disk_index])]).ok();
-        let msix_enabled = if msix.is_some() {
+        let mut msix_enabled = msix.is_some();
+        if msix_enabled {
             let _ = transport.set_msix_config_vector(0xffff);
-            transport.set_queue_msix_vector(0, 0).is_ok()
-        } else {
-            false
-        };
+        }
 
-        let notify = transport.select_queue(device, 0, queue_size)?;
-        let ring_dma = transport
-            .alloc_dma(layout.total_bytes, DmaConstraints::BELOW_4G)
-            .map_err(|_| "failed to allocate VirtIO block ring DMA")?;
-        let slot_count = (usize::from(queue_size) / 4).clamp(1, MAX_SLOTS);
-        let ctrl_dma = transport
-            .alloc_dma(slot_count * CTRL_STRIDE, DmaConstraints::BELOW_4G)
-            .map_err(|_| "failed to allocate VirtIO block control DMA")?;
+        let mut queues = Vec::with_capacity(active_queues);
+        let mut slot_count_report = 0usize;
+        for q_idx in 0..active_queues as u16 {
+            let max_q = transport.queue_max_size(q_idx)?;
+            let queue_size = max_q.min(MAX_QUEUE_SIZE);
+            let queue_size = if queue_size.is_power_of_two() {
+                queue_size
+            } else {
+                1u16 << (15 - queue_size.leading_zeros())
+            };
+            let layout = RingLayout::new(queue_size).ok_or("invalid VirtIO queue size")?;
+            if msix_enabled && transport.set_queue_msix_vector(q_idx, q_idx).is_err() {
+                msix_enabled = false;
+            }
+            let notify = transport.select_queue(device, q_idx, queue_size)?;
+            let ring_dma = transport
+                .alloc_dma(layout.total_bytes, DmaConstraints::BELOW_4G)
+                .map_err(|_| "failed to allocate VirtIO block ring DMA")?;
+            let slot_count = (usize::from(queue_size) / 4).clamp(1, MAX_SLOTS_PER_QUEUE);
+            slot_count_report = slot_count;
+            let ctrl_dma = transport
+                .alloc_dma(slot_count * CTRL_STRIDE, DmaConstraints::BELOW_4G)
+                .map_err(|_| "failed to allocate VirtIO block control DMA")?;
 
-        let mut slots = Vec::with_capacity(slot_count);
-        for _ in 0..slot_count {
-            let staging = transport
-                .alloc_dma(STAGING_BYTES, DmaConstraints::BELOW_4G)
-                .map_err(|_| "failed to allocate VirtIO block staging DMA")?;
-            slots.push(RequestSlot {
-                state: AtomicU8::new(SLOT_FREE),
-                status: AtomicU8::new(0),
-                wait: IrqSpinMutex::new(WaitQueue::new(DYNAMIC_WAIT_ID_BASE)),
-                staging,
+            let mut slots = Vec::with_capacity(slot_count);
+            for _ in 0..slot_count {
+                let staging = transport
+                    .alloc_dma(STAGING_BYTES, DmaConstraints::BELOW_4G)
+                    .map_err(|_| "failed to allocate VirtIO block staging DMA")?;
+                slots.push(RequestSlot {
+                    state: AtomicU8::new(SLOT_FREE),
+                    status: AtomicU8::new(0),
+                    wait: IrqSpinMutex::new(WaitQueue::new(DYNAMIC_WAIT_ID_BASE)),
+                    staging,
+                });
+            }
+
+            if !msix_enabled {
+                write(ring_dma.as_ptr() as u64, layout.avail_offset, 1u16);
+            }
+            ring_dma.sync_for_device();
+            let ring_phys = ring_dma.device_address().0;
+            transport.enable_queue(
+                ring_phys + layout.desc_offset,
+                ring_phys + layout.avail_offset,
+                ring_phys + layout.used_offset,
+            );
+
+            let free_descs: Vec<u16> = (0..queue_size).rev().collect();
+            let free_slots: Vec<usize> = (0..slot_count).rev().collect();
+            queues.push(BlkQueue {
+                slots,
+                slot_wait: IrqSpinMutex::new(WaitQueue::new(DYNAMIC_WAIT_ID_BASE)),
+                queue: IrqSpinMutex::new(QueueState {
+                    queue_index: q_idx,
+                    ring_dma,
+                    layout,
+                    ctrl_dma,
+                    notify,
+                    free_descs,
+                    free_slots,
+                    desc_to_slot: vec![None; usize::from(queue_size)],
+                    desc_next: vec![None; usize::from(queue_size)],
+                    avail_idx: 0,
+                    last_used_idx: 0,
+                    event_idx,
+                }),
             });
         }
-
-        if !msix_enabled {
-            // Suppress interrupts when operating in polled mode.
-            write(ring_dma.as_ptr() as u64, layout.avail_offset, 1u16);
-        }
-        ring_dma.sync_for_device();
-        let ring_phys = ring_dma.device_address().0;
-        transport.enable_queue(
-            ring_phys + layout.desc_offset,
-            ring_phys + layout.avail_offset,
-            ring_phys + layout.used_offset,
-        );
         transport.start();
 
-        let free_descs: Vec<u16> = (0..queue_size).rev().collect();
-        let free_slots: Vec<usize> = (0..slot_count).rev().collect();
         let dev = Arc::new(VirtioBlkDevice {
             id: new_device_id(),
             transport,
@@ -866,21 +947,7 @@ mod driver {
             size_max,
             msix_enabled,
             _msix: msix,
-            slots,
-            slot_wait: IrqSpinMutex::new(WaitQueue::new(DYNAMIC_WAIT_ID_BASE)),
-            queue: IrqSpinMutex::new(QueueState {
-                ring_dma,
-                layout,
-                ctrl_dma,
-                notify,
-                free_descs,
-                free_slots,
-                desc_to_slot: vec![None; usize::from(queue_size)],
-                desc_next: vec![None; usize::from(queue_size)],
-                avail_idx: 0,
-                last_used_idx: 0,
-                event_idx,
-            }),
+            queues,
         });
 
         *DISKS[disk_index].lock() = Some(dev.clone());
@@ -888,11 +955,12 @@ mod driver {
         let name = format!("vd{}", (b'a' + disk_index as u8) as char);
         let mib = dev.capacity_bytes() / (1024 * 1024);
         crate::kinfo!(
-            "virtio-blk: /dev/{} ({} MiB, {} B blocks, qd={}, seg_max={}, msix={}, event_idx={}, iommu={}, flush={})",
+            "virtio-blk: /dev/{} ({} MiB, {} B blocks, queues={}, qd={}, seg_max={}, msix={}, event_idx={}, iommu={}, flush={})",
             name,
             mib,
             block_size,
-            slot_count,
+            dev.queues.len(),
+            slot_count_report,
             seg_max,
             msix_enabled,
             event_idx,
@@ -901,11 +969,10 @@ mod driver {
         );
         let _ = register_device(name.clone(), dev.clone());
 
-        // Discover GPT partitions if present.
         match parse_gpt(dev.as_ref()) {
             Ok(parts) => {
                 for part in parts {
-                    let pname = String::from(format!("{}{}", name, part.index));
+                    let pname = format!("{}{}", name, part.index);
                     if let Ok(pdev) =
                         PartitionDevice::new(dev.clone(), part.first_lba, part.block_count())
                     {

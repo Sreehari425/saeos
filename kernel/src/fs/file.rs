@@ -2,11 +2,12 @@
 
 use super::errno::{Errno, FsResult};
 use super::inode::Inode;
-use super::lock::Mutex;
 #[cfg(host_model)]
 use super::lock::Mutex as DescriptorLock;
+use super::lock::{Mutex, SleepMutex};
 #[cfg(not(host_model))]
 use crate::sync::IrqSpinMutex as DescriptorLock;
+use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -33,6 +34,8 @@ impl OpenFlags {
     pub const DIRECTORY: Self = Self(1 << 6);
     pub const NONBLOCK: Self = Self(1 << 7);
     pub const CLOEXEC: Self = Self(1 << 8);
+    /// Do not follow a trailing symbolic link (`O_NOFOLLOW`).
+    pub const NOFOLLOW: Self = Self(1 << 9);
 
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
@@ -56,6 +59,58 @@ pub enum Whence {
 /// A file descriptor number.
 pub type Fd = u32;
 
+/// Lightweight per-open-file sequential read-ahead detector.
+struct ReadAheadState {
+    last_page: u64,
+    window: u32,
+    prefetched_until: u64,
+}
+
+impl ReadAheadState {
+    const fn new() -> Self {
+        Self {
+            last_page: u64::MAX,
+            window: 0,
+            prefetched_until: 0,
+        }
+    }
+
+    /// Record a read starting at `page`. Returns `Some((start_page, count))`
+    /// when a sequential read-ahead batch should be prefetched.
+    fn advance(&mut self, page: u64) -> Option<(u64, u32)> {
+        const MAX_WINDOW: u32 = 32; // 128 KiB
+        if self.last_page != u64::MAX && page == self.last_page.wrapping_add(1) {
+            self.window = if self.window == 0 {
+                4
+            } else {
+                (self.window * 2).min(MAX_WINDOW)
+            };
+        } else if page != self.last_page {
+            self.window = 0;
+            self.prefetched_until = 0;
+        }
+        self.last_page = page;
+        if self.window == 0 {
+            return None;
+        }
+        let trigger = page.saturating_add(u64::from(self.window / 2));
+        if trigger >= self.prefetched_until {
+            let start = self.prefetched_until.max(page + 1);
+            let end = page.saturating_add(u64::from(self.window) + 1);
+            if end > start {
+                return Some((start, (end - start) as u32));
+            }
+        }
+        None
+    }
+
+    fn note_prefetched(&mut self, end_page: u64) {
+        if end_page > self.prefetched_until {
+            self.prefetched_until = end_page;
+        }
+    }
+}
+
 /// An open file description: shared by every descriptor that refers to it
 /// (after `dup` or `fork`), so they also share the offset, as in POSIX.
 pub struct OpenFile {
@@ -63,14 +118,18 @@ pub struct OpenFile {
     node: Option<Arc<dyn Inode>>,
     pub flags: OpenFlags,
     status: AtomicU32,
+    /// Normalized absolute path at open time (used for `*at` dirfd resolution).
+    pub path: Option<String>,
     /// Held for the whole read or write, so concurrent users of one open
-    /// file see whole, sequential transfers.
-    pub offset: Mutex<u64>,
+    /// file see whole, sequential transfers. Uses `SleepMutex` so disk I/O
+    /// never holds a spinlock.
+    pub offset: SleepMutex<u64>,
+    readahead: Mutex<ReadAheadState>,
 }
 
 impl OpenFile {
     pub fn new(inode: Arc<dyn Inode>, flags: OpenFlags) -> Arc<Self> {
-        Self::from_open(inode, None, flags)
+        Self::from_open(inode, None, flags, None)
     }
 
     /// Fallible metadata allocation for bounded kernel crypto sessions.
@@ -81,7 +140,9 @@ impl OpenFile {
             node: None,
             flags,
             status: AtomicU32::new(flags.0 & (OpenFlags::NONBLOCK | OpenFlags::APPEND).0),
-            offset: Mutex::new(0),
+            path: None,
+            offset: SleepMutex::new(0),
+            readahead: Mutex::new(ReadAheadState::new()),
         })
         .map_err(|_| Errno::ENOMEM)
     }
@@ -90,6 +151,7 @@ impl OpenFile {
         node: Arc<dyn Inode>,
         session: Option<Arc<dyn Inode>>,
         flags: OpenFlags,
+        path: Option<String>,
     ) -> Arc<Self> {
         let (inode, node) = match session {
             Some(inode) => (inode, Some(node)),
@@ -100,8 +162,18 @@ impl OpenFile {
             node,
             flags,
             status: AtomicU32::new(flags.0 & (OpenFlags::NONBLOCK | OpenFlags::APPEND).0),
-            offset: Mutex::new(0),
+            path,
+            offset: SleepMutex::new(0),
+            readahead: Mutex::new(ReadAheadState::new()),
         })
+    }
+
+    pub(super) fn advance_readahead(&self, page: u64) -> Option<(u64, u32)> {
+        self.readahead.lock().advance(page)
+    }
+
+    pub(super) fn note_readahead(&self, end_page: u64) {
+        self.readahead.lock().note_prefetched(end_page);
     }
 
     pub fn nonblocking(&self) -> bool {

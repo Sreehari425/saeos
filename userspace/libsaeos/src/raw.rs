@@ -26,6 +26,7 @@ pub mod nr {
     pub const PWRITE64: u64 = 18;
     pub const ACCESS: u64 = 21;
     pub const SCHED_YIELD: u64 = 24;
+    pub const MSYNC: u64 = 26;
     pub const DUP: u64 = 32;
     pub const DUP2: u64 = 33;
     pub const NANOSLEEP: u64 = 35;
@@ -80,6 +81,8 @@ pub mod nr {
     pub const SETGROUPS: u64 = 116;
     pub const GETPGID: u64 = 121;
     pub const GETSID: u64 = 124;
+    pub const STATFS: u64 = 137;
+    pub const FSTATFS: u64 = 138;
     pub const GETDENTS64: u64 = 217;
     pub const SET_TID_ADDRESS: u64 = 218;
     pub const CLOCK_GETTIME: u64 = 228;
@@ -93,7 +96,17 @@ pub mod nr {
     pub const EXIT: u64 = 60;
     pub const EXIT_GROUP: u64 = 231;
     pub const TGKILL: u64 = 234;
+    pub const UTIMES: u64 = 235;
+    pub const OPENAT: u64 = 257;
+    pub const MKDIRAT: u64 = 258;
+    pub const NEWFSTATAT: u64 = 262;
+    pub const UNLINKAT: u64 = 263;
+    pub const RENAMEAT: u64 = 264;
+    pub const LINKAT: u64 = 265;
+    pub const SYMLINKAT: u64 = 266;
+    pub const READLINKAT: u64 = 267;
     pub const PSELECT6: u64 = 270;
+    pub const UTIMENSAT: u64 = 280;
     pub const ACCEPT4: u64 = 288;
     pub const PIPE2: u64 = 293;
     pub const CLOSE_RANGE: u64 = 436;

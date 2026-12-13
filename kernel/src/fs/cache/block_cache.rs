@@ -132,7 +132,10 @@ impl BlockCache {
 
     fn maybe_evict_one(&self) {
         if self.resident.load(Ordering::Relaxed) >= self.max_entries {
-            self.reclaim_clean(4);
+            if self.reclaim_clean(8) == 0 {
+                let _ = self.flush_all();
+                self.reclaim_clean(16);
+            }
         }
     }
 

@@ -173,6 +173,17 @@ pub trait Inode: Send + Sync + Any {
         false
     }
 
+    /// Optional hint that sequential reads are approaching `start_page..start_page + pages`.
+    /// Returns the number of pages actually prefetched.
+    fn advise_readahead(&self, _start_page: u64, _pages: u32) -> u32 {
+        0
+    }
+
+    /// Update access and/or modification timestamps (`None` = omit).
+    fn set_times(&self, _atime_ns: Option<u64>, _mtime_ns: Option<u64>) -> FsResult<()> {
+        Err(Errno::EROFS)
+    }
+
     /// Whether `lseek` works: files and directories, not streams. A device
     /// that is memory (`/dev/fb0`) says yes.
     fn seekable(&self) -> bool {
@@ -252,6 +263,34 @@ pub trait Inode: Send + Sync + Any {
     fn as_any(&self) -> &dyn Any;
 }
 
+/// Filesystem-wide capacity and inode statistics (for `statfs` / `statvfs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FsStat {
+    pub fs_type: u64,
+    pub bsize: u64,
+    pub blocks: u64,
+    pub bfree: u64,
+    pub bavail: u64,
+    pub files: u64,
+    pub ffree: u64,
+    pub namelen: u64,
+}
+
+impl Default for FsStat {
+    fn default() -> Self {
+        Self {
+            fs_type: 0,
+            bsize: 4096,
+            blocks: 0,
+            bfree: 0,
+            bavail: 0,
+            files: 0,
+            ffree: 0,
+            namelen: NAME_MAX as u64,
+        }
+    }
+}
+
 pub trait FileSystem: Send + Sync {
     fn root(&self) -> Arc<dyn Inode>;
     fn name(&self) -> &'static str;
@@ -259,6 +298,11 @@ pub trait FileSystem: Send + Sync {
     /// Whether to report this filesystem as a read-only mount.
     fn is_read_only(&self) -> bool {
         false
+    }
+
+    /// Capacity and inode counters (`statfs` / `statvfs`).
+    fn statfs(&self) -> FsStat {
+        FsStat::default()
     }
 
     /// Flush all dirty data and metadata for this filesystem to stable storage.

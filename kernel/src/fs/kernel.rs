@@ -39,6 +39,7 @@ pub fn init(boot_info: &BootInfo) {
         "fs::init before the page heap (mm::finish_boot)"
     );
     let usable_frames = crate::mm::frame::stats().usable_frames;
+    super::cache::init_memory_budget(usable_frames as usize);
     let root = RamFs::with_limit(super::ramfs::root_limit(usable_frames * 4096));
     VFS.mount("/", root.clone()).expect("mount ramfs at /");
     let archives: Vec<PhysicalRange> = boot_info.initramfs.iter().flatten().copied().collect();

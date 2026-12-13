@@ -8,11 +8,12 @@ use super::format::{
     SINGLE_LIMIT, TRIPLE_LIMIT, dir_rec_len, ft_to_kind, kind_to_ft, kind_to_mode, read_u16,
     read_u32, write_u16, write_u32,
 };
-use crate::fs::cache::{CACHE_PAGE_SIZE, CachedPage};
+use crate::fs::cache::{CACHE_PAGE_SIZE, CacheFrame, CachedPage};
 use crate::fs::credentials::Permissions;
 use crate::fs::errno::{Errno, FsResult};
 use crate::fs::inode::{DirEntry, Inode, InodeKind, Stat, check_name};
 use crate::fs::lock::SleepMutex;
+use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -27,6 +28,8 @@ pub(super) struct InodeMeta {
     pub extent_hint: Option<(u64, u32, u32)>,
     /// Last allocated physical block (goal hint for contiguous growth).
     pub alloc_goal: Option<u32>,
+    /// Lazy in-memory hash/tree index for multi-block directories (> 1 block).
+    pub dir_index: Option<BTreeMap<String, u32>>,
 }
 
 pub struct Ext2Inode {
@@ -46,6 +49,7 @@ impl Ext2Inode {
                 dirty,
                 extent_hint: None,
                 alloc_goal,
+                dir_index: None,
             }),
         }
     }
@@ -435,12 +439,48 @@ impl Ext2Inode {
         )?;
         page.mark_dirty();
         self.fs.mark_inode_dirty(self.ino);
+        crate::fs::cache::balance_dirty_pages();
         Ok(page)
     }
 
     /// Directory entry lookup helper (caller holds `self.meta` or calls on dir).
+    /// Lazily builds an in-memory `dir_index` once a directory exceeds 1 block.
     fn dir_find_locked(&self, meta: &mut InodeMeta, name: &str) -> FsResult<Option<u32>> {
+        if let Some(index) = &meta.dir_index {
+            return Ok(index.get(name).copied());
+        }
         let dir_blocks = meta.raw.size.div_ceil(EXT2_BLOCK_SIZE as u64);
+        if dir_blocks > 1 {
+            let mut index = BTreeMap::new();
+            for blk_idx in 0..dir_blocks {
+                let phys = self.resolve_block_locked(meta, blk_idx)?;
+                if phys == 0 {
+                    continue;
+                }
+                self.fs.block_cache.read_block(u64::from(phys), |blk| {
+                    let mut off = 0usize;
+                    while off + 8 <= EXT2_BLOCK_SIZE {
+                        let ino = read_u32(blk, off);
+                        let rec_len = usize::from(read_u16(blk, off + 4));
+                        let name_len = usize::from(blk[off + 6]);
+                        if rec_len < 8 || off + rec_len > EXT2_BLOCK_SIZE {
+                            break;
+                        }
+                        if ino != 0
+                            && off + 8 + name_len <= EXT2_BLOCK_SIZE
+                            && let Ok(entry_name) =
+                                core::str::from_utf8(&blk[off + 8..off + 8 + name_len])
+                        {
+                            index.insert(entry_name.to_string(), ino);
+                        }
+                        off += rec_len;
+                    }
+                })?;
+            }
+            let result = index.get(name).copied();
+            meta.dir_index = Some(index);
+            return Ok(result);
+        }
         let target = name.as_bytes();
         for blk_idx in 0..dir_blocks {
             let phys = self.resolve_block_locked(meta, blk_idx)?;
@@ -528,6 +568,9 @@ impl Ext2Inode {
                 false
             })?;
             if inserted {
+                if let Some(index) = &mut meta.dir_index {
+                    index.insert(name.to_string(), child_ino);
+                }
                 meta.raw.mtime = self.fs.now_secs();
                 meta.raw.ctime = meta.raw.mtime;
                 meta.dirty = true;
@@ -548,6 +591,9 @@ impl Ext2Inode {
                 blk[8..8 + name.len()].copy_from_slice(name.as_bytes());
             })?;
         meta.raw.size = (dir_blocks + 1) * EXT2_BLOCK_SIZE as u64;
+        if let Some(index) = &mut meta.dir_index {
+            index.insert(name.to_string(), child_ino);
+        }
         meta.raw.mtime = self.fs.now_secs();
         meta.raw.ctime = meta.raw.mtime;
         meta.dirty = true;
@@ -593,6 +639,9 @@ impl Ext2Inode {
                 None
             })?;
             if let Some(ino) = removed {
+                if let Some(index) = &mut meta.dir_index {
+                    index.remove(name);
+                }
                 meta.raw.mtime = self.fs.now_secs();
                 meta.raw.ctime = meta.raw.mtime;
                 meta.dirty = true;
@@ -646,6 +695,9 @@ impl Ext2Inode {
                 None
             })?;
             if let Some(old_ino) = replaced {
+                if let Some(index) = &mut meta.dir_index {
+                    index.insert(name.to_string(), new_ino);
+                }
                 meta.raw.mtime = self.fs.now_secs();
                 meta.raw.ctime = meta.raw.mtime;
                 meta.dirty = true;
@@ -900,6 +952,8 @@ impl Inode for Ext2Inode {
         meta.raw.ctime = now;
         meta.dirty = true;
         self.fs.mark_inode_dirty(self.ino);
+        drop(meta);
+        crate::fs::cache::balance_dirty_pages();
         Ok(done)
     }
 
@@ -1441,6 +1495,94 @@ impl Inode for Ext2Inode {
 
     fn cacheable_lookups(&self) -> bool {
         true
+    }
+
+    fn advise_readahead(&self, start_page: u64, pages: u32) -> u32 {
+        let count = (pages as usize).min(32);
+        if count == 0 {
+            return 0;
+        }
+        // Resolve a contiguous run of uncached, non-hole blocks under `meta` lock.
+        let (first_phys, run_pages) = {
+            let mut meta = self.meta.lock();
+            if meta.raw.kind() != InodeKind::File {
+                return 0;
+            }
+            let total_pages = meta.raw.size.div_ceil(CACHE_PAGE_SIZE as u64);
+            if start_page >= total_pages {
+                return 0;
+            }
+            let limit = count.min((total_pages - start_page) as usize);
+            let mut first = 0u32;
+            let mut run = 0usize;
+            for i in 0..limit {
+                let p = start_page + i as u64;
+                if self.fs.page_cache.contains(u64::from(self.ino), p) {
+                    break;
+                }
+                let Ok(phys) = self.resolve_block_locked(&mut meta, p) else {
+                    break;
+                };
+                if phys == 0 {
+                    break;
+                }
+                if run == 0 {
+                    first = phys;
+                    run = 1;
+                } else if phys == first + run as u32 {
+                    run += 1;
+                } else {
+                    break;
+                }
+            }
+            (first, run)
+        };
+        if run_pages == 0 {
+            return 0;
+        }
+        let mut frames = Vec::with_capacity(run_pages);
+        for _ in 0..run_pages {
+            match CacheFrame::alloc_zeroed() {
+                Ok(f) => frames.push(f),
+                Err(_) => break,
+            }
+        }
+        if frames.is_empty() {
+            return 0;
+        }
+        let fetched = frames.len() as u32;
+        let mut slices: Vec<&mut [u8]> = frames
+            .iter_mut()
+            .map(|f| &mut f.as_bytes_mut()[..])
+            .collect();
+        let dev_lba = u64::from(first_phys) * self.fs.dev_blocks_per_page;
+        if self.fs.device.read_blocks_vec(dev_lba, &mut slices).is_ok() {
+            for (i, frame) in frames.into_iter().enumerate() {
+                self.fs.page_cache.insert_preloaded(
+                    u64::from(self.ino),
+                    start_page + i as u64,
+                    frame,
+                );
+            }
+            fetched
+        } else {
+            0
+        }
+    }
+
+    fn set_times(&self, atime_ns: Option<u64>, mtime_ns: Option<u64>) -> FsResult<()> {
+        self.ensure_writable()?;
+        let mut meta = self.meta.lock();
+        if let Some(a) = atime_ns {
+            meta.raw.atime = (a / 1_000_000_000) as u32;
+        }
+        if let Some(m) = mtime_ns {
+            meta.raw.mtime = (m / 1_000_000_000) as u32;
+        }
+        meta.raw.ctime = self.fs.now_secs();
+        meta.dirty = true;
+        self.fs.mark_inode_dirty(self.ino);
+        Ok(())
     }
 
     fn as_any(&self) -> &dyn Any {

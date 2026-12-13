@@ -7,9 +7,10 @@
 use super::frame_pool::{CACHE_PAGE_SIZE, CacheFrame};
 use super::{CACHE_HITS, CACHE_MISSES, CACHED_PAGES, DIRTY_PAGES, RECLAIMED_PAGES};
 use crate::fs::errno::{Errno, FsResult};
-use crate::fs::lock::{Mutex, SleepRwLock};
+use crate::fs::lock::{Mutex, SleepRwLock, SleepRwLockReadGuard};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::ops::Deref;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 const SHARDS: usize = 128;
@@ -17,6 +18,19 @@ const SHARDS: usize = 128;
 struct PageData {
     frame: CacheFrame,
     valid: bool,
+}
+
+/// Borrowed read-locked view of a cached 4 KiB page for zero-copy DMA writeback.
+pub struct PageReadGuard<'a> {
+    guard: SleepRwLockReadGuard<'a, PageData>,
+}
+
+impl Deref for PageReadGuard<'_> {
+    type Target = [u8; CACHE_PAGE_SIZE];
+
+    fn deref(&self) -> &Self::Target {
+        self.guard.frame.as_bytes()
+    }
 }
 
 pub struct CachedPage {
@@ -80,15 +94,15 @@ impl CachedPage {
         Ok(result)
     }
 
-    /// Snapshot the page contents into `dst` while holding the page read lock,
-    /// returning the `write_seq` observed under that lock.
-    pub fn snapshot_for_writeback(&self, dst: &mut [u8; CACHE_PAGE_SIZE]) -> FsResult<u64> {
+    /// Acquire a read-locked zero-copy view of this page for DMA writeback,
+    /// returning `(guard, write_seq)` observed under the read lock.
+    pub fn read_guard_for_writeback(&self) -> FsResult<(PageReadGuard<'_>, u64)> {
         let guard = self.data.read();
         if !guard.valid {
             return Err(Errno::EIO);
         }
-        dst.copy_from_slice(guard.frame.as_bytes());
-        Ok(self.write_seq.load(Ordering::Acquire))
+        let seq = self.write_seq.load(Ordering::Acquire);
+        Ok((PageReadGuard { guard }, seq))
     }
 
     #[cfg(not(host_model))]
@@ -156,6 +170,27 @@ impl PageCache {
         self.resident.load(Ordering::Relaxed)
     }
 
+    pub fn contains(&self, ino: u64, page_idx: u64) -> bool {
+        let si = Self::shard_index(ino, page_idx);
+        self.shards[si].lock().find(ino, page_idx).is_some()
+    }
+
+    /// Insert a pre-loaded clean frame (from sequential read-ahead) if `(ino, page_idx)`
+    /// is not already cached.
+    pub fn insert_preloaded(&self, ino: u64, page_idx: u64, frame: CacheFrame) {
+        self.maybe_evict_one();
+        let si = Self::shard_index(ino, page_idx);
+        let mut shard = self.shards[si].lock();
+        if shard.find(ino, page_idx).is_some() {
+            return;
+        }
+        let entry = Arc::new(CachedPage::new(ino, page_idx, frame, true));
+        entry.referenced.store(false, Ordering::Relaxed);
+        shard.entries.push(entry);
+        self.resident.fetch_add(1, Ordering::Relaxed);
+        CACHED_PAGES.fetch_add(1, Ordering::Relaxed);
+    }
+
     fn shard_index(ino: u64, page_idx: u64) -> usize {
         let h = ino
             .wrapping_mul(0x9e37_79b9_7f4a_7c15)
@@ -165,7 +200,10 @@ impl PageCache {
 
     fn maybe_evict_one(&self) {
         if self.resident.load(Ordering::Relaxed) >= self.max_entries {
-            self.reclaim_clean(4);
+            if self.reclaim_clean(8) == 0 {
+                let _ = super::writeback_all();
+                self.reclaim_clean(16);
+            }
         }
     }
 

@@ -453,9 +453,9 @@ define storage_roundtrip
 	rm -f target/storage-test.img
 	truncate -s 64M target/storage-test.img
 	mkfs.ext2 -F -b 4096 -q target/storage-test.img
-	INITRAMFS=$(INITRAMFS_TEST_IMAGE) CMDLINE='init=/test/bin/usertest -- storage-write /dev/vda' QEMU_TEST_TIMEOUT=60 QEMU_TEST_EXPECT='usertest: storage-write PASS' ./scripts/run-qemu-test.sh $(1) -m 2G -smp 2 -nic none -drive file=target/storage-test.img,format=raw,if=none,id=d0 -device virtio-blk-pci,drive=d0,disable-legacy=on
+	INITRAMFS=$(INITRAMFS_TEST_IMAGE) CMDLINE='init=/test/bin/usertest -- storage-write /dev/vda' QEMU_TEST_TIMEOUT=60 QEMU_TEST_EXPECT='usertest: storage-write PASS' ./scripts/run-qemu-test.sh $(1) -m 2G -smp 4 -nic none -drive file=target/storage-test.img,format=raw,if=none,id=d0 -device virtio-blk-pci,drive=d0,disable-legacy=on,num-queues=4
 	e2fsck -f -n target/storage-test.img
-	INITRAMFS=$(INITRAMFS_TEST_IMAGE) CMDLINE='init=/test/bin/usertest -- storage-verify /dev/vda' QEMU_TEST_TIMEOUT=60 QEMU_TEST_EXPECT='usertest: storage-verify PASS' ./scripts/run-qemu-test.sh $(1) -m 2G -smp 2 -nic none -drive file=target/storage-test.img,format=raw,if=none,id=d0 -device virtio-blk-pci,drive=d0,disable-legacy=on
+	INITRAMFS=$(INITRAMFS_TEST_IMAGE) CMDLINE='init=/test/bin/usertest -- storage-verify /dev/vda' QEMU_TEST_TIMEOUT=60 QEMU_TEST_EXPECT='usertest: storage-verify PASS' ./scripts/run-qemu-test.sh $(1) -m 2G -smp 4 -nic none -drive file=target/storage-test.img,format=raw,if=none,id=d0 -device virtio-blk-pci,drive=d0,disable-legacy=on,num-queues=4
 	e2fsck -f -n target/storage-test.img
 	rm -f target/storage-test.img
 endef
