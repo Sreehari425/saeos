@@ -162,7 +162,7 @@ impl Object {
     pub fn vdso(base: usize) -> Result<Self> {
         let headers =
             parse_headers(unsafe { core::slice::from_raw_parts(base as *const u8, PAGE) })?;
-        let mut obj = Self::new(0, "linux-vdso.so.1".into(), (0, 0), base, headers, None)?;
+        let mut obj = Self::new(0, "saeos-vdso.so.1".into(), (0, 0), base, headers, None)?;
         if obj.tag(14) != 0 {
             let soname = obj.text(obj.tag(14))?.to_string();
             let dyn_addr = obj
@@ -474,6 +474,15 @@ impl Object {
             .iter()
             .find(|h| h.kind == TLS && h.size > 0)
             .copied()
+    }
+    pub fn interpreter_path(&self) -> Option<&str> {
+        let header = self
+            .headers
+            .iter()
+            .find(|h| h.kind == saeos_elf::INTERP && h.filesz > 0)?;
+        let bytes = self.table::<u8>(header.addr, header.filesz).ok()?;
+        let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+        core::str::from_utf8(&bytes[..end]).ok()
     }
     pub fn contains(&self, p: usize, n: usize, flags: u32) -> bool {
         self.headers.iter().any(|h| {

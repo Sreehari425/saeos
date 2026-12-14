@@ -1,8 +1,9 @@
-//! SaeOS kernel-injected ELF64 vDSO (`linux-vdso.so.1`).
+//! SaeOS kernel-injected ELF64 vDSO (`saeos-vdso.so.1`).
 //!
-//! Compiled at kernel build time into a relocation-free PIC ELF64 shared object
-//! (1-2 pages, RX) and mapped into every user address space immediately above
-//! the read-only `[vvar]` page.
+//! Inspired by Linux's `linux-vdso.so.1` mechanism (`AT_SYSINFO_EHDR` +
+//! read-only `[vvar]` data page). Compiled at kernel build time into a
+//! relocation-free PIC ELF64 shared object (1-2 pages, RX) and mapped into
+//! every user address space immediately above the read-only `[vvar]` page.
 
 #![no_std]
 #![allow(clippy::missing_safety_doc)]

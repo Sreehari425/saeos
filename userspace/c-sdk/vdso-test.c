@@ -44,7 +44,7 @@ static int phdr_cb(struct dl_phdr_info *info, size_t size, void *data)
 {
     (void)size;
     (void)data;
-    if (info->dlpi_name && strcmp(info->dlpi_name, "linux-vdso.so.1") == 0) {
+    if (info->dlpi_name && strcmp(info->dlpi_name, "saeos-vdso.so.1") == 0) {
         CHECK(info->dlpi_addr == expected_ehdr);
         CHECK(info->dlpi_phnum >= 2);
         found_vdso_phdr++;
@@ -71,7 +71,7 @@ int main(void)
     typedef long (*vdso_getcpu_fn)(unsigned *, unsigned *, void *);
 
     vdso_cgt_fn fn_cgt = (vdso_cgt_fn)dlsym(RTLD_DEFAULT, "__vdso_clock_gettime");
-    vdso_cgt_fn fn_cgt_v = (vdso_cgt_fn)dlvsym(RTLD_DEFAULT, "__vdso_clock_gettime", "LINUX_2.6");
+    vdso_cgt_fn fn_cgt_v = (vdso_cgt_fn)dlvsym(RTLD_DEFAULT, "__vdso_clock_gettime", "SAEOS_1.0");
     vdso_gtod_fn fn_gtod = (vdso_gtod_fn)dlsym(RTLD_DEFAULT, "__vdso_gettimeofday");
     vdso_time_fn fn_time = (vdso_time_fn)dlsym(RTLD_DEFAULT, "__vdso_time");
     vdso_getcpu_fn fn_getcpu = (vdso_getcpu_fn)dlsym(RTLD_DEFAULT, "__vdso_getcpu");
@@ -82,7 +82,7 @@ int main(void)
     Dl_info dli;
     memset(&dli, 0, sizeof(dli));
     CHECK(dladdr((void *)fn_cgt, &dli) != 0);
-    CHECK(dli.dli_fname && strcmp(dli.dli_fname, "linux-vdso.so.1") == 0);
+    CHECK(dli.dli_fname && strcmp(dli.dli_fname, "saeos-vdso.so.1") == 0);
     CHECK(dli.dli_sname && strcmp(dli.dli_sname, "__vdso_clock_gettime") == 0);
     CHECK(dli.dli_saddr == (void *)fn_cgt);
 

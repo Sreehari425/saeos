@@ -279,18 +279,38 @@ impl State {
         );
         Ok(())
     }
-    pub fn inspect(&mut self, path: String, list: bool) -> Result<()> {
+    pub fn inspect(
+        &mut self,
+        path: String,
+        list: bool,
+        base: usize,
+        vdso: Option<usize>,
+    ) -> Result<()> {
         for (name, _) in &self.audit.requests {
             output(1, &format!("audit: {name} inactive during inspection\n"));
         }
         self.discover(Object::inspect(path)?)?;
+        if let Some(vdso_base) = vdso.filter(|&v| v != 0) {
+            let vdso = Object::vdso(vdso_base)?;
+            output(1, &format!("\t{} (0x{:016x})\n", vdso.path, vdso.base));
+        }
         for o in &self.objects[1..] {
             let name = if o.tag(14) != 0 {
                 o.text(o.tag(14))?
             } else {
                 o.path.rsplit('/').next().unwrap()
             };
-            output(1, &format!("{name} => {}\n", o.path))
+            output(1, &format!("\t{name} => {} (0x{:016x})\n", o.path, o.base));
+        }
+        if let Some(interp) = self.objects[0].interpreter_path()
+            && !self.objects[1..].iter().any(|o| o.path == interp)
+        {
+            const LOADER: &str = "/lib/ld-saeos-x86_64.so.1";
+            if interp == LOADER {
+                output(1, &format!("\t{interp} (0x{base:016x})\n"));
+            } else {
+                output(1, &format!("\t{interp} => {LOADER} (0x{base:016x})\n"));
+            }
         }
         self.validate_versions(0, list)
     }

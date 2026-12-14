@@ -77,7 +77,7 @@ pub fn run(
         if index + 1 != info.argc {
             return Err(USAGE.into());
         }
-        state.inspect(path, versions)?;
+        state.inspect(path, versions, base, info.aux(33).map(|v| v as usize))?;
         exit(0)
     }
     let program = Object::program(path)?;

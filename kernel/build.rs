@@ -136,7 +136,7 @@ fn build_vdso(manifest_dir: &std::path::Path, out_dir: &std::path::Path) {
             "-shared",
             "-Bsymbolic",
             "--hash-style=both",
-            "--soname=linux-vdso.so.1",
+            "--soname=saeos-vdso.so.1",
             "-z",
             "max-page-size=4096",
             "-z",
