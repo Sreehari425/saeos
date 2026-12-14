@@ -20,6 +20,9 @@ fn create(path: &str, parents: bool) -> Result<()> {
 }
 
 fn create_one(path: &str, parents: bool) -> Result<()> {
+    if parents && fs::metadata(path).is_ok_and(|meta| meta.file_type == fs::FileType::Directory) {
+        return Ok(());
+    }
     match fs::create_dir(path) {
         Err(Errno::EEXIST)
             if parents && fs::metadata(path)?.file_type == fs::FileType::Directory =>
