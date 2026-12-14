@@ -21,7 +21,34 @@ while read -r hash url; do
         mv -- "$work/download" "$file"
     fi
     printf '%s  %s\n' "$hash" "$file" | sha256sum -c -
-    tar -xf "$file" -C "$work"
+done < "$port/tools.sha256"
+
+build_key=$(
+    {
+        sha256sum "$0" "$port/tools.sha256" "$port/build-utils.c"
+        find "$sdk/include" "$sdk/lib" "$sdk/saeos-cc" -type f -print0 | sort -z | xargs -0 sha256sum
+        "${SAEOS_CLANG:-clang}" --version
+        "${SAEOS_AR:-llvm-ar}" --version
+    } | sha256sum | cut -d' ' -f1
+)
+stamp="$root/bash-tools/.build-key"
+outputs=(chmod cmp cp expr od rmdir sort test tr sed grep awk GNU-COPYING mawk-COPYING)
+if [[ -f "$stamp" && "$(<"$stamp")" == "$build_key" ]]; then
+    ready=1
+    for out in "${outputs[@]}"; do
+        if [[ ! -f "$root/bash-tools/$out" ]]; then
+            ready=0
+            break
+        fi
+    done
+    if [[ "$ready" -eq 1 ]]; then
+        exit 0
+    fi
+fi
+rm -f -- "$stamp"
+
+while read -r _ url; do
+    tar -xf "$root/distfiles/${url##*/}" -C "$work"
 done < "$port/tools.sha256"
 
 gnu_tool() (
@@ -72,3 +99,4 @@ install -m 755 "$work/grep-3.12/src/grep" "$root/bash-tools/grep"
 install -m 755 "$mawk/mawk" "$root/bash-tools/awk"
 install -m 644 "$work/sed-4.10/COPYING" "$root/bash-tools/GNU-COPYING"
 install -m 644 "$mawk/COPYING" "$root/bash-tools/mawk-COPYING"
+printf '%s\n' "$build_key" > "$stamp"

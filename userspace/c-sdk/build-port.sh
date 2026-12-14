@@ -43,6 +43,20 @@ if [[ ! -f "$archive" ]]; then
     mv -- "$tmp" "$archive"
 fi
 printf '%s  %s\n' "$sha" "$archive" | sha256sum -c -
+build_key=$(
+    {
+        printf '%s\n%s\n' "$1" "$sha"
+        sha256sum "$0"
+        find "$sdk/include" "$sdk/lib" "$sdk/saeos-cc" -type f -print0 | sort -z | xargs -0 sha256sum
+        "${SAEOS_CLANG:-clang}" --version
+        "${SAEOS_AR:-llvm-ar}" --version
+    } | sha256sum | cut -d' ' -f1
+)
+stamp="$root/build/$name/.build-key"
+if [[ -f "$stamp" && "$(<"$stamp")" == "$build_key" && -f "$root/bin/$1" ]]; then
+    exit 0
+fi
+rm -f -- "$stamp"
 source="$root/src/$name"
 if [[ ! -f "$source/.saeos-extracted" ]]; then
     tar -xf "$archive" -C "$root/src"
@@ -62,3 +76,4 @@ if [[ "$1" == make ]]; then
 fi
 make -j "${SAEOS_PORT_JOBS:-4}" "$target"
 install -m 755 "$target" "$root/bin/$1"
+printf '%s\n' "$build_key" > "$stamp"

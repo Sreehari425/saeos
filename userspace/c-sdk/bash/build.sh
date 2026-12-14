@@ -21,6 +21,24 @@ while read -r hash release; do
     printf '%s  %s\n' "$hash" "$file" | sha256sum -c -
 done < "$port/distfiles.sha256"
 
+build_key=$(
+    {
+        sha256sum "$0" "$port/configure-flags.sh" "$port/distfiles.sha256"
+        find "$sdk/include" "$sdk/lib" "$sdk/saeos-cc" -type f -print0 | sort -z | xargs -0 sha256sum
+        "${SAEOS_CLANG:-clang}" --version
+        "${SAEOS_AR:-llvm-ar}" --version
+        "${CC_FOR_BUILD:-cc}" --version
+        printf '%s\n' "${CFLAGS_FOR_BUILD:--O2 -std=gnu17}"
+    } | sha256sum | cut -d' ' -f1
+)
+stamp="$root/bash/.build-key"
+if [[ -f "$stamp" && "$(<"$stamp")" == "$build_key" \
+    && -f "$root/bin/bash" && -f "$root/bash/COPYING" \
+    && -f "$root/bash/bash-source.tar.gz" && -f "$root/bash/bash-source.sha256" ]]; then
+    exit 0
+fi
+rm -f -- "$stamp"
+
 tar -xzf "$root/distfiles/$name.tar.gz" -C "$work"
 while read -r _ release; do
     [[ "$release" == */bash53-* ]] || continue
@@ -80,3 +98,4 @@ mkdir "$work/build"
 install -m 755 "$work/build/bash" "$root/bin/bash"
 install -m 644 "$work/$name/COPYING" "$root/bash/COPYING"
 mv -- "$work/bash-source.tar.gz" "$work/bash-source.sha256" "$root/bash/"
+printf '%s\n' "$build_key" > "$stamp"
