@@ -34,7 +34,7 @@ the `video` group access to `/dev/fb0` and the `sound` group access to
 Move the mouse on the VGA or UEFI framebuffer console. Drag with the left
 button to copy text, then click the middle button to paste into the active
 display TTY. In split mode, the text goes to the active virtual terminal. Paste is disabled
-while the TTY has echo turned off, such as at a password prompt.
+while the TTY is in canonical no-echo mode, such as at a password prompt.
 
 **TTY mouse selection** and **USB mouse input** are enabled by default in
 `make menuconfig`. PS/2 mice use the auxiliary port. USB boot mice connect

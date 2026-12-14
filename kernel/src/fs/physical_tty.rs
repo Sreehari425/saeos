@@ -202,6 +202,14 @@ impl State {
         self.flush_input();
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn allows_mouse_paste(&self) -> bool {
+        // Block paste only in canonical no-echo mode (e.g. password prompts);
+        // non-canonical shells (Bash Readline, sh line editor) disable ECHO
+        // because they echo input themselves.
+        !self.settings.canonical() || self.settings.echo()
+    }
+
     fn set_settings(&mut self, settings: TermiosSettings, flush: bool) {
         if flush {
             self.flush_input();
@@ -1048,14 +1056,10 @@ pub(crate) fn mouse_input(update: impl FnOnce(&mut Vec<u8>) -> bool) {
         .cloned();
     if let Some(tty) = tty {
         let mut state = tty.state.lock();
-        let State {
-            clipboard,
-            raw,
-            terminal,
-            ..
-        } = &mut *state;
+        let allow_paste = state.allows_mouse_paste();
+        let State { clipboard, raw, .. } = &mut *state;
         if update(clipboard)
-            && terminal.echo()
+            && allow_paste
             && !clipboard.is_empty()
             && clipboard.len() <= RAW_CAPACITY - raw.len()
         {
@@ -1347,5 +1351,31 @@ mod tests {
             screen.with_terminal(|tty| tty.foreground(screen_job)),
             Ok(screen_job.group)
         );
+    }
+
+    #[test]
+    fn mouse_paste_blocked_only_in_canonical_no_echo_mode() {
+        let devices = DevFs::with_terminals(false, true, false);
+        let display = file(&devices, "tty1");
+        let screen = as_console(&display);
+
+        // Default canonical + echo on: paste allowed.
+        assert!(screen.tty.state.lock().allows_mouse_paste());
+
+        // Canonical + echo off (password prompt): paste blocked.
+        screen.set_echo(false, false).unwrap();
+        assert!(!screen.tty.state.lock().allows_mouse_paste());
+
+        // Non-canonical + echo off (Readline / sh line editor): paste allowed.
+        let mut raw_no_echo = screen.settings().unwrap();
+        // Clear ICANON (0o2) and ECHO (0o10) in c_lflag (bytes 12..16).
+        let lflag = u32::from_le_bytes(raw_no_echo[12..16].try_into().unwrap());
+        raw_no_echo[12..16].copy_from_slice(&(lflag & !(0o2 | 0o10)).to_le_bytes());
+        screen.set_settings(raw_no_echo, false).unwrap();
+        assert!(screen.tty.state.lock().allows_mouse_paste());
+
+        // Non-canonical + echo on: paste allowed.
+        screen.set_echo(true, false).unwrap();
+        assert!(screen.tty.state.lock().allows_mouse_paste());
     }
 }
