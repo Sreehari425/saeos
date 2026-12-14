@@ -1,0 +1,6 @@
+# Test overlay for `make gnu-coreutils-test`.
+
+[[file]]
+source = "gnu-switch-test.sh"
+target = "/test/gnu-switch-test.sh"
+mode = 0o755

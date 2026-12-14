@@ -8,7 +8,7 @@ work="$2/coreutils-smoke"
 mkdir -p "$work"
 
 # 1. Verify dynamic linking against /lib/libc.so.1 via DynaSae.
-for prog in ls cat cp mv rm sort uniq wc sha256sum stat date id; do
+for prog in ls cat cp mv rm sort uniq wc sha256sum stat date id tty stty; do
     test -x "$bin_dir/$prog"
     ldd "$bin_dir/$prog" | grep -q '/lib/libc.so.1'
 done
@@ -49,7 +49,22 @@ test "$("$bin_dir/uname" -s)" = "SaeOS"
 "$bin_dir/id" > /dev/null
 "$bin_dir/env" SAEOS_COREUTILS_OK=1 "$bin_dir/printenv" SAEOS_COREUTILS_OK | grep -qx '1'
 
-# 4. Verify stdbuf + libstdbuf.so (uses LD_PRELOAD on DynaSae!).
+# 4. Verify tty and stty against /dev/console and non-tty stdin.
+test "$("$bin_dir/tty" < /dev/console)" = "/dev/tty"
+"$bin_dir/tty" -s < /dev/console
+if "$bin_dir/tty" < /dev/null > "$work/notty.out"; then
+    echo "tty < /dev/null unexpectedly succeeded" >&2
+    exit 1
+fi
+grep -qx 'not a tty' "$work/notty.out"
+"$bin_dir/stty" -a < /dev/console > "$work/stty-before.txt"
+"$bin_dir/stty" size < /dev/console | grep -qE '^[0-9]+ [0-9]+$'
+"$bin_dir/stty" -echo < /dev/console
+"$bin_dir/stty" -a < /dev/console | grep -q -- '-echo'
+"$bin_dir/stty" sane < /dev/console
+"$bin_dir/stty" -a < /dev/console | grep -q ' echo '
+
+# 5. Verify stdbuf + libstdbuf.so (uses LD_PRELOAD on DynaSae!).
 if test -x "$bin_dir/stdbuf" && test -f "$bin_dir/libstdbuf.so"; then
     ldd "$bin_dir/stdbuf" | grep -q '/lib/libc.so.1'
     ldd "$bin_dir/libstdbuf.so" | grep -q '/lib/libc.so.1'

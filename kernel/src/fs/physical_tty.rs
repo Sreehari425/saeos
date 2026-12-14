@@ -1,8 +1,12 @@
 //! Physical terminal endpoints, shared by devfs opens and the input drivers.
 
+use super::pty::TermiosSettings;
 use super::terminal::{Sessions, Terminal, TerminalLock, TerminalState};
 use super::{Errno, FsResult, Inode, Stat};
 use crate::process::Job;
+use crate::syscall::abi::{
+    TCIFLUSH, TCIOFLUSH, TCOFLUSH, TERMIOS_SIZE, WINSIZE_SIZE, terminal_window_size,
+};
 #[cfg(not(host_model))]
 use crate::task::{ProcessId, WaitQueue};
 use alloc::collections::VecDeque;
@@ -112,6 +116,8 @@ struct Interrupt {
 
 struct State {
     terminal: TerminalState,
+    settings: TermiosSettings,
+    window: [u8; WINSIZE_SIZE],
     generation: u64,
     raw: VecDeque<u8>,
     #[cfg(not(host_model))]
@@ -140,7 +146,11 @@ impl State {
     /// Both queues are allocated at construction and bounded here, so an
     /// interrupt handler never allocates memory.
     fn push_input(&mut self, byte: u8) -> bool {
-        if let Some(job) = self.terminal.foreground.filter(|_| byte == 3) {
+        if let Some(job) = self
+            .terminal
+            .foreground
+            .filter(|_| self.settings.interrupts(byte))
+        {
             self.raw.clear();
             let interrupt = Interrupt {
                 generation: self.generation,
@@ -178,6 +188,8 @@ impl PhysicalTty {
             transcript: TerminalLock::new(VecDeque::new()),
             state: TerminalLock::new(State {
                 terminal: TerminalState::new(sessions),
+                settings: TermiosSettings::default_console(),
+                window: terminal_window_size(),
                 generation: 0,
                 raw: VecDeque::with_capacity(RAW_CAPACITY),
                 #[cfg(not(host_model))]
@@ -299,11 +311,58 @@ impl ConsoleFile {
         state.detach();
         #[cfg(not(host_model))]
         self.tty.notify_foreground(None);
+        state.settings = TermiosSettings::default_console();
+        state.window = terminal_window_size();
         state.terminal.discipline.set_echo(true);
         self.generation.store(state.generation, Ordering::Relaxed);
         drop(state);
         #[cfg(not(host_model))]
         crate::scheduler::wake_all(self.tty.read_wait());
+        Ok(())
+    }
+
+    pub(crate) fn settings(&self) -> FsResult<[u8; TERMIOS_SIZE]> {
+        let state = self.tty.state.lock();
+        self.check(&state)?;
+        Ok(state.settings.encode())
+    }
+
+    pub(crate) fn set_settings(&self, bytes: [u8; TERMIOS_SIZE], flush: bool) -> FsResult<()> {
+        let settings = TermiosSettings::decode(bytes)?;
+        let mut state = self.tty.state.lock();
+        self.check(&state)?;
+        if flush {
+            state.flush_input();
+        }
+        state.settings = settings;
+        state.terminal.discipline.set_echo(settings.echo());
+        drop(state);
+        #[cfg(not(host_model))]
+        crate::scheduler::wake_all(self.tty.read_wait());
+        Ok(())
+    }
+
+    pub(crate) fn flush(&self, queue: u64) -> FsResult<()> {
+        let mut state = self.tty.state.lock();
+        self.check(&state)?;
+        match queue {
+            TCIFLUSH | TCIOFLUSH => state.flush_input(),
+            TCOFLUSH => {}
+            _ => return Err(Errno::EINVAL),
+        }
+        Ok(())
+    }
+
+    pub(crate) fn window(&self) -> FsResult<[u8; WINSIZE_SIZE]> {
+        let state = self.tty.state.lock();
+        self.check(&state)?;
+        Ok(state.window)
+    }
+
+    pub(crate) fn set_window(&self, window: [u8; WINSIZE_SIZE]) -> FsResult<()> {
+        let mut state = self.tty.state.lock();
+        self.check(&state)?;
+        state.window = window;
         Ok(())
     }
 
@@ -340,16 +399,49 @@ impl ConsoleFile {
                     return Err(Errno::EINTR);
                 }
                 if state.interrupts.is_empty() {
-                    // Leave later records queued so login can flush typeahead.
-                    while !state.terminal.discipline.has_input() {
-                        let Some(byte) = state.raw.pop_front() else {
-                            break;
-                        };
-                        state.terminal.discipline.input(byte, &mut echo);
+                    if state.settings.canonical() {
+                        // Leave later records queued so login can flush typeahead.
+                        let settings = state.settings;
+                        while !state.terminal.discipline.has_input() {
+                            let Some(byte) = state.raw.pop_front() else {
+                                break;
+                            };
+                            if let Some(value) = settings.map_input(byte) {
+                                state.terminal.discipline.input_canonical(
+                                    value,
+                                    &mut echo,
+                                    settings.editing(),
+                                );
+                            }
+                        }
+                        #[cfg(host_model)]
+                        state.output.extend_from_slice(&echo);
+                        state.terminal.discipline.read(buffer)
+                    } else {
+                        let settings = state.settings;
+                        let (minimum, _) = settings.read_timing();
+                        let mut count = 0;
+                        while count < buffer.len() {
+                            let Some(byte) = state.raw.pop_front() else {
+                                break;
+                            };
+                            let Some(value) = settings.map_input(byte) else {
+                                continue;
+                            };
+                            buffer[count] = value;
+                            count += 1;
+                            if settings.echo() {
+                                echo.push(value);
+                            }
+                        }
+                        #[cfg(host_model)]
+                        state.output.extend_from_slice(&echo);
+                        if count > 0 || minimum == 0 {
+                            Some(count)
+                        } else {
+                            None
+                        }
                     }
-                    #[cfg(host_model)]
-                    state.output.extend_from_slice(&echo);
-                    state.terminal.discipline.read(buffer)
                 } else {
                     None
                 }
@@ -404,6 +496,7 @@ impl Terminal for ConsoleFile {
         if flush {
             state.flush_input();
         }
+        state.settings = state.settings.with_echo(enabled);
         state.terminal.discipline.set_echo(enabled);
         Ok(())
     }

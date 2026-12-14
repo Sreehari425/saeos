@@ -197,7 +197,14 @@ pub fn ioctl_int(request: u64) -> Result<Option<IoctlInt>, Errno> {
 
 pub const TCGETS: u64 = 0x5401;
 pub const TCSETS: u64 = 0x5402;
+pub const TCSETSW: u64 = 0x5403;
 pub const TCSETSF: u64 = 0x5404;
+pub const TCSBRK: u64 = 0x5409;
+pub const TCXONC: u64 = 0x540a;
+pub const TCFLSH: u64 = 0x540b;
+pub const TCIFLUSH: u64 = 0;
+pub const TCOFLUSH: u64 = 1;
+pub const TCIOFLUSH: u64 = 2;
 pub const TIOCSCTTY: u64 = 0x540e;
 pub const TIOCGPGRP: u64 = 0x540f;
 pub const TIOCSPGRP: u64 = 0x5410;
@@ -222,6 +229,7 @@ pub fn terminal_termios(echo: bool) -> [u8; TERMIOS_SIZE] {
     const B38400: u32 = 0o17;
     const CS8: u32 = 0o60;
     const CREAD: u32 = 0o200;
+    const ISIG: u32 = 0o1;
     const ICANON: u32 = 0o2;
     const ECHOE: u32 = 0o20;
     const ECHOK: u32 = 0o40;
@@ -229,7 +237,7 @@ pub fn terminal_termios(echo: bool) -> [u8; TERMIOS_SIZE] {
     termios[0..4].copy_from_slice(&ICRNL.to_le_bytes()); // c_iflag
     termios[4..8].copy_from_slice(&(OPOST | ONLCR).to_le_bytes()); // c_oflag
     termios[8..12].copy_from_slice(&(B38400 | CS8 | CREAD).to_le_bytes()); // c_cflag
-    let local_flags = ICANON | ECHOE | ECHOK | if echo { ECHO } else { 0 };
+    let local_flags = ISIG | ICANON | ECHOE | ECHOK | if echo { ECHO } else { 0 };
     termios[12..16].copy_from_slice(&local_flags.to_le_bytes()); // c_lflag
     // c_line = 0; c_cc[]: VINTR, VQUIT, VERASE, VKILL, VEOF, VTIME, VMIN,
     // ..., VWERASE (index 14).

@@ -7,7 +7,7 @@ lib = Path(sys.argv[1])
 compat = lib.parent / "compat/v1.2"
 compat.mkdir(parents=True, exist_ok=True)
 nodes = {}
-abis = ("SAEOS_1.0", "SAEOS_1.1", "SAEOS_1.2", "SAEOS_1.3", "SAEOS_1.4", "SAEOS_1.5")
+abis = ("SAEOS_1.0", "SAEOS_1.1", "SAEOS_1.2", "SAEOS_1.3", "SAEOS_1.4", "SAEOS_1.5", "SAEOS_1.6")
 for abi in abis:
     names = (Path("userspace/c-sdk") / abi).read_text().splitlines()
     for name in names:

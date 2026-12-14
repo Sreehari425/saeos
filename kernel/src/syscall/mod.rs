@@ -1101,12 +1101,37 @@ fn ioctl<M: UserMemory>(
             console.renew()?;
             return Ok(0);
         }
-        return terminal_ioctl(context, console, request, argument);
+        match request {
+            abi::TCGETS => context.memory.write(argument, &console.settings()?)?,
+            abi::TCSETS | abi::TCSETSW | abi::TCSETSF => {
+                let mut settings = [0; abi::TERMIOS_SIZE];
+                context.memory.read(argument, &mut settings)?;
+                console.set_settings(settings, request == abi::TCSETSF)?;
+            }
+            abi::TIOCGWINSZ => context.memory.write(argument, &console.window()?)?,
+            abi::TIOCSWINSZ => {
+                let mut window = [0; abi::WINSIZE_SIZE];
+                context.memory.read(argument, &mut window)?;
+                console.set_window(window)?;
+            }
+            abi::TCFLSH => console.flush(argument)?,
+            abi::TCSBRK => {
+                console.check_current()?;
+            }
+            abi::TCXONC => {
+                console.check_current()?;
+                if argument > 3 {
+                    return Err(Errno::EINVAL);
+                }
+            }
+            _ => return terminal_ioctl(context, console, request, argument),
+        }
+        return Ok(0);
     }
     if let Some(slave) = inode.downcast_ref::<crate::fs::pty::PtySlave>() {
         match request {
             abi::TCGETS => context.memory.write(argument, &slave.settings()?)?,
-            abi::TCSETS | abi::TCSETSF => {
+            abi::TCSETS | abi::TCSETSW | abi::TCSETSF => {
                 let mut settings = [0; abi::TERMIOS_SIZE];
                 context.memory.read(argument, &mut settings)?;
                 slave.set_settings(settings, request == abi::TCSETSF)?;
@@ -1116,6 +1141,22 @@ fn ioctl<M: UserMemory>(
                 let mut window = [0; abi::WINSIZE_SIZE];
                 context.memory.read(argument, &mut window)?;
                 slave.set_window(window)?;
+            }
+            abi::TIOCGPTN => {
+                let _ = slave.settings()?;
+                context
+                    .memory
+                    .write(argument, &slave.number().to_le_bytes())?;
+            }
+            abi::TCFLSH => slave.flush(argument)?,
+            abi::TCSBRK => {
+                let _ = slave.settings()?;
+            }
+            abi::TCXONC => {
+                let _ = slave.settings()?;
+                if argument > 3 {
+                    return Err(Errno::EINVAL);
+                }
             }
             _ => return terminal_ioctl(context, slave, request, argument),
         }

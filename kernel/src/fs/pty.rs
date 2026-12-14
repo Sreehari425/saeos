@@ -17,6 +17,7 @@ use alloc::string::ToString;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::any::Any;
+pub(crate) use modes::Settings as TermiosSettings;
 use modes::{ReadTimer, Settings};
 
 const MAX_PAIRS: usize = 64;
@@ -734,6 +735,29 @@ impl PtySlave {
             return Err(Errno::EIO);
         }
         state.set_settings(settings, flush);
+        drop(state);
+        wake_io();
+        Ok(())
+    }
+
+    pub(crate) fn number(&self) -> u32 {
+        self.0.number
+    }
+
+    pub(crate) fn flush(&self, queue: u64) -> FsResult<()> {
+        let mut state = self.0.state.lock();
+        if !state.master_open {
+            return Err(Errno::EIO);
+        }
+        match queue {
+            crate::syscall::abi::TCIFLUSH => state.flush_input(),
+            crate::syscall::abi::TCOFLUSH => state.output.clear(),
+            crate::syscall::abi::TCIOFLUSH => {
+                state.flush_input();
+                state.output.clear();
+            }
+            _ => return Err(Errno::EINVAL),
+        }
         drop(state);
         wake_io();
         Ok(())

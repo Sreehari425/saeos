@@ -31,6 +31,7 @@
 #include <sys/time.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <termios.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -66,3 +67,7 @@ _Static_assert(UTIME_NOW == ((1L << 30) - 1L) && UTIME_OMIT == ((1L << 30) - 2L)
                "utimensat constants");
 _Static_assert(AT_EMPTY_PATH == 0x1000 && AT_SYMLINK_FOLLOW == 0x400,
                "at-flag constants");
+_Static_assert(sizeof(struct termios) == 36 && NCCS == 19, "termios ABI");
+_Static_assert(TIOCSWINSZ == 0x5414 && B38400 == 0000017 && VINTR == 0 && VERASE == 2
+                   && VTIME == 5 && VMIN == 6,
+               "termios and ioctl constants");

@@ -1017,7 +1017,10 @@ fn ioctl_answers_terminal_queries_only_for_the_console() {
         world.call(IOCTL, &[file, abi::TIOCGWINSZ, BASE + 100]),
         errno(Errno::ENOTTY)
     );
-    let invalid = world.put(300, &[0; abi::TERMIOS_SIZE]);
+    // Unsupported line discipline (c_line != 0) is rejected with EINVAL.
+    let mut bad_termios = [0u8; abi::TERMIOS_SIZE];
+    bad_termios[16] = 1;
+    let invalid = world.put(300, &bad_termios);
     assert_eq!(
         world.call(IOCTL, &[console, abi::TCSETS, invalid]),
         errno(Errno::EINVAL)
@@ -1034,6 +1037,76 @@ fn ioctl_answers_terminal_queries_only_for_the_console() {
         world.call(IOCTL, &[console, abi::TCGETS, 0]),
         errno(Errno::EFAULT)
     );
+}
+
+#[test]
+fn termios_stty_and_pty_ioctls_roundtrip() {
+    use crate::fs::devfs::ConsoleFile;
+
+    let world = World::new();
+    let console = world.call(OPEN, &[world.string(0, "/dev/console"), abi::O_RDWR]) as u64;
+    let file = world.files.get(console as u32).unwrap();
+    let device = file.inode.as_any().downcast_ref::<ConsoleFile>().unwrap();
+
+    // TCSETSW (stty default) + full termios roundtrip including c_cflag baud and raw mode.
+    let mut raw = abi::terminal_termios(false);
+    raw[0..4].copy_from_slice(&0u32.to_le_bytes()); // c_iflag = 0
+    raw[4..8].copy_from_slice(&0u32.to_le_bytes()); // c_oflag = 0
+    raw[8..12].copy_from_slice(&(0o010002u32 | 0o60 | 0o200).to_le_bytes()); // B115200 | CS8 | CREAD
+    raw[12..16].copy_from_slice(&0u32.to_le_bytes()); // c_lflag = 0 (-icanon -echo -isig)
+    raw[17 + 6] = 1; // VMIN = 1
+    let raw_ptr = world.put(400, &raw);
+    assert_eq!(world.call(IOCTL, &[console, abi::TCSETSW, raw_ptr]), 0);
+    assert_eq!(world.call(IOCTL, &[console, abi::TCGETS, BASE + 500]), 0);
+    assert_eq!(world.user(500, abi::TERMIOS_SIZE), raw);
+
+    // Non-canonical console read returns raw bytes without waiting for newline.
+    device.feed_input(b"ab");
+    assert_eq!(world.call(READ, &[console, BASE + 100, 16]), 2);
+    assert_eq!(world.user(100, 2), b"ab");
+
+    // TCFLSH discards queued input; invalid queue selector returns EINVAL.
+    device.feed_input(b"discard");
+    assert_eq!(world.call(IOCTL, &[console, abi::TCFLSH, abi::TCIFLUSH]), 0);
+    assert_eq!(world.call(READ, &[console, BASE + 100, 16]), 0);
+    assert_eq!(
+        world.call(IOCTL, &[console, abi::TCFLSH, 99]),
+        errno(Errno::EINVAL)
+    );
+
+    // TCSBRK and TCXONC succeed; TIOCSWINSZ updates console window size.
+    assert_eq!(world.call(IOCTL, &[console, abi::TCSBRK, 1]), 0);
+    assert_eq!(world.call(IOCTL, &[console, abi::TCXONC, 1]), 0);
+    assert_eq!(
+        world.call(IOCTL, &[console, abi::TCXONC, 99]),
+        errno(Errno::EINVAL)
+    );
+    let mut win = [0u8; abi::WINSIZE_SIZE];
+    win[0..2].copy_from_slice(&40u16.to_le_bytes());
+    win[2..4].copy_from_slice(&120u16.to_le_bytes());
+    let win_ptr = world.put(600, &win);
+    assert_eq!(world.call(IOCTL, &[console, abi::TIOCSWINSZ, win_ptr]), 0);
+    assert_eq!(
+        world.call(IOCTL, &[console, abi::TIOCGWINSZ, BASE + 620]),
+        0
+    );
+    assert_eq!(world.user(620, abi::WINSIZE_SIZE), win);
+
+    // PtySlave supports TIOCGPTN (for ttyname -> /dev/pts/<n>), TCSETSW, TCFLSH.
+    let ptmx = world.call(OPEN, &[world.string(0, "/dev/ptmx"), abi::O_RDWR]) as u64;
+    let zero = world.put(640, &0i32.to_le_bytes());
+    assert_eq!(world.call(IOCTL, &[ptmx, abi::TIOCSPTLCK, zero]), 0);
+    assert_eq!(world.call(IOCTL, &[ptmx, abi::TIOCGPTN, BASE + 650]), 0);
+    let ptn = u32::from_le_bytes(world.user(650, 4).try_into().unwrap());
+    let slave_path = alloc::format!("/dev/pts/{ptn}");
+    let slave = world.call(OPEN, &[world.string(700, &slave_path), abi::O_RDWR]) as u64;
+    assert_eq!(world.call(IOCTL, &[slave, abi::TIOCGPTN, BASE + 660]), 0);
+    assert_eq!(
+        u32::from_le_bytes(world.user(660, 4).try_into().unwrap()),
+        ptn
+    );
+    assert_eq!(world.call(IOCTL, &[slave, abi::TCSETSW, raw_ptr]), 0);
+    assert_eq!(world.call(IOCTL, &[slave, abi::TCFLSH, abi::TCIOFLUSH]), 0);
 }
 
 #[test]

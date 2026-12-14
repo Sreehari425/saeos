@@ -6,5 +6,5 @@ coreutils_configure_flags=(
     --without-selinux
     --without-libgmp
     --without-openssl
-    --enable-no-install-program=chcon,chroot,df,hostid,mkfifo,mknod,nice,pinky,runcon,stty,tty,uptime,users,who
+    --enable-no-install-program=chcon,chroot,df,hostid,mkfifo,mknod,nice,pinky,runcon,uptime,users,who
 )

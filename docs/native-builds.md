@@ -798,3 +798,25 @@ LD_DEBUG=statistics ./src/ls -la src/
 
 On the host, `make native-coreutils-test` runs the full in-guest dynamic build
 and smoke suite inside QEMU.
+
+### Shipping dynamic GNU Coreutils by default (`GNU_CORE_UTILS=y`)
+
+To boot SaeOS with dynamically linked GNU Coreutils 9.7 directly in `/bin`
+(including GNU `tty`, `stty`, and `stdbuf` + `/usr/libexec/coreutils/libstdbuf.so`),
+pass `GNU_CORE_UTILS=y` to any run target:
+
+```sh
+make run GNU_CORE_UTILS=y
+make run-uefi GNU_CORE_UTILS=y
+make run-debug GNU_CORE_UTILS=y
+make run-dev GNU_CORE_UTILS=y
+```
+
+When enabled, SaeOS skips its overlapping Rust coreutils (`ls`, `cat`, `echo`,
+`mkdir`, `rm`, `mv`, `ln`, `sync`, `stat`, `true`, `false`, `sleep`, `id`, and
+`sha256sum` on dev images) and ships the DynaSae runtime (`/lib/ld-saeos-x86_64.so.1`,
+`/lib/libc.so.1`, `/bin/ldd`) plus all dynamically linked GNU Coreutils in `/bin`.
+Core system binaries (`/sbin/init`, `/bin/getty`, `/bin/login`, `/bin/sh`,
+`/bin/sshd`, `/bin/mount`, `/bin/sysctl`, `/bin/lspci`, etc.) remain static
+Rust binaries. On the host, `make gnu-coreutils-test` boots `target/initramfs-gnu.cpio`
+and verifies `ls`, `ldd`, `tty`, `stty`, `stdbuf`, and coexisting SaeOS tools.

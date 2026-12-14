@@ -844,7 +844,8 @@ pub unsafe extern "C" fn tcgetattr(fd: c_int, attributes: *mut CTermios) -> c_in
 #[c_api(header = "termios.h")]
 pub unsafe extern "C" fn tcsetattr(fd: c_int, action: c_int, attributes: *const CTermios) -> c_int {
     let request = match action {
-        0 | 1 => 0x5402,
+        0 => 0x5402,
+        1 => 0x5403,
         2 => 0x5404,
         _ => {
             set_errno(Errno::EINVAL);
@@ -852,6 +853,143 @@ pub unsafe extern "C" fn tcsetattr(fd: c_int, action: c_int, attributes: *const 
         }
     };
     c_result(raw::ioctl(fd as u32, request, attributes as u64)) as c_int
+}
+
+const CBAUD: u32 = 0o010017;
+
+#[c_api(header = "termios.h")]
+pub unsafe extern "C" fn cfgetispeed(attributes: *const CTermios) -> u32 {
+    if attributes.is_null() {
+        return 0;
+    }
+    unsafe { (*attributes).c_cflag & CBAUD }
+}
+
+#[c_api(header = "termios.h")]
+pub unsafe extern "C" fn cfgetospeed(attributes: *const CTermios) -> u32 {
+    if attributes.is_null() {
+        return 0;
+    }
+    unsafe { (*attributes).c_cflag & CBAUD }
+}
+
+#[c_api(header = "termios.h")]
+pub unsafe extern "C" fn cfsetispeed(attributes: *mut CTermios, speed: u32) -> c_int {
+    if attributes.is_null() || (speed & !CBAUD) != 0 {
+        set_errno(Errno::EINVAL);
+        return -1;
+    }
+    if speed != 0 {
+        unsafe {
+            (*attributes).c_cflag = ((*attributes).c_cflag & !CBAUD) | speed;
+        }
+    }
+    0
+}
+
+#[c_api(header = "termios.h")]
+pub unsafe extern "C" fn cfsetospeed(attributes: *mut CTermios, speed: u32) -> c_int {
+    if attributes.is_null() || (speed & !CBAUD) != 0 {
+        set_errno(Errno::EINVAL);
+        return -1;
+    }
+    unsafe {
+        (*attributes).c_cflag = ((*attributes).c_cflag & !CBAUD) | speed;
+    }
+    0
+}
+
+#[c_api(header = "termios.h")]
+pub extern "C" fn tcdrain(fd: c_int) -> c_int {
+    c_result(raw::ioctl(fd as u32, 0x5409, 1)) as c_int
+}
+
+#[c_api(header = "termios.h")]
+pub extern "C" fn tcflush(fd: c_int, queue_selector: c_int) -> c_int {
+    if queue_selector < 0 {
+        set_errno(Errno::EINVAL);
+        return -1;
+    }
+    c_result(raw::ioctl(fd as u32, 0x540b, queue_selector as u64)) as c_int
+}
+
+#[c_api(header = "termios.h")]
+pub extern "C" fn tcflow(fd: c_int, action: c_int) -> c_int {
+    if action < 0 {
+        set_errno(Errno::EINVAL);
+        return -1;
+    }
+    c_result(raw::ioctl(fd as u32, 0x540a, action as u64)) as c_int
+}
+
+#[c_api(header = "termios.h")]
+pub extern "C" fn tcsendbreak(fd: c_int, _duration: c_int) -> c_int {
+    c_result(raw::ioctl(fd as u32, 0x5409, 0)) as c_int
+}
+
+#[c_api(header = "unistd.h")]
+pub unsafe extern "C" fn ttyname_r(fd: c_int, buf: *mut c_char, buflen: usize) -> c_int {
+    if buf.is_null() {
+        return Errno::EINVAL.0;
+    }
+    let mut termios = CTermios {
+        c_iflag: 0,
+        c_oflag: 0,
+        c_cflag: 0,
+        c_lflag: 0,
+        c_line: 0,
+        c_cc: [0; 19],
+    };
+    let rc = raw::ioctl(fd as u32, 0x5401, &mut termios as *mut CTermios as u64);
+    if rc < 0 {
+        return (-rc) as c_int;
+    }
+    let mut ptn: u32 = 0;
+    let mut tmp = [0u8; 32];
+    let bytes: &[u8] = if raw::ioctl(fd as u32, 0x8004_5430, &mut ptn as *mut u32 as u64) >= 0 {
+        let prefix = b"/dev/pts/";
+        tmp[..prefix.len()].copy_from_slice(prefix);
+        let mut digits = [0u8; 10];
+        let mut n = ptn;
+        let mut dlen = 0;
+        if n == 0 {
+            digits[0] = b'0';
+            dlen = 1;
+        } else {
+            while n > 0 {
+                digits[dlen] = b'0' + (n % 10) as u8;
+                n /= 10;
+                dlen += 1;
+            }
+            digits[..dlen].reverse();
+        }
+        let total = prefix.len() + dlen;
+        tmp[prefix.len()..total].copy_from_slice(&digits[..dlen]);
+        &tmp[..total]
+    } else {
+        b"/dev/tty"
+    };
+    if buflen < bytes.len() + 1 {
+        return Errno::ERANGE.0;
+    }
+    unsafe {
+        ptr::copy_nonoverlapping(bytes.as_ptr().cast(), buf, bytes.len());
+        *buf.add(bytes.len()) = 0;
+    }
+    0
+}
+
+static mut TTYNAME_BUF: [c_char; 64] = [0; 64];
+
+#[c_api(header = "unistd.h")]
+pub unsafe extern "C" fn ttyname(fd: c_int) -> *mut c_char {
+    let ptr = core::ptr::addr_of_mut!(TTYNAME_BUF).cast::<c_char>();
+    let err = unsafe { ttyname_r(fd, ptr, 64) };
+    if err != 0 {
+        set_errno(Errno(err));
+        return ptr::null_mut();
+    }
+    ptr
 }
 
 #[c_api(header = "unistd.h")]

@@ -44,8 +44,15 @@ FEATURE_ARGS = $(if $(FEATURES),--features $(FEATURES),)
 
 # The initramfs (built from initramfs.toml) and kernel command line given to
 # the run and debug targets: make run-debug CMDLINE="loglevel=debug".
+# Set GNU_CORE_UTILS=y to replace overlapping SaeOS Rust coreutils with
+# dynamically linked GNU Coreutils 9.7 (including tty, stty, and stdbuf).
+GNU_CORE_UTILS ?= n
+GNU_CORE_UTILS_ENABLED := $(filter y yes true 1,$(GNU_CORE_UTILS))
 MKINITRAMFS := cargo run --quiet -p mkinitramfs --
-INITRAMFS_IMAGE := target/initramfs.cpio
+INITRAMFS_BASE_IMAGE := target/initramfs.cpio
+INITRAMFS_GNU_IMAGE := target/initramfs-gnu.cpio
+INITRAMFS_IMAGE := $(if $(GNU_CORE_UTILS_ENABLED),$(INITRAMFS_GNU_IMAGE),$(INITRAMFS_BASE_IMAGE))
+INITRAMFS_TARGET := $(if $(GNU_CORE_UTILS_ENABLED),initramfs-gnu,initramfs)
 INITRAMFS_TEST_IMAGE := target/initramfs-test.cpio
 CMDLINE ?=
 BOOT_ENV = INITRAMFS=$(INITRAMFS_IMAGE) CMDLINE='$(CMDLINE)'
@@ -53,7 +60,7 @@ SSH_DEV_DIR := target/ssh-dev
 SSHD ?= false
 DEBUG_SSH = $(or $(filter true,$(SSHD)),$(filter saeos.sshd=on,$(CMDLINE)))
 DEBUG_CMDLINE = $(if $(DEBUG_SSH),$(if $(filter saeos.sshd=on,$(CMDLINE)),$(CMDLINE),saeos.sshd=on $(CMDLINE)),$(CMDLINE))
-DEBUG_INITRAMFS = $(if $(DEBUG_SSH),ssh-dev-image,initramfs)
+DEBUG_INITRAMFS = $(if $(DEBUG_SSH),ssh-dev-image,$(INITRAMFS_TARGET))
 DEBUG_BOOT_ENV = INITRAMFS='$(if $(DEBUG_SSH),$(SSH_DEV_DIR)/initramfs.cpio,$(INITRAMFS_IMAGE))' CMDLINE='$(DEBUG_CMDLINE)'
 DEBUG_RUNNER = $(if $(DEBUG_SSH),bash ./scripts/run-qemu-ssh.sh)
 DEBUG_CPU = $(if $(DEBUG_SSH),$(if $(filter -cpu,$(QEMU_ARGS)),,-cpu $(if $(filter true,$(KVM)),host,max)))
@@ -108,19 +115,19 @@ userspace:
 
 # The normal image must never carry the test fixtures.
 initramfs: userspace
-	$(MKINITRAMFS) build initramfs.toml -o $(INITRAMFS_IMAGE)
-	@if $(MKINITRAMFS) list $(INITRAMFS_IMAGE) | grep -q ' /test/'; then \
-		echo "initramfs: $(INITRAMFS_IMAGE) contains /test" >&2; exit 1; fi
+	$(MKINITRAMFS) build initramfs.toml -o $(INITRAMFS_BASE_IMAGE)
+	@if $(MKINITRAMFS) list $(INITRAMFS_BASE_IMAGE) | grep -q ' /test/'; then \
+		echo "initramfs: $(INITRAMFS_BASE_IMAGE) contains /test" >&2; exit 1; fi
 
 initramfs-test: userspace
 	./scripts/make-test-tone.py target/test-tone.wav
 	./scripts/make-test-clip.py target
 	$(MKINITRAMFS) build initramfs.toml -o $(INITRAMFS_TEST_IMAGE) --test-fixtures
 
-ssh-dev-image: initramfs
+ssh-dev-image: $(INITRAMFS_TARGET)
 	python3 ./scripts/ssh_image.py "$(INITRAMFS_IMAGE)" "$(SSH_DEV_DIR)"
 
-prep-sshd: initramfs
+prep-sshd: $(INITRAMFS_TARGET)
 	python3 ./scripts/ssh_image.py --set-password "$(INITRAMFS_IMAGE)" "$(SSH_DEV_DIR)"
 
 run-sshd:
@@ -148,11 +155,21 @@ asm-uefi: olddefconfig
 		-- \
 		--emit=asm
 
+ifeq ($(GNU_CORE_UTILS_ENABLED),)
 run: olddefconfig $(DISK_DEP)
 	CMDLINE='$(CMDLINE)' nix run path:.#bios -- -m $(RUN_MEM) $(ACCEL_ARGS) $(QEMU_ARGS) $(SOUND_ARGS) $(DISK_ARGS)
 
 run-uefi: olddefconfig $(DISK_DEP)
 	CMDLINE='$(CMDLINE)' nix run path:.#uefi -- -m $(RUN_MEM) $(ACCEL_ARGS) $(QEMU_ARGS) $(SOUND_ARGS) $(DISK_ARGS)
+else
+run: olddefconfig initramfs-gnu $(DISK_DEP)
+	cargo build -p $(KERNEL) --target $(BIOS_TARGET) $(FEATURE_ARGS)
+	INITRAMFS=$(INITRAMFS_GNU_IMAGE) CMDLINE='$(CMDLINE)' ./scripts/runner-bios-x86_64.sh target/$(BIOS_TARGET)/debug/$(KERNEL) -m $(RUN_MEM) $(ACCEL_ARGS) $(QEMU_ARGS) $(SOUND_ARGS) $(DISK_ARGS)
+
+run-uefi: olddefconfig initramfs-gnu $(DISK_DEP)
+	cargo build -p $(KERNEL) --target $(UEFI_TARGET) $(FEATURE_ARGS)
+	INITRAMFS=$(INITRAMFS_GNU_IMAGE) CMDLINE='$(CMDLINE)' ./scripts/runner-uefi-x86_64.sh target/$(UEFI_TARGET)/debug/$(KERNEL).efi -m $(RUN_MEM) $(ACCEL_ARGS) $(QEMU_ARGS) $(SOUND_ARGS) $(DISK_ARGS)
+endif
 
 run-debug: olddefconfig $(DEBUG_INITRAMFS) $(DISK_DEP)
 	cargo build -p $(KERNEL) --target $(BIOS_TARGET) $(FEATURE_ARGS)
@@ -178,11 +195,11 @@ dev-gpu-bios: olddefconfig initramfs $(DISK_DEP)
 
 # Start QEMU halted with a GDB stub on :1234, then attach with `make gdb`
 # (or `make gdb-uefi`) from a second terminal.
-debug: olddefconfig initramfs $(DISK_DEP)
+debug: olddefconfig $(INITRAMFS_TARGET) $(DISK_DEP)
 	cargo build -p $(KERNEL) --target $(BIOS_TARGET) $(FEATURE_ARGS)
 	$(BOOT_ENV) ./scripts/runner-bios-x86_64.sh target/$(BIOS_TARGET)/debug/$(KERNEL) -s -S -no-shutdown -m $(RUN_MEM) $(ACCEL_ARGS) $(DISK_ARGS) $(QEMU_ARGS)
 
-debug-uefi: olddefconfig initramfs $(DISK_DEP)
+debug-uefi: olddefconfig $(INITRAMFS_TARGET) $(DISK_DEP)
 	cargo build -p $(KERNEL) --target $(UEFI_TARGET) $(FEATURE_ARGS)
 	$(BOOT_ENV) ./scripts/runner-uefi-x86_64.sh target/$(UEFI_TARGET)/debug/$(KERNEL).efi -s -S -no-shutdown -m $(RUN_MEM) $(ACCEL_ARGS) $(DISK_ARGS) $(QEMU_ARGS)
 
@@ -869,7 +886,10 @@ C_SDK := target/saeos-sdk
 C_SDK_SRC := userspace/c-sdk
 C_SDK_GUEST := $(C_SDK_SRC)/guest-sdk.toml
 include userspace/c-sdk/dynamic.mk
-DEV_INITRAMFS_IMAGE := target/initramfs-dev.cpio
+DEV_INITRAMFS_BASE_IMAGE := target/initramfs-dev.cpio
+DEV_INITRAMFS_GNU_IMAGE := target/initramfs-dev-gnu.cpio
+DEV_INITRAMFS_IMAGE := $(if $(GNU_CORE_UTILS_ENABLED),$(DEV_INITRAMFS_GNU_IMAGE),$(DEV_INITRAMFS_BASE_IMAGE))
+DEV_INITRAMFS_TARGET := $(if $(GNU_CORE_UTILS_ENABLED),initramfs-dev-gnu,initramfs-dev)
 C_PORTS := target/saeos-ports
 SAEOS_CLANG ?= clang
 SAEOS_AR ?= llvm-ar
@@ -920,7 +940,17 @@ dev-tools:
 
 initramfs-dev: userspace dynamic-sdk native-toolchain dev-tools make-port openssl-userspace openssl-ca bash-port bash-build-tools coreutils-source
 	python3 scripts/openssl-image.py --dev
-	$(MKINITRAMFS) build target/dev-image.toml -o $(DEV_INITRAMFS_IMAGE)
+	$(MKINITRAMFS) build target/dev-image.toml -o $(DEV_INITRAMFS_BASE_IMAGE)
+
+initramfs-gnu: userspace dynamic-sdk coreutils-port
+	python3 scripts/gnu-coreutils-image.py -o target/initramfs-gnu.toml
+	$(MKINITRAMFS) build target/initramfs-gnu.toml -o $(INITRAMFS_GNU_IMAGE)
+	@if $(MKINITRAMFS) list $(INITRAMFS_GNU_IMAGE) | grep -q ' /test/'; then \
+		echo "initramfs: $(INITRAMFS_GNU_IMAGE) contains /test" >&2; exit 1; fi
+
+initramfs-dev-gnu: initramfs-dev coreutils-port
+	python3 scripts/gnu-coreutils-image.py --dev -o target/dev-gnu-image.toml
+	$(MKINITRAMFS) build target/dev-gnu-image.toml -o $(DEV_INITRAMFS_GNU_IMAGE)
 
 DEV_RUN_MEM = $(if $(filter file,$(origin RUN_MEM)),4G,$(RUN_MEM))
 DEV_NET ?= -nic user,model=e1000
@@ -928,12 +958,12 @@ DEV_RNG ?= -object rng-random,id=devrng,filename=/dev/urandom -device virtio-rng
 DEV_KERNEL_PROFILE ?= dev-kernel
 DEV_KERNEL_DIR = $(if $(filter dev,$(DEV_KERNEL_PROFILE)),debug,$(DEV_KERNEL_PROFILE))
 
-run-dev: olddefconfig initramfs-dev $(DISK_DEP)
+run-dev: olddefconfig $(DEV_INITRAMFS_TARGET) $(DISK_DEP)
 	cargo build -p $(KERNEL) --profile $(DEV_KERNEL_PROFILE) --target $(BIOS_TARGET) $(FEATURE_ARGS) --features e1000,rtc,virtio-rng,virtio-blk
 	INITRAMFS=$(DEV_INITRAMFS_IMAGE) CMDLINE='$(CMDLINE)' ./scripts/runner-bios-x86_64.sh \
 		target/$(BIOS_TARGET)/$(DEV_KERNEL_DIR)/$(KERNEL) -m $(DEV_RUN_MEM) $(ACCEL_ARGS) $(DEV_NET) $(DEV_RNG) $(DISK_ARGS) $(QEMU_ARGS)
 
-run-dev-uefi: olddefconfig initramfs-dev $(DISK_DEP)
+run-dev-uefi: olddefconfig $(DEV_INITRAMFS_TARGET) $(DISK_DEP)
 	cargo build -p $(KERNEL) --profile $(DEV_KERNEL_PROFILE) --target $(UEFI_TARGET) $(FEATURE_ARGS) --features e1000,rtc,virtio-rng,virtio-blk
 	INITRAMFS=$(DEV_INITRAMFS_IMAGE) CMDLINE='$(CMDLINE)' ./scripts/runner-uefi-x86_64.sh \
 		target/$(UEFI_TARGET)/$(DEV_KERNEL_DIR)/$(KERNEL).efi -m $(DEV_RUN_MEM) $(ACCEL_ARGS) $(DEV_NET) $(DEV_RNG) $(DISK_ARGS) $(QEMU_ARGS)
@@ -982,7 +1012,7 @@ nasm-port make-port: %-port: c-sdk
 	SAEOS_CLANG=$(SAEOS_CLANG) SAEOS_AR=$(SAEOS_AR) bash $(C_SDK_SRC)/build-port.sh $* $(C_SDK) $(C_PORTS)
 	./scripts/check-user-elf.sh $(C_PORTS)/bin/$*
 
-.PHONY: bash-port bash-build-tools native-bash-test coreutils-source native-coreutils-test
+.PHONY: bash-port bash-build-tools native-bash-test coreutils-source coreutils-port initramfs-gnu initramfs-dev-gnu native-coreutils-test gnu-coreutils-test
 bash-port: c-sdk
 	SAEOS_CLANG=$(SAEOS_CLANG) SAEOS_AR=$(SAEOS_AR) bash $(C_SDK_SRC)/bash/build.sh $(C_SDK) $(C_PORTS)
 	./scripts/check-user-elf.sh $(C_PORTS)/bin/bash
@@ -993,6 +1023,16 @@ bash-build-tools: c-sdk
 
 coreutils-source:
 	bash $(C_SDK_SRC)/coreutils/prepare.sh $(C_PORTS)
+
+coreutils-port: dynamic-sdk coreutils-source
+	SAEOS_CLANG=$(SAEOS_CLANG) SAEOS_AR=$(SAEOS_AR) bash $(C_SDK_SRC)/coreutils/build.sh $(C_SDK) $(C_PORTS)
+
+gnu-coreutils-test: initramfs-gnu
+	$(MKINITRAMFS) build target/initramfs-gnu.toml --add-manifest $(C_SDK_SRC)/coreutils/gnu-switch-test.toml -o $(C_PORTS)/gnu-coreutils-test.cpio
+	cargo build -p $(KERNEL) --target $(BIOS_TARGET) --features $(BIOS_TEST_FEATURES),rtc,virtio-rng,user-test
+	INITRAMFS=$(C_PORTS)/gnu-coreutils-test.cpio CMDLINE='loglevel=warn init=/bin/sh -- /test/gnu-switch-test.sh' \
+		QEMU_TEST_EXPECT="$$(printf 'GNU coreutils.*9\.7\nlibc\.so\.1 => /lib/libc\.so\.1\n/dev/tty\ntty-silent-status-0\nnot a tty\nnotty-status-1\nstty-a-status-0\n25 80\nstty-noecho-status-0\nstty-sane-status-0\nstdbuf-auto-ok\n2 /tmp/gnu-work/uniq\.txt\nsha256-status-0\nsysctl-status-0\nmount-status-0\nlspci-status-0\nGNU_CORE_UTILS=y image test: PASS')" \
+		./scripts/run-qemu-test.sh $(BIOS_TEST_IMAGE) -m 1G $(DEV_RNG)
 
 native-bash-test: initramfs-dev
 	$(MKINITRAMFS) build target/dev-image.toml --add-manifest $(C_SDK_SRC)/bash/test-initramfs.toml -o $(C_PORTS)/native-bash-test.cpio
@@ -1046,6 +1086,8 @@ authors:
 help:
 	@echo "SaeOS build targets:"
 	@echo "  openssl-port initramfs-openssl run-openssl run-openssl-uefi openssl-test (opt-in)"
+	@echo "  GNU_CORE_UTILS=y (opt-in on run, run-uefi, run-debug, run-uefi-debug, run-dev, run-dev-uefi)"
+	@echo "  coreutils-port initramfs-gnu initramfs-dev-gnu gnu-coreutils-test native-coreutils-test"
 	@echo "  all bios uefi asm asm-bios asm-uefi run run-uefi run-debug run-uefi-debug check"
 	@printf '%s\n' '  Launch the debug build in QEMU with SMP and a USB mouse' \
 	    "    make run-debug QEMU_ARGS='-smp 4 -device qemu-xhci,id=xhci -device usb-mouse,bus=xhci.0,usb_version=1'"

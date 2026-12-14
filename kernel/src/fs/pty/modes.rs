@@ -19,55 +19,56 @@ const ECHOE: u32 = 0o20;
 const ECHOK: u32 = 0o40;
 
 #[derive(Clone, Copy)]
-pub(super) struct Settings {
+pub(crate) struct Settings {
     input: u32,
     output: u32,
+    control: u32,
     local: u32,
     chars: [u8; 19],
 }
 
 impl Settings {
+    pub(crate) fn default_console() -> Self {
+        Self::decode(terminal_termios(true)).expect("valid default console settings")
+    }
+
     pub(super) fn default_pty() -> Self {
         let mut bytes = terminal_termios(true);
         bytes[12] |= ISIG as u8;
         Self::decode(bytes).expect("valid default PTY settings")
     }
 
-    pub(super) fn encode(self) -> [u8; TERMIOS_SIZE] {
-        let mut bytes = terminal_termios(true);
+    pub(crate) fn encode(self) -> [u8; TERMIOS_SIZE] {
+        let mut bytes = [0u8; TERMIOS_SIZE];
         bytes[0..4].copy_from_slice(&self.input.to_le_bytes());
         bytes[4..8].copy_from_slice(&self.output.to_le_bytes());
+        bytes[8..12].copy_from_slice(&self.control.to_le_bytes());
         bytes[12..16].copy_from_slice(&self.local.to_le_bytes());
+        bytes[16] = 0;
         bytes[17..].copy_from_slice(&self.chars);
         bytes
     }
 
-    pub(super) fn decode(bytes: [u8; TERMIOS_SIZE]) -> FsResult<Self> {
-        let settings = Self {
-            input: u32::from_le_bytes(bytes[0..4].try_into().unwrap()),
-            output: u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
-            local: u32::from_le_bytes(bytes[12..16].try_into().unwrap()),
-            chars: bytes[17..].try_into().unwrap(),
-        };
-        let defaults = terminal_termios(true);
-        if settings.input & !(INLCR | IGNCR | ICRNL) != 0
-            || settings.output & !(OPOST | ONLCR) != 0
-            || settings.local & !(ISIG | ICANON | ECHO | ECHOE | ECHOK) != 0
-            || bytes[8..12] != defaults[8..12]
-            || bytes[16] != 0
-        {
+    pub(crate) fn decode(bytes: [u8; TERMIOS_SIZE]) -> FsResult<Self> {
+        if bytes[16] != 0 {
             return Err(Errno::EINVAL);
         }
-        Ok(settings)
+        Ok(Self {
+            input: u32::from_le_bytes(bytes[0..4].try_into().unwrap()),
+            output: u32::from_le_bytes(bytes[4..8].try_into().unwrap()),
+            control: u32::from_le_bytes(bytes[8..12].try_into().unwrap()),
+            local: u32::from_le_bytes(bytes[12..16].try_into().unwrap()),
+            chars: bytes[17..].try_into().unwrap(),
+        })
     }
 
-    pub(super) fn canonical(self) -> bool {
+    pub(crate) fn canonical(self) -> bool {
         self.local & ICANON != 0
     }
-    pub(super) fn echo(self) -> bool {
+    pub(crate) fn echo(self) -> bool {
         self.local & ECHO != 0
     }
-    pub(super) fn with_echo(mut self, enabled: bool) -> Self {
+    pub(crate) fn with_echo(mut self, enabled: bool) -> Self {
         self.local &= !ECHO;
         if enabled {
             self.local |= ECHO;
@@ -78,11 +79,11 @@ impl Settings {
     pub(super) fn newline_mapping(self) -> bool {
         self.output & (OPOST | ONLCR) == OPOST | ONLCR
     }
-    pub(super) fn interrupts(self, byte: u8) -> bool {
+    pub(crate) fn interrupts(self, byte: u8) -> bool {
         self.local & ISIG != 0 && self.chars[0] != 0 && byte == self.chars[0]
     }
 
-    pub(super) fn map_input(self, byte: u8) -> Option<u8> {
+    pub(crate) fn map_input(self, byte: u8) -> Option<u8> {
         match byte {
             b'\r' if self.input & IGNCR != 0 => None,
             b'\r' if self.input & ICRNL != 0 => Some(b'\n'),
@@ -91,7 +92,7 @@ impl Settings {
         }
     }
 
-    pub(super) fn editing(self) -> CanonicalControls {
+    pub(crate) fn editing(self) -> CanonicalControls {
         CanonicalControls {
             erase: self.chars[2],
             kill: self.chars[3],
@@ -102,7 +103,7 @@ impl Settings {
         }
     }
 
-    pub(super) fn read_timing(self) -> (usize, u64) {
+    pub(crate) fn read_timing(self) -> (usize, u64) {
         (
             usize::from(self.chars[6]),
             u64::from(self.chars[5]) * 100_000_000,
