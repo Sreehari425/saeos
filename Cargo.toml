@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "shared/crypto",
     "shared/elf",
+    "shared/vdso-abi",
     "userspace/ldso",
     "userspace/libcrypto",
     "userspace/libopenssl",
@@ -31,6 +32,7 @@ members = [
 # programs only build for userspace/x86_64-saeos.json with core rebuilt
 # from source: `make userspace` (and `make clippy`) handle them.
 default-members = [
+    "shared/vdso-abi",
     "kernel",
     "tools/c-api-core",
     "tools/c-api-macros",

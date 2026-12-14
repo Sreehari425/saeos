@@ -65,3 +65,4 @@ bench = false
 [dependencies]
 saeos-elf = { path = "../shared/elf" }
 saeos-crypto = { path = "../shared/crypto" }
+saeos-vdso-abi = { path = "../shared/vdso-abi" }

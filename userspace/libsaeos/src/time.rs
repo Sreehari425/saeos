@@ -35,7 +35,11 @@ impl Timespec {
 
 fn clock(id: u64) -> Result<u64> {
     let mut time = Timespec::default();
-    check(unsafe { syscall3(nr::CLOCK_GETTIME, id, &raw mut time as u64, 0) })?;
+    let ret = unsafe {
+        crate::vdso::clock_gettime(id as i32, (&raw mut time).cast())
+            .unwrap_or_else(|| syscall3(nr::CLOCK_GETTIME, id, &raw mut time as u64, 0))
+    };
+    check(ret)?;
     Ok(time.nanos())
 }
 

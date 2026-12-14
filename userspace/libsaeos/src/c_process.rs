@@ -10,7 +10,7 @@ use crate::c_types::{
 use crate::errno::{Errno, errno, set_errno};
 use crate::raw::{self, nr};
 use alloc::vec::Vec;
-use core::ffi::{c_char, c_int};
+use core::ffi::{c_char, c_int, c_uint, c_ulong};
 use core::ptr;
 use saeos_c_api_macros::c_api;
 
@@ -858,6 +858,26 @@ pub extern "C" fn sysconf(query: c_int) -> core::ffi::c_long {
 #[c_api(header = "sched.h")]
 pub extern "C" fn sched_yield() -> c_int {
     c_result(raw::sched_yield()) as c_int
+}
+
+#[c_api(header = "sched.h")]
+pub unsafe extern "C" fn getcpu(cpu: *mut c_uint, node: *mut c_uint) -> c_int {
+    let ret = unsafe {
+        crate::vdso::getcpu(cpu, node)
+            .unwrap_or_else(|| raw::syscall3(nr::GETCPU, cpu as u64, node as u64, 0))
+    };
+    c_result(ret) as c_int
+}
+
+#[c_api(header = "sys/auxv.h")]
+pub extern "C" fn getauxval(kind: c_ulong) -> c_ulong {
+    match crate::env::aux(kind) {
+        Some(value) => value,
+        None => {
+            set_errno(Errno::ENOENT);
+            0
+        }
+    }
 }
 
 #[c_api(header = "signal.h")]

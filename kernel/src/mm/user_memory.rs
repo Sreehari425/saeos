@@ -436,7 +436,10 @@ pub fn pin_user_pages(
 
 fn validate_pin_page(owned: &OwnedSpace, page: u64, writable: bool) -> Result<RegionKind, Errno> {
     let region = owned.map.region_at(page).ok_or(Errno::EFAULT)?;
-    if matches!(region.kind, RegionKind::Device { .. }) {
+    if matches!(
+        region.kind,
+        RegionKind::Device { .. } | RegionKind::Vvar | RegionKind::Vdso
+    ) {
         return Err(Errno::EINVAL);
     }
     if !region.protection.read || (writable && !region.protection.write) {

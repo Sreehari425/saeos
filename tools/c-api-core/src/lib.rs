@@ -50,6 +50,7 @@ pub const ALLOWED_HEADERS: &[&str] = &[
     "sys/select.h",
     "sys/stat.h",
     "sys/sysmacros.h",
+    "sys/auxv.h",
     "sys/time.h",
     "sys/types.h",
     "sys/uio.h",

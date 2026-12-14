@@ -159,6 +159,23 @@ impl Object {
             None,
         )
     }
+    pub fn vdso(base: usize) -> Result<Self> {
+        let headers =
+            parse_headers(unsafe { core::slice::from_raw_parts(base as *const u8, PAGE) })?;
+        let mut obj = Self::new(0, "linux-vdso.so.1".into(), (0, 0), base, headers, None)?;
+        if obj.tag(14) != 0 {
+            let soname = obj.text(obj.tag(14))?.to_string();
+            let dyn_addr = obj
+                .headers
+                .iter()
+                .find(|h| h.kind == DYNAMIC)
+                .ok_or(BAD)?
+                .addr;
+            obj.public = inspect::Public::new(&soname, base, base.checked_add(dyn_addr).ok_or(BAD)?)?;
+            obj.path = soname;
+        }
+        Ok(obj)
+    }
     pub fn symbol_count(&self) -> usize {
         self.meta.count
     }

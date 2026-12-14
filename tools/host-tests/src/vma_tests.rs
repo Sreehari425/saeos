@@ -387,6 +387,55 @@ fn device_regions_keep_their_physical_offsets_when_split() {
 }
 
 #[test]
+fn vvar_and_vdso_enforce_read_only_and_non_writable_protections() {
+    let region = |start, end, protection, kind| Region {
+        start,
+        end,
+        protection,
+        kind,
+    };
+    let stack_top = MMAP_TOP + 5 * PAGE;
+    let vvar = stack_top + PAGE;
+    let vdso = vvar + PAGE;
+    let mut map = MemoryMap::new(
+        &[
+            region(IMAGE, IMAGE + PAGE, Protection::READ, RegionKind::Image(0)),
+            region(
+                MMAP_TOP + PAGE,
+                stack_top,
+                Protection::READ_WRITE,
+                RegionKind::Stack,
+            ),
+            region(vvar, vvar + PAGE, Protection::READ, RegionKind::Vvar),
+            region(vdso, vdso + PAGE, Protection::READ_EXECUTE, RegionKind::Vdso),
+        ],
+        IMAGE + PAGE,
+        MMAP_TOP,
+    )
+    .unwrap();
+
+    // [vvar] is never writable or executable.
+    assert_eq!(
+        map.mprotect(vvar, PAGE, Protection::READ_WRITE),
+        Err(Errno::EACCES)
+    );
+    assert_eq!(
+        map.mprotect(vvar, PAGE, Protection::READ_EXECUTE),
+        Err(Errno::EACCES)
+    );
+    assert!(map.mprotect(vvar, PAGE, Protection::READ).is_ok());
+
+    // [vdso] is never writable, but stays R or R+X.
+    assert_eq!(
+        map.mprotect(vdso, PAGE, Protection::READ_WRITE),
+        Err(Errno::EACCES)
+    );
+    assert!(map.mprotect(vdso, PAGE, Protection::READ).is_ok());
+    assert!(map.mprotect(vdso, PAGE, Protection::READ_EXECUTE).is_ok());
+    assert_sorted_and_disjoint(&map);
+}
+
+#[test]
 fn random_operations_match_a_page_model() {
     let steps = if cfg!(miri) { 60 } else { 20_000 };
     // A small window so operations collide often.

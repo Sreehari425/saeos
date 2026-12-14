@@ -133,6 +133,7 @@ pub fn install_bsp_gs() {
     BSP_PERCPU.online.store(true, Ordering::Release);
     cpu::set_gs_base(addr);
     cpu::set_kernel_gs_base(0);
+    cpu::set_tsc_aux(0);
     GS_READY.store(true, Ordering::Release);
 }
 
@@ -150,6 +151,7 @@ pub fn install_ap_gs(percpu: &'static PerCpu) {
     let addr = percpu.bind_self_ptr();
     cpu::set_gs_base(addr);
     cpu::set_kernel_gs_base(0);
+    cpu::set_tsc_aux(percpu.cpu_index);
 }
 
 /// Mark the current AP as online and publish its bit in `ONLINE_MASK`.

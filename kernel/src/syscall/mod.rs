@@ -138,8 +138,20 @@ pub trait ProcessOps {
     fn fs_base(&self) -> u64;
     /// Nanoseconds since boot.
     fn monotonic_ns(&self) -> u64;
+    /// Coarse (tick-resolution) nanoseconds since boot.
+    fn monotonic_coarse_ns(&self) -> u64 {
+        self.monotonic_ns()
+    }
     /// Nanoseconds since the Unix epoch, if the wall-clock time is known.
     fn realtime_ns(&self) -> Option<u64>;
+    /// Coarse (tick-resolution) nanoseconds since the Unix epoch.
+    fn realtime_coarse_ns(&self) -> Option<u64> {
+        self.realtime_ns()
+    }
+    /// Logical CPU index executing the current thread.
+    fn current_cpu(&self) -> u32 {
+        0
+    }
     fn process_cpu_ns(&self) -> Option<u64> {
         None
     }
@@ -478,9 +490,26 @@ pub fn dispatch<M: UserMemory>(context: &Context<M>, number: u64, args: [u64; 6]
         NANOSLEEP => time::nanosleep(context, a0, a1),
         CLOCK_GETTIME => time::clock_gettime(context, a0, a1),
         CLOCK_NANOSLEEP => time::clock_nanosleep(context, a0, a1, a2, a3),
+        GETCPU => getcpu_syscall(context, a0, a1),
         _ => Err(Errno::ENOSYS),
     };
     result(value)
+}
+
+fn getcpu_syscall<M: UserMemory>(
+    context: &Context<M>,
+    cpu_ptr: u64,
+    node_ptr: u64,
+) -> Result<u64, Errno> {
+    if cpu_ptr != 0 {
+        context
+            .memory
+            .write(cpu_ptr, &context.process.current_cpu().to_le_bytes())?;
+    }
+    if node_ptr != 0 {
+        context.memory.write(node_ptr, &0u32.to_le_bytes())?;
+    }
+    Ok(0)
 }
 
 fn lstat<M: UserMemory>(context: &Context<M>, path_ptr: u64, out_ptr: u64) -> Result<u64, Errno> {
@@ -2157,8 +2186,20 @@ mod kernel {
             crate::time::now_ns()
         }
 
+        fn monotonic_coarse_ns(&self) -> u64 {
+            crate::time::ticks_ns()
+        }
+
         fn realtime_ns(&self) -> Option<u64> {
             crate::time::realtime_ns()
+        }
+
+        fn realtime_coarse_ns(&self) -> Option<u64> {
+            crate::time::realtime_coarse_ns()
+        }
+
+        fn current_cpu(&self) -> u32 {
+            crate::arch::x86_64::percpu::cpu_index() as u32
         }
 
         fn process_cpu_ns(&self) -> Option<u64> {

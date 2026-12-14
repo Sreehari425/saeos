@@ -255,3 +255,8 @@ mode = 0o755
 source = "../../target/saeos-sdk/tests/namespaces"
 target = "/test/namespaces"
 mode = 0o755
+
+[[file]]
+source = "../../target/saeos-sdk/tests/vdso-test"
+target = "/test/vdso-test"
+mode = 0o755

@@ -108,6 +108,7 @@ pub const PSELECT6: u64 = 270;
 pub const UTIMENSAT: u64 = 280;
 pub const ACCEPT4: u64 = 288;
 pub const PIPE2: u64 = 293;
+pub const GETCPU: u64 = 309;
 pub const CLOSE_RANGE: u64 = 436;
 
 pub const SENDMSG: u64 = 46;

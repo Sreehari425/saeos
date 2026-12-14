@@ -606,6 +606,7 @@ version = "0.1.0"
 dependencies = [
  "saeos-crypto",
  "saeos-elf",
+ "saeos-vdso-abi",
 ]
 
 [[package]]
@@ -632,6 +633,10 @@ version = "0.1.0"
 
 [[package]]
 name = "saeos-elf"
+version = "0.1.0"
+
+[[package]]
+name = "saeos-vdso-abi"
 version = "0.1.0"
 
 [[package]]

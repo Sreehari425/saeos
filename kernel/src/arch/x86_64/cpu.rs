@@ -307,6 +307,16 @@ pub fn has_rdtsc() -> bool {
     (res.edx & (1 << 4)) != 0
 }
 
+/// Returns whether the CPU supports the `RDTSCP` instruction and `IA32_TSC_AUX`.
+pub fn has_rdtscp() -> bool {
+    let max_ext = cpuid(0x8000_0000).eax;
+    if max_ext >= 0x8000_0001 {
+        (cpuid(0x8000_0001).edx & (1 << 27)) != 0
+    } else {
+        false
+    }
+}
+
 /// Returns whether the CPU supports Invariant TSC (constant rate across ACPI P-, C-, and T-states).
 pub fn has_invariant_tsc() -> bool {
     let max_ext = cpuid(0x8000_0000).eax;
@@ -322,6 +332,14 @@ pub fn has_invariant_tsc() -> bool {
 const IA32_FS_BASE: u32 = 0xc000_0100;
 const IA32_GS_BASE: u32 = 0xc000_0101;
 const IA32_KERNEL_GS_BASE: u32 = 0xc000_0102;
+const IA32_TSC_AUX: u32 = 0xc000_0103;
+
+/// Program `IA32_TSC_AUX` for user-space `RDTSCP` (encodes CPU ID in low 12 bits).
+pub fn set_tsc_aux(aux: u32) {
+    if has_rdtscp() {
+        unsafe { wrmsr(IA32_TSC_AUX, u64::from(aux)) };
+    }
+}
 
 /// The FS segment base (the user thread pointer). The kernel itself never
 /// uses FS, so this is only ever a user value.

@@ -1,10 +1,14 @@
 //! Time Stamp Counter (TSC) calibration and high-resolution timing.
 
 use crate::arch::x86_64::cpu;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 /// Calibrated TSC frequency in Hertz (cycles per second).
 static TSC_HZ: AtomicU64 = AtomicU64::new(0);
+/// Precomputed fixed-point multiplier shared with the vDSO.
+static TSC_MULT: AtomicU64 = AtomicU64::new(0);
+/// Precomputed fixed-point shift shared with the vDSO.
+static TSC_SHIFT: AtomicU32 = AtomicU32::new(saeos_vdso_abi::TSC_SHIFT);
 
 /// Flag indicating if the CPU provides an Invariant TSC.
 static INVARIANT_TSC: AtomicBool = AtomicBool::new(false);
@@ -66,16 +70,19 @@ pub fn init() {
         // Reset port 0x61
         cpu::outb(0x61, port61_orig & 0xFC);
 
-        if loop_count <= 10_000_000 && tsc_end > tsc_start {
+        let hz = if loop_count <= 10_000_000 && tsc_end > tsc_start {
             let delta = tsc_end - tsc_start;
             // 11,932 PIT ticks = 11,932 / 1,193,182 seconds ~= 0.009999983 seconds (10ms)
             // Frequency (Hz) = delta * 1,193,182 / 11,932
-            let hz = delta.saturating_mul(1_193_182) / (CALIBRATE_TICKS as u64);
-            TSC_HZ.store(hz, Ordering::Relaxed);
+            delta.saturating_mul(1_193_182) / (CALIBRATE_TICKS as u64)
         } else {
             // Fallback: assume 2.0 GHz if PIT Channel 2 is missing/stuck
-            TSC_HZ.store(2_000_000_000, Ordering::Relaxed);
-        }
+            2_000_000_000
+        };
+        let (mult, shift) = saeos_vdso_abi::compute_tsc_mult(hz);
+        TSC_HZ.store(hz, Ordering::Relaxed);
+        TSC_MULT.store(mult, Ordering::Relaxed);
+        TSC_SHIFT.store(shift, Ordering::Relaxed);
     }
 }
 
@@ -83,6 +90,15 @@ pub fn init() {
 #[inline]
 pub fn frequency_hz() -> u64 {
     TSC_HZ.load(Ordering::Relaxed)
+}
+
+/// Returns the precomputed fixed-point multiplier and shift shared with the vDSO.
+#[inline]
+pub fn mult_shift() -> (u64, u32) {
+    (
+        TSC_MULT.load(Ordering::Relaxed),
+        TSC_SHIFT.load(Ordering::Relaxed),
+    )
 }
 
 /// Returns whether the CPU supports Invariant TSC.
@@ -97,14 +113,15 @@ pub fn read() -> u64 {
     cpu::rdtsc()
 }
 
-/// Converts TSC cycle delta to nanoseconds.
+/// Converts TSC cycle delta to nanoseconds using the exact fixed-point formula
+/// shared with the vDSO.
 #[inline]
 pub fn cycles_to_nanos(cycles: u64) -> u64 {
-    let hz = frequency_hz();
-    if hz == 0 {
+    let mult = TSC_MULT.load(Ordering::Relaxed);
+    if mult == 0 {
         return 0;
     }
-    ((cycles as u128 * 1_000_000_000) / (hz as u128)) as u64
+    saeos_vdso_abi::cycles_to_nanos(cycles, mult, TSC_SHIFT.load(Ordering::Relaxed))
 }
 
 /// Converts TSC cycle delta to microseconds.

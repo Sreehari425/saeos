@@ -38,6 +38,7 @@ pub mod sync;
 pub mod syscall;
 pub mod task;
 pub mod time;
+pub mod vdso;
 
 use arch::x86_64::acpi;
 use arch::x86_64::interrupt_controller::ControllerKind;
@@ -286,6 +287,7 @@ pub fn kernel_main_high(handoff: Handoff) -> ! {
     #[cfg(feature = "iommu")]
     arch::x86_64::iommu::init(boot_info.rsdp_addr, &drivers::pci::devices());
     let online_cpus = arch::x86_64::smp::init(acpi_topology.as_ref());
+    vdso::init(online_cpus);
     drivers::pci::probe_drivers();
     drivers::fb::finalize(cmdline::params().get("saeos.fb"));
     fs::mount_devices(boot_info);
@@ -350,6 +352,15 @@ pub fn kernel_main_high(handoff: Handoff) -> ! {
     if online_cpus > 1 {
         drivers::console::set_color(Color::LightGreen, Color::Black);
         println!("[OK] SMP active: {} CPU(s) online.", online_cpus);
+    }
+
+    if let Some(info) = vdso::mapping() {
+        drivers::console::set_color(Color::LightGreen, Color::Black);
+        println!(
+            "[OK] vDSO active ({} page(s), mode={}).",
+            info.pages,
+            vdso::mode_name()
+        );
     }
 
     // 3. Memory management and heap were initialized before ACPI/hardware use.

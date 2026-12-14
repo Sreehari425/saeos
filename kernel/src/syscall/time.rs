@@ -16,6 +16,8 @@ use crate::fs::Errno;
 pub const CLOCK_REALTIME: u64 = 0;
 pub const CLOCK_MONOTONIC: u64 = 1;
 pub const CLOCK_PROCESS_CPUTIME_ID: u64 = 2;
+pub const CLOCK_REALTIME_COARSE: u64 = 5;
+pub const CLOCK_MONOTONIC_COARSE: u64 = 6;
 pub const CLOCK_BOOTTIME: u64 = 7;
 /// `clock_nanosleep` flag: `request` is an absolute time on the clock.
 pub const TIMER_ABSTIME: u64 = 1;
@@ -47,7 +49,9 @@ pub fn decode_timespec(bytes: &[u8; 16]) -> Result<u64, Errno> {
 fn now(process: &dyn ProcessOps, clock: u64) -> Result<u64, Errno> {
     match clock {
         CLOCK_MONOTONIC | CLOCK_BOOTTIME => Ok(process.monotonic_ns()),
+        CLOCK_MONOTONIC_COARSE => Ok(process.monotonic_coarse_ns()),
         CLOCK_REALTIME => process.realtime_ns().ok_or(Errno::EINVAL),
+        CLOCK_REALTIME_COARSE => process.realtime_coarse_ns().ok_or(Errno::EINVAL),
         _ => Err(Errno::EINVAL),
     }
 }

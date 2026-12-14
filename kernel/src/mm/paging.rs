@@ -524,6 +524,17 @@ impl AddressSpace {
         Ok(())
     }
 
+    /// Map a permanent kernel-owned shared page (e.g. `[vvar]` / `[vdso]`):
+    /// inherited by forked children and never freed on `munmap` or `Drop`.
+    pub fn map_shared_kernel(
+        &self,
+        virtual_address: VirtAddr,
+        physical_frame: PhysFrame,
+        flags: PageFlags,
+    ) -> Result<(), AddressSpaceError> {
+        self.map_device(virtual_address, physical_frame, flags, false, None)
+    }
+
     pub fn unmap_mapping(
         &self,
         virtual_address: VirtAddr,

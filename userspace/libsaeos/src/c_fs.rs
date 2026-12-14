@@ -201,7 +201,11 @@ pub unsafe extern "C" fn getcwd(output: *mut c_char, size: usize) -> *mut c_char
 
 #[c_api(header = "time.h")]
 pub unsafe extern "C" fn clock_gettime(clock: clockid_t, output: *mut Timespec) -> c_int {
-    c_result(unsafe { raw::syscall3(nr::CLOCK_GETTIME, clock as u64, output as u64, 0) }) as c_int
+    let ret = unsafe {
+        crate::vdso::clock_gettime(clock, output.cast())
+            .unwrap_or_else(|| raw::syscall3(nr::CLOCK_GETTIME, clock as u64, output as u64, 0))
+    };
+    c_result(ret) as c_int
 }
 
 #[c_api(header = "time.h")]
@@ -211,6 +215,9 @@ pub unsafe extern "C" fn nanosleep(request: *const Timespec, remaining: *mut Tim
 
 #[c_api(header = "time.h")]
 pub unsafe extern "C" fn time(output: *mut time_t) -> time_t {
+    if let Some(ret) = unsafe { crate::vdso::time(output) } {
+        return c_result(ret) as time_t;
+    }
     let mut value = Timespec {
         tv_sec: 0,
         tv_nsec: 0,
@@ -646,7 +653,10 @@ pub struct Timeval {
 }
 
 #[c_api(header = "sys/time.h")]
-pub unsafe extern "C" fn gettimeofday(output: *mut Timeval, _timezone: *mut c_void) -> c_int {
+pub unsafe extern "C" fn gettimeofday(output: *mut Timeval, timezone: *mut c_void) -> c_int {
+    if let Some(ret) = unsafe { crate::vdso::gettimeofday(output.cast(), timezone) } {
+        return c_result(ret) as c_int;
+    }
     let mut stamp = Timespec {
         tv_sec: 0,
         tv_nsec: 0,

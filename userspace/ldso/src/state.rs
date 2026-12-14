@@ -22,6 +22,7 @@ pub struct State {
     pub libc_id: usize,
     pub private_start: Option<namespace::Start>,
     pub interpreter: Option<Box<Object>>,
+    pub vdso: Option<Box<Object>>,
     pub rendezvous: Box<saeos_elf::link::Rendezvous>,
     pub adds: usize,
     pub subs: usize,
@@ -180,6 +181,9 @@ impl State {
         self.audit.open(&mut main, &self.debug);
         self.audit.activity(&main, 1, &self.debug);
         if let Some(o) = &mut self.interpreter {
+            self.audit.open(o, &self.debug)
+        }
+        if let Some(o) = &mut self.vdso {
             self.audit.open(o, &self.debug)
         }
         self.objects.push(main);
@@ -446,13 +450,29 @@ impl State {
         } else {
             return Err("invalid handle".into());
         };
-        let (id, index, s) = self.find(&ids, name, 0, version, false)?.ok_or_else(|| {
-            format!(
-                "undefined symbol {name}{}{}",
-                if version.is_some() { "@" } else { "" },
-                version.unwrap_or("")
-            )
-        })?;
+        let (id, index, s) = match self.find(&ids, name, 0, version, false)? {
+            Some(found) => found,
+            None => {
+                let global = handle <= 1 || (handle == self.global_handle && self.global_refs > 0);
+                if global
+                    && let Some(vdso) = &self.vdso
+                    && let Some((_, s)) =
+                        vdso.find(&object::Query::new(name, version), false, &self.debug)?
+                {
+                    let value = if s.section == 0xfff1 {
+                        s.value
+                    } else {
+                        vdso.base.wrapping_add(s.value)
+                    };
+                    return Ok((0, value));
+                }
+                return Err(format!(
+                    "undefined symbol {name}{}{}",
+                    if version.is_some() { "@" } else { "" },
+                    version.unwrap_or("")
+                ));
+            }
+        };
         if self.auditor {
             self.audit.suppressed.set(self.audit.suppressed.get() + 1)
         }

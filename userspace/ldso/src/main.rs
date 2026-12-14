@@ -421,7 +421,7 @@ extern "C" fn boot(stack: *mut u64, base: usize) -> usize {
         )
     };
     state
-        .prepare_debug(&main, base)
+        .prepare_debug(&main, base, info.aux(33).map(|v| v as usize))
         .unwrap_or_else(|e| fatal(&e));
     let early = audit::bootstrap(&mut state, &mut main, stack).unwrap_or_else(|e| fatal(&e));
     state.start(main).unwrap_or_else(|e| fatal(&e));

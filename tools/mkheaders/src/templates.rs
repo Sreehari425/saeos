@@ -692,6 +692,24 @@ int memcmp(const void *, const void *, size_t);",
 #define S_ISSOCK(m) (((m) & S_IFMT) == S_IFSOCK)",
             post_macros: "",
         },
+        "sys/auxv.h" => HeaderTemplate {
+            guard: Some("_SAEOS_SYS_AUXV_H"),
+            includes: &[],
+            pre_decls: "",
+            mid_macros: "\
+#define AT_NULL 0
+#define AT_PHDR 3
+#define AT_PHENT 4
+#define AT_PHNUM 5
+#define AT_PAGESZ 6
+#define AT_BASE 7
+#define AT_ENTRY 9
+#define AT_SECURE 23
+#define AT_RANDOM 25
+#define AT_EXECFN 31
+#define AT_SYSINFO_EHDR 33",
+            post_macros: "",
+        },
         "sys/time.h" => HeaderTemplate {
             guard: Some("_SAEOS_SYS_TIME_H"),
             includes: &["<time.h>"],

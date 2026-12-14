@@ -9,10 +9,15 @@
 
 pub const AT_NULL: u64 = 0;
 pub const AT_PHDR: u64 = 3;
+pub const AT_PHENT: u64 = 4;
 pub const AT_PHNUM: u64 = 5;
 pub const AT_PAGESZ: u64 = 6;
+pub const AT_BASE: u64 = 7;
 pub const AT_ENTRY: u64 = 9;
+pub const AT_SECURE: u64 = 23;
 pub const AT_RANDOM: u64 = 25;
+pub const AT_EXECFN: u64 = 31;
+pub const AT_SYSINFO_EHDR: u64 = 33;
 
 #[derive(Debug, Clone, Copy)]
 pub struct StartInfo {

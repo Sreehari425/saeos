@@ -3,7 +3,7 @@
 
 use crate::user_heap::{Heap, LARGE, Source, class};
 use crate::user_lines::LineReader;
-use crate::user_startinfo::{AT_ENTRY, AT_PAGESZ, StartInfo, c_string, entry};
+use crate::user_startinfo::{AT_ENTRY, AT_PAGESZ, AT_SYSINFO_EHDR, StartInfo, c_string, entry};
 use std::alloc::Layout;
 use std::collections::HashMap;
 
@@ -227,7 +227,11 @@ fn start_info_reads_what_the_kernel_builds() {
         top,
         &["prog", "-v"],
         &["HOME=/", "PATH=/bin"],
-        &[(AT_PAGESZ, 4096), (AT_ENTRY, 0x401000)],
+        &[
+            (AT_PAGESZ, 4096),
+            (AT_ENTRY, 0x401000),
+            (AT_SYSINFO_EHDR, 0x7fff_ffff_c000),
+        ],
         [9; 16],
         8192,
     )
@@ -245,6 +249,7 @@ fn start_info_reads_what_the_kernel_builds() {
         assert_eq!(c_string(entry(info.envp, 1)), b"PATH=/bin");
         assert_eq!(info.aux(AT_ENTRY), Some(0x401000));
         assert_eq!(info.aux(AT_PAGESZ), Some(4096));
+        assert_eq!(info.aux(AT_SYSINFO_EHDR), Some(0x7fff_ffff_c000));
         assert_eq!(info.aux(12345), None);
     }
     drop(memory);

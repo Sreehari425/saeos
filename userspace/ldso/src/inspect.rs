@@ -49,10 +49,14 @@ impl State {
             .iter()
             .take(1)
             .chain(self.interpreter.as_deref())
+            .chain(self.vdso.as_deref())
             .chain(self.objects.iter().skip(1))
     }
-    pub fn prepare_debug(&mut self, main: &Object, base: usize) -> Result<()> {
+    pub fn prepare_debug(&mut self, main: &Object, base: usize, vdso: Option<usize>) -> Result<()> {
         self.interpreter = Some(Box::new(Object::interpreter(base)?));
+        if let Some(vdso_base) = vdso.filter(|&v| v != 0) {
+            self.vdso = Some(Box::new(Object::vdso(vdso_base)?));
+        }
         *self.rendezvous = Rendezvous {
             version: 1,
             next: 0,

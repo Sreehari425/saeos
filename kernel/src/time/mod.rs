@@ -77,7 +77,42 @@ pub fn init() {
 }
 
 pub fn on_timer_interrupt() {
-    TICKS.fetch_add(1, Ordering::Relaxed);
+    let next = TICKS.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    crate::vdso::update_ticks_ns(next.saturating_mul(1_000_000_000 / TICK_HZ as u64));
+}
+
+/// Tick-resolution monotonic nanoseconds (for coarse clocks and tick fallback).
+pub fn ticks_ns() -> u64 {
+    ticks().saturating_mul(1_000_000_000 / TICK_HZ as u64)
+}
+
+/// Whether `now_ns` uses the calibrated TSC.
+pub fn use_tsc() -> bool {
+    #[cfg(feature = "tsc")]
+    {
+        USE_TSC.load(Ordering::Acquire)
+    }
+    #[cfg(not(feature = "tsc"))]
+    {
+        false
+    }
+}
+
+/// Initial TSC cycle count recorded at time initialization.
+pub fn tsc_base() -> u64 {
+    #[cfg(feature = "tsc")]
+    {
+        TSC_BASE.load(Ordering::Relaxed)
+    }
+    #[cfg(not(feature = "tsc"))]
+    {
+        0
+    }
+}
+
+/// Cached boot Unix epoch in nanoseconds, or `0` if not yet initialized / no RTC.
+pub fn boot_epoch_ns() -> u64 {
+    BOOT_EPOCH_NS.load(Ordering::Acquire)
 }
 
 /// Monotonic nanoseconds since time initialization, for CPU accounting:
@@ -89,12 +124,12 @@ pub fn now_ns() -> u64 {
         let cycles = tsc::read().saturating_sub(TSC_BASE.load(Ordering::Relaxed));
         return tsc::cycles_to_nanos(cycles);
     }
-    ticks().saturating_mul(1_000_000_000 / TICK_HZ as u64)
+    ticks_ns()
 }
 
 /// Nanoseconds since the Unix epoch, if the RTC is available.
 pub fn realtime_ns() -> Option<u64> {
-    let mut epoch = BOOT_EPOCH_NS.load(Ordering::Relaxed);
+    let mut epoch = BOOT_EPOCH_NS.load(Ordering::Acquire);
     if epoch == 0 {
         let rtc = read_rtc()?;
         let seconds = calendar::unix_seconds(
@@ -110,13 +145,22 @@ pub fn realtime_ns() -> Option<u64> {
             .saturating_mul(1_000_000_000)
             .saturating_sub(now_ns())
             .max(1);
-        if let Err(existing) =
-            BOOT_EPOCH_NS.compare_exchange(0, epoch, Ordering::Relaxed, Ordering::Relaxed)
-        {
-            epoch = existing;
+        match BOOT_EPOCH_NS.compare_exchange(0, epoch, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => crate::vdso::sync_timekeeping(),
+            Err(existing) => epoch = existing,
         }
     }
     Some(epoch.saturating_add(now_ns()))
+}
+
+/// Coarse (tick-resolution) nanoseconds since the Unix epoch, if the RTC is available.
+pub fn realtime_coarse_ns() -> Option<u64> {
+    let mut epoch = BOOT_EPOCH_NS.load(Ordering::Acquire);
+    if epoch == 0 {
+        let _ = realtime_ns()?;
+        epoch = BOOT_EPOCH_NS.load(Ordering::Acquire);
+    }
+    Some(epoch.saturating_add(ticks_ns()))
 }
 
 pub fn ticks() -> u64 {

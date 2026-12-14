@@ -87,6 +87,12 @@ pub enum RegionKind {
     Heap,
     Stack,
     Anonymous,
+    /// Kernel-maintained read-only vDSO data page (`[vvar]`), shared across
+    /// all processes and never writable or executable.
+    Vvar,
+    /// Kernel-injected ELF64 vDSO code/metadata (`[vdso]`), shared across all
+    /// processes and never writable.
+    Vdso,
     /// Device memory, shared (never copied): `physical` is the address
     /// behind the region's first page.
     Device {
@@ -404,16 +410,18 @@ impl MemoryMap {
         if cursor < end {
             return Err(Errno::ENOMEM);
         }
-        // Device memory is never executable.
+        // Device memory is never executable; [vvar] is never writable or
+        // executable; [vdso] is never writable.
         let inside = |region: &&Region| region.start < end && start < region.end;
-        if protection.execute
-            && self
-                .regions
-                .iter()
-                .filter(inside)
-                .any(|region| matches!(region.kind, RegionKind::Device { .. }))
-        {
-            return Err(Errno::EACCES);
+        for region in self.regions.iter().filter(inside) {
+            match region.kind {
+                RegionKind::Device { .. } if protection.execute => return Err(Errno::EACCES),
+                RegionKind::Vvar if protection.write || protection.execute => {
+                    return Err(Errno::EACCES);
+                }
+                RegionKind::Vdso if protection.write => return Err(Errno::EACCES),
+                _ => {}
+            }
         }
         // Split at the boundaries, then change the pieces inside.
         let kinds: Vec<Region> = self.regions.iter().filter(inside).copied().collect();

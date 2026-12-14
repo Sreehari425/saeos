@@ -3,10 +3,10 @@
 
 use crate::calendar::{days_from_civil, unix_seconds};
 use crate::fs::Errno;
-use crate::syscall::numbers::{CLOCK_GETTIME, CLOCK_NANOSLEEP, NANOSLEEP};
+use crate::syscall::numbers::{CLOCK_GETTIME, CLOCK_NANOSLEEP, GETCPU, NANOSLEEP};
 use crate::syscall::time::{
-    CLOCK_BOOTTIME, CLOCK_MONOTONIC, CLOCK_REALTIME, TIMER_ABSTIME, decode_timespec,
-    encode_timespec,
+    CLOCK_BOOTTIME, CLOCK_MONOTONIC, CLOCK_MONOTONIC_COARSE, CLOCK_REALTIME,
+    CLOCK_REALTIME_COARSE, TIMER_ABSTIME, decode_timespec, encode_timespec,
 };
 use crate::syscall_tests::{BASE, World, errno};
 
@@ -84,6 +84,29 @@ fn clock_gettime_reads_each_clock() {
         world.call(CLOCK_GETTIME, &[CLOCK_MONOTONIC, 0x10]),
         errno(Errno::EFAULT)
     );
+    for clock in [CLOCK_MONOTONIC_COARSE, CLOCK_REALTIME_COARSE] {
+        assert_eq!(world.call(CLOCK_GETTIME, &[clock, BASE + 100]), 0);
+    }
+}
+
+#[test]
+fn getcpu_writes_cpu_and_node_and_checks_pointers() {
+    let world = World::new();
+    let cpu_ptr = world.put(0, &0xdead_beefu32.to_le_bytes());
+    let node_ptr = world.put(8, &0xdead_beefu32.to_le_bytes());
+    assert_eq!(world.call(GETCPU, &[cpu_ptr, node_ptr, 0]), 0);
+    assert_eq!(
+        u32::from_le_bytes(world.user(0, 4).try_into().unwrap()),
+        0
+    );
+    assert_eq!(
+        u32::from_le_bytes(world.user(8, 4).try_into().unwrap()),
+        0
+    );
+    // NULL pointers are allowed.
+    assert_eq!(world.call(GETCPU, &[0, 0, 0]), 0);
+    // Unmapped pointer faults cleanly.
+    assert_eq!(world.call(GETCPU, &[0x10, 0, 0]), errno(Errno::EFAULT));
 }
 
 #[test]

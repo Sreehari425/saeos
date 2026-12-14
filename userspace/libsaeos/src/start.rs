@@ -73,6 +73,7 @@ pub(crate) unsafe fn init(stack: *const u64) -> StartInfo {
     #[cfg(not(feature = "shared-libc"))]
     crate::tls::init(&info);
     crate::env::init(info);
+    crate::vdso::init(&info);
     #[cfg(feature = "c-runtime")]
     unsafe {
         crate::c::environ = info.envp.cast_mut().cast();

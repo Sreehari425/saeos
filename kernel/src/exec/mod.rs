@@ -29,9 +29,13 @@ use alloc::{sync::Arc, vec::Vec};
 
 const PAGE: u64 = elf::PAGE_SIZE;
 
-/// Top of the initial user stack. The page above it (just below
-/// `USER_TOP`) stays unmapped.
-pub const USER_STACK_TOP: u64 = USER_TOP - PAGE;
+/// User virtual base of the read-only `[vvar]` data page (immediately below `[vdso]`).
+pub const USER_VVAR_BASE: u64 = USER_TOP - (crate::vdso::VDSO_MAX_PAGES as u64 + 2) * PAGE;
+/// User virtual base of the kernel-injected ELF64 `[vdso]` (immediately above `[vvar]`).
+pub const USER_VDSO_BASE: u64 = USER_VVAR_BASE + PAGE;
+/// Top of the initial user stack. One unmapped guard page sits between the
+/// stack top and `[vvar]`, and one unmapped guard page sits below `USER_TOP`.
+pub const USER_STACK_TOP: u64 = USER_VVAR_BASE - PAGE;
 // Compilers can recurse deeply while parsing; map stack pages on demand.
 pub const USER_STACK_PAGES: u64 = (8 * 1024 * 1024) / PAGE;
 /// Initial working space below the pages holding arguments and environment.
@@ -63,6 +67,7 @@ pub struct PreparedImage {
 fn memory_map(
     plan: &elf::LoadPlan,
     interp: Option<&elf::LoadPlan>,
+    vdso_pages: usize,
 ) -> Result<crate::mm::vma::MemoryMap, Errno> {
     use crate::mm::vma::{MemoryMap, Protection, Region, RegionKind};
     let mut regions: Vec<Region> = core::iter::once(plan)
@@ -86,6 +91,20 @@ fn memory_map(
         protection: Protection::READ_WRITE,
         kind: RegionKind::Stack,
     });
+    if vdso_pages > 0 {
+        regions.push(Region {
+            start: USER_VVAR_BASE,
+            end: USER_VVAR_BASE + PAGE,
+            protection: Protection::READ,
+            kind: RegionKind::Vvar,
+        });
+        regions.push(Region {
+            start: USER_VDSO_BASE,
+            end: USER_VDSO_BASE + vdso_pages as u64 * PAGE,
+            protection: Protection::READ_EXECUTE,
+            kind: RegionKind::Vdso,
+        });
+    }
     let brk_start = plan
         .segments
         .iter()
@@ -227,28 +246,37 @@ pub fn prepare_as(
     } else {
         None
     };
-    let map = memory_map(&plan, interpreter.as_ref().map(|i| &i.plan))?;
+    let vdso = crate::vdso::mapping();
+    let map = memory_map(
+        &plan,
+        interpreter.as_ref().map(|i| &i.plan),
+        vdso.map_or(0, |v| v.pages),
+    )?;
     let entry = interpreter.as_ref().map_or(plan.entry, |i| i.plan.entry);
+    let mut auxv = alloc::vec![
+        (stack::AT_PHDR, plan.phdr_vaddr),
+        (stack::AT_PHENT, 56),
+        (stack::AT_PHNUM, plan.phnum),
+        (stack::AT_PAGESZ, PAGE),
+        (stack::AT_ENTRY, plan.entry),
+        (
+            stack::AT_BASE,
+            if interpreter.is_some() {
+                elf::INTERP_BASE
+            } else {
+                0
+            },
+        ),
+        (stack::AT_SECURE, u64::from(secure)),
+    ];
+    if vdso.is_some() {
+        auxv.push((stack::AT_SYSINFO_EHDR, USER_VDSO_BASE));
+    }
     let stack = stack::build_exec(
         USER_STACK_TOP,
         argv,
         envp,
-        &[
-            (stack::AT_PHDR, plan.phdr_vaddr),
-            (stack::AT_PHENT, 56),
-            (stack::AT_PHNUM, plan.phnum),
-            (stack::AT_PAGESZ, PAGE),
-            (stack::AT_ENTRY, plan.entry),
-            (
-                stack::AT_BASE,
-                if interpreter.is_some() {
-                    elf::INTERP_BASE
-                } else {
-                    0
-                },
-            ),
-            (stack::AT_SECURE, u64::from(secure)),
-        ],
+        &auxv,
         random_bytes(),
         ARGUMENT_LIMIT,
         Some(path),
@@ -288,6 +316,21 @@ pub fn prepare_as(
 
     if let Some(image) = interpreter {
         space.bind_image(1, Arc::try_new(image).map_err(|_| Errno::ENOMEM)?);
+    }
+
+    if let Some(vdso) = vdso {
+        space
+            .map_shared_kernel(VirtAddr(USER_VVAR_BASE), vdso.vvar, PageFlags::USER_READ)
+            .map_err(|_| Errno::ENOMEM)?;
+        for (index, &frame) in vdso.vdso_frames().iter().enumerate() {
+            space
+                .map_shared_kernel(
+                    VirtAddr(USER_VDSO_BASE + index as u64 * PAGE),
+                    frame,
+                    PageFlags::USER_READ_EXECUTE,
+                )
+                .map_err(|_| Errno::ENOMEM)?;
+        }
     }
 
     // The bytes end at USER_STACK_TOP. Map the pages that hold them and

@@ -16,6 +16,11 @@ fn info() -> Option<StartInfo> {
     unsafe { *START.0.get() }
 }
 
+/// Look up an auxiliary vector entry (`AT_*`) from the initial stack.
+pub fn aux(kind: u64) -> Option<u64> {
+    info().and_then(|info| info.aux(kind))
+}
+
 /// The raw `envp` array, for passing the environment on to `exec`.
 pub(crate) fn raw_environment() -> *const *const u8 {
     info().map_or(core::ptr::null(), |info| info.envp)

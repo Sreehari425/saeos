@@ -21,8 +21,9 @@ pub const AT_PAGESZ: u64 = 6;
 pub const AT_ENTRY: u64 = 9;
 pub const AT_BASE: u64 = 7;
 pub const AT_SECURE: u64 = 23;
-pub const AT_EXECFN: u64 = 31;
 pub const AT_RANDOM: u64 = 25;
+pub const AT_EXECFN: u64 = 31;
+pub const AT_SYSINFO_EHDR: u64 = 33;
 
 /// The bytes to place so they end at `top`, and the initial rsp.
 pub struct InitialStack {
