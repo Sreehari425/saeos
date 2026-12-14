@@ -4,6 +4,8 @@ case $BASH_VERSION in
     *) printf 'Unexpected Bash version: %s\n' "$BASH_VERSION" >&2; exit 1 ;;
 esac
 
+[[ "$(/bin/ldd "$BASH")" == *'/lib/libc.so.1'* ]]
+
 file=$1/redirection
 words=('two words' '*')
 set -- "${words[@]}"

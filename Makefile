@@ -1013,9 +1013,10 @@ nasm-port make-port: %-port: c-sdk
 	./scripts/check-user-elf.sh $(C_PORTS)/bin/$*
 
 .PHONY: bash-port bash-build-tools native-bash-test coreutils-source coreutils-port initramfs-gnu initramfs-dev-gnu native-coreutils-test gnu-coreutils-test
-bash-port: c-sdk
+bash-port: dynamic-sdk
 	SAEOS_CLANG=$(SAEOS_CLANG) SAEOS_AR=$(SAEOS_AR) bash $(C_SDK_SRC)/bash/build.sh $(C_SDK) $(C_PORTS)
-	./scripts/check-user-elf.sh $(C_PORTS)/bin/bash
+	@readelf -l $(C_PORTS)/bin/bash | grep -q '/lib/ld-saeos-x86_64.so.1'
+	@readelf -d $(C_PORTS)/bin/bash | grep -q 'libc.so.1'
 
 bash-build-tools: c-sdk
 	SAEOS_CLANG=$(SAEOS_CLANG) SAEOS_AR=$(SAEOS_AR) bash $(C_SDK_SRC)/bash/build-tools.sh $(C_SDK) $(C_PORTS)

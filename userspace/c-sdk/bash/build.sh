@@ -85,9 +85,9 @@ mkdir "$work/build"
     cd "$work/build"
     export CC="$sdk/saeos-cc" CC_FOR_BUILD="${CC_FOR_BUILD:-cc}"
     export CPPFLAGS="-D_POSIX_VERSION=200809L"
-    export CFLAGS="-O2 -std=gnu17" CFLAGS_FOR_BUILD="${CFLAGS_FOR_BUILD:--O2 -std=gnu17}"
+    export CFLAGS="-O2 -std=gnu17 -fPIE" CFLAGS_FOR_BUILD="${CFLAGS_FOR_BUILD:--O2 -std=gnu17}"
     export AR="${SAEOS_AR:-llvm-ar}" RANLIB="${SAEOS_RANLIB:-llvm-ranlib}"
-    export LDFLAGS="-L$sdk/lib"
+    export LDFLAGS="-pie -L$sdk/lib"
     export ac_cv_func_fork_works=yes ac_cv_func_vfork_works=no
     export bash_cv_func_sigsetjmp=missing bash_cv_getcwd_malloc=yes
     "$work/$name/configure" --build="$(sh "$work/$name/support/config.guess")" \
