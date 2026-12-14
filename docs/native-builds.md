@@ -222,7 +222,29 @@ available locally. The test extracts the historical sources under
 
 ## Lua
 
-From a writable guest directory such as `/home/sae`, run
+To build and install Lua 5.4.9 directly inside SaeOS (dynamically linked PIE +
+`liblua.so.5.4` by default, or static with `--static`), run:
+
+```sh
+/usr/share/saeos-dev/bootstrap-lua.sh --install-system
+```
+
+Or for a static `/bin/lua` and `/bin/luac`:
+
+```sh
+/usr/share/saeos-dev/bootstrap-lua.sh --static --install-system
+```
+
+When run as `sae`, `bootstrap-lua.sh --install-system` fetches, verifies,
+builds, and stages Lua unprivileged, then automatically elevates via `/bin/doas`
+(`--install-system-only`, root-only `uid=0, gid=0`) to install `/bin/lua`,
+`/bin/luac`, `/lib/liblua.so.5.4` (dynamic) or `/usr/lib/liblua.a` (static), and
+headers under `/usr/include/`. Pass `--install [PREFIX]` for a local install,
+`--tarball FILE` for offline builds, or `--lazy` for lazy PLT binding.
+
+For the full dynamic loader demo suite (preload, lazy binding, symbol versions,
+auditing, and namespaces), from a writable guest directory such as `/home/sae`,
+run
 
 ```sh
 bash /usr/share/saeos-dev/lua.sh
