@@ -49,6 +49,7 @@ static SMALL_USAGE: [core::sync::atomic::AtomicUsize; SMALL_CLASSES.len()] = [
 ];
 static PAGE_COUNT: AtomicUsize = AtomicUsize::new(0);
 static PAGE_HEAP_MAPPED: AtomicUsize = AtomicUsize::new(0);
+static SMALL_SLAB_FRAMES: AtomicUsize = AtomicUsize::new(0);
 static LARGE_ALLOCS: AtomicUsize = AtomicUsize::new(0);
 static FAILED_ALLOCS: AtomicUsize = AtomicUsize::new(0);
 
@@ -336,15 +337,23 @@ unsafe impl GlobalAlloc for LockedHeap {
             FAILED_ALLOCS.fetch_add(1, Ordering::Relaxed);
             return ptr::null_mut();
         };
-        let mut allocator = self.0.lock();
-
         if let Some(class) = LinkedListAllocator::small_class(layout) {
-            let address = if allocator.small_heads[class] != 0 {
-                let address = allocator.small_heads[class];
-                allocator.small_heads[class] = unsafe { *(address as *mut usize) };
+            let address = {
+                let mut allocator = self.0.lock();
+                if allocator.small_heads[class] != 0 {
+                    let address = allocator.small_heads[class];
+                    allocator.small_heads[class] = unsafe { *(address as *mut usize) };
+                    address
+                } else {
+                    unsafe { allocator.refill_small(class) }.unwrap_or(0)
+                }
+            };
+            let address = if address != 0 {
                 address
+            } else if PAGE_HEAP_READY.load(Ordering::Acquire) {
+                refill_small_from_frame(class).unwrap_or(0)
             } else {
-                unsafe { allocator.refill_small(class) }.unwrap_or(0)
+                0
             };
             if address == 0 {
                 // Falling through to the general list would hand out a block
@@ -355,6 +364,8 @@ unsafe impl GlobalAlloc for LockedHeap {
             SMALL_USAGE[class].fetch_add(1, Ordering::Relaxed);
             return address as *mut u8;
         }
+
+        let mut allocator = self.0.lock();
 
         if let Some((region_start, region_end, alloc_start)) = allocator.find_region(size, align) {
             let Some(alloc_end) = alloc_start.checked_add(size) else {
@@ -442,6 +453,29 @@ pub fn stats() -> HeapStats {
             .unwrap_or(0);
     }
     result
+}
+
+/// Dynamically grow a small-object size class by carving a direct-mapped 4 KiB
+/// physical frame when the 10 MiB static bootstrap heap is exhausted.
+///
+/// Called with `ALLOCATOR` unlocked so `frame::alloc_frame` can safely run
+/// clean-page reclaim (which drops `Arc`s and calls `dealloc`) without
+/// recursing into the heap lock.
+fn refill_small_from_frame(class: usize) -> Option<usize> {
+    let block = SMALL_CLASSES[class];
+    debug_assert!(4096usize.is_multiple_of(block));
+    let frame = crate::mm::frame::alloc_frame()?;
+    let base = crate::mm::paging::phys_to_virt(PhysAddr(frame.0)).0 as usize;
+    SMALL_SLAB_FRAMES.fetch_add(1, Ordering::Relaxed);
+    let mut allocator = ALLOCATOR.0.lock();
+    for offset in (block..4096).step_by(block) {
+        let address = base + offset;
+        unsafe {
+            *(address as *mut usize) = allocator.small_heads[class];
+        }
+        allocator.small_heads[class] = address;
+    }
+    Some(base)
 }
 
 fn page_size_align(layout: Layout) -> Option<(usize, usize)> {
@@ -632,19 +666,25 @@ fn check() -> Result<(), &'static str> {
     if HEAP_INITIALIZED.load(Ordering::Acquire) && count == 0 && !allocator.has_small_free() {
         return Err("free list empty after initialization");
     }
+    let dynamic_bytes = SMALL_SLAB_FRAMES.load(Ordering::Relaxed).saturating_mul(4096);
+    let direct_start = crate::mm::layout::DIRECT_MAP_BASE as usize;
+    let direct_end = direct_start.saturating_add(crate::mm::layout::DIRECT_MAP_LIMIT as usize);
     for (class, head) in allocator.small_heads.iter().enumerate() {
         let block = SMALL_CLASSES[class];
+        let max_blocks = HEAP_SIZE.saturating_add(dynamic_bytes) / block + 1;
         let mut current = *head;
         let mut seen = 0;
         while current != 0 {
-            if seen > HEAP_SIZE / block + 1 {
+            if seen > max_blocks {
                 return Err("small-class list too long or cyclic");
             }
-            if current < start
-                || current
-                    .checked_add(block)
-                    .is_none_or(|node_end| node_end > end)
-            {
+            let Some(node_end) = current.checked_add(block) else {
+                return Err("small-class block overflow");
+            };
+            let in_static = current >= start && node_end <= end;
+            let in_dynamic =
+                dynamic_bytes > 0 && current >= direct_start && node_end <= direct_end;
+            if !in_static && !in_dynamic {
                 return Err("small-class block outside heap");
             }
             if current % block != 0 {
