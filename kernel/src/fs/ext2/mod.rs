@@ -226,12 +226,14 @@ impl Ext2Inner {
             v
         };
         for ino in dirty {
-            if let Some(node) = self.icache.lock().get(ino) {
+            let node = self.icache.lock().get(ino);
+            if let Some(node) = node {
                 node.flush_meta()?;
             }
         }
         // Also flush any live inodes still marked dirty.
-        for node in self.icache.lock().all_live() {
+        let live = self.icache.lock().all_live();
+        for node in live {
             node.flush_meta()?;
         }
         Ok(())
