@@ -116,6 +116,9 @@ def main():
         for name in ["coreutils-source.tar.gz", "coreutils-source.sha256"]:
             file(f"target/saeos-ports/coreutils/{name}", f"/usr/share/saeos-dev/coreutils/{name}")
         file("target/saeos-ports/coreutils/COPYING", "/usr/share/licenses/coreutils/COPYING")
+        file("target/saeos-ports/gnu-utils/gnu-utils-sources.sha256", "/usr/share/saeos-dev/gnu-utils/gnu-utils-sources.sha256")
+        for pkg in ("diffutils", "patch", "gzip", "gawk", "which", "time", "bc", "ed", "m4", "findutils", "tar", "cpio"):
+            file(f"target/saeos-ports/gnu-utils/{pkg}-source.tar.gz", f"/usr/share/saeos-dev/gnu-utils/{pkg}-source.tar.gz")
         file("target/saeos-ports/opendoas/bin/doas", "/bin/doas", 0o4755)
         file("configs/doas.conf", "/etc/doas.conf", 0o600)
         file("target/saeos-ports/opendoas/LICENSE", "/usr/share/licenses/opendoas/LICENSE")

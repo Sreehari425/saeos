@@ -684,6 +684,32 @@ pub unsafe extern "C" fn sscanf(text: *const c_char, spec: *const c_char, args: 
 }
 
 #[c_api(header = "stdio.h")]
+pub unsafe extern "C" fn vfscanf(
+    stream: *mut crate::c_stdio::File,
+    spec: *const c_char,
+    args: VaList<'_>,
+) -> c_int {
+    if stream.is_null() || spec.is_null() {
+        return -1;
+    }
+    let mut buf = [0u8; 4096];
+    let got = unsafe { crate::c_stdio::fgets(buf.as_mut_ptr().cast::<c_char>(), buf.len() as c_int, stream) };
+    if got.is_null() {
+        return -1;
+    }
+    unsafe { vsscanf(buf.as_ptr().cast::<c_char>(), spec, args) }
+}
+
+#[c_api(header = "stdio.h")]
+pub unsafe extern "C" fn fscanf(
+    stream: *mut crate::c_stdio::File,
+    spec: *const c_char,
+    args: ...,
+) -> c_int {
+    unsafe { vfscanf(stream, spec, args) }
+}
+
+#[c_api(header = "stdio.h")]
 pub unsafe extern "C" fn vasprintf(
     buffer: *mut *mut c_char,
     spec: *const c_char,

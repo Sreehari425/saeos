@@ -126,6 +126,17 @@ pub unsafe extern "C" fn pthread_mutexattr_settype(p: *mut pthread_mutexattr_t, 
     0
 }
 #[c_api(header = "pthread.h")]
+pub unsafe extern "C" fn pthread_mutexattr_gettype(
+    p: *const pthread_mutexattr_t,
+    k: *mut c_int,
+) -> c_int {
+    if p.is_null() || k.is_null() {
+        return 22;
+    }
+    unsafe { k.write(*p) };
+    0
+}
+#[c_api(header = "pthread.h")]
 pub unsafe extern "C" fn pthread_mutex_init(
     p: *mut pthread_mutex_t,
     a: *const pthread_mutexattr_t,

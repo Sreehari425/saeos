@@ -26,6 +26,21 @@ pub extern "C" fn rand() -> c_int {
 }
 
 #[c_api(header = "stdlib.h")]
+pub extern "C" fn srandom(seed: core::ffi::c_uint) {
+    RAND_STATE.store(seed, Ordering::Relaxed);
+}
+
+#[c_api(header = "stdlib.h")]
+pub extern "C" fn random() -> core::ffi::c_long {
+    let next = RAND_STATE
+        .load(Ordering::Relaxed)
+        .wrapping_mul(1_103_515_245)
+        .wrapping_add(12345);
+    RAND_STATE.store(next, Ordering::Relaxed);
+    (next & 0x7fff_ffff) as core::ffi::c_long
+}
+
+#[c_api(header = "stdlib.h")]
 pub extern "C" fn _Exit(code: c_int) -> ! {
     crate::raw::exit_now(code)
 }
@@ -831,4 +846,38 @@ pub unsafe extern "C" fn getrlimit(resource: c_int, rlim: *mut c_void) -> c_int 
 #[c_api(header = "sys/resource.h")]
 pub unsafe extern "C" fn setrlimit(_resource: c_int, _rlim: *const c_void) -> c_int {
     0
+}
+
+#[c_api(header = "sys/resource.h")]
+pub unsafe extern "C" fn getrusage(who: c_int, usage: *mut crate::c_types::Rusage) -> c_int {
+    if usage.is_null() {
+        crate::errno::set_errno(crate::errno::Errno::EFAULT);
+        return -1;
+    }
+    if who != 0 && who != -1 {
+        crate::errno::set_errno(crate::errno::Errno::EINVAL);
+        return -1;
+    }
+    unsafe {
+        core::ptr::write_bytes(usage, 0, 1);
+    }
+    0
+}
+
+#[c_api(header = "langinfo.h")]
+pub extern "C" fn nl_langinfo(item: c_int) -> *mut c_char {
+    let s: &[u8] = match item {
+        14 => b"ASCII\0",
+        0x20028 => b"%a %b %e %H:%M:%S %Y\0",
+        0x20029 => b"%m/%d/%y\0",
+        0x2002a => b"%H:%M:%S\0",
+        0x2002b => b"%I:%M:%S %p\0",
+        0x20026 => b"AM\0",
+        0x20027 => b"PM\0",
+        0x10000 => b".\0",
+        0x50000 => b"^[yY]\0",
+        0x50001 => b"^[nN]\0",
+        _ => b"\0",
+    };
+    s.as_ptr().cast_mut().cast::<c_char>()
 }

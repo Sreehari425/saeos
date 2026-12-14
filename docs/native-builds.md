@@ -807,6 +807,12 @@ Supported flags:
 - `--single-binary` builds a single dynamic `coreutils` PIE with symlinks
   (`--enable-single-binary=symlinks`).
 - `--lazy` links utilities with deferred PLT binding (`-Wl,-z,lazy`).
+- `--with-gnu-utils` also natively builds all 12 Phase 1 GNU utility suites
+  (`diffutils`, `patch`, `gzip`, `gawk`, `which`, `time`, `bc`, `ed`, `m4`,
+  `findutils`, `tar`, `cpio`) from `/usr/share/saeos-dev/gnu-utils/`.
+- `--gnu-utils-only` builds only the Phase 1 GNU utilities (skipping Coreutils).
+- `--gnu-utils LIST` builds a comma-separated subset of Phase 1 GNU utilities
+  (e.g. `--gnu-utils-only --gnu-utils diffutils,patch,gzip,tar --install-system`).
 - `--install [PREFIX]` installs the compiled utilities into `PREFIX`.
 - `--install-system` performs a stage-2 bootstrap: builds and stages GNU
   Coreutils unprivileged with `--prefix=/usr --bindir=/bin --libexecdir=/usr/libexec`,
@@ -845,9 +851,13 @@ make run-dev GNU_CORE_UTILS=y
 
 When enabled, SaeOS skips its overlapping Rust coreutils (`ls`, `cat`, `echo`,
 `mkdir`, `rm`, `mv`, `ln`, `sync`, `stat`, `true`, `false`, `sleep`, `id`, and
-`sha256sum` on dev images) and ships the DynaSae runtime (`/lib/ld-saeos-x86_64.so.1`,
-`/lib/libc.so.1`, `/bin/ldd`) plus all dynamically linked GNU Coreutils in `/bin`.
+`sha256sum`/`tar` on dev images) and ships the DynaSae runtime (`/lib/ld-saeos-x86_64.so.1`,
+`/lib/libc.so.1`, `/bin/ldd`) plus all dynamically linked GNU Coreutils and Phase 1
+GNU utilities (`diff`, `cmp`, `diff3`, `sdiff`, `patch`, `gzip`, `gunzip`, `zcat`,
+`gawk`, `awk`, `which`, `time`, `bc`, `dc`, `ed`, `red`, `m4`, `find`, `xargs`,
+`tar`, `cpio`) in `/bin`.
 Core system binaries (`/sbin/init`, `/bin/getty`, `/bin/login`, `/bin/sh`,
 `/bin/sshd`, `/bin/mount`, `/bin/sysctl`, `/bin/lspci`, etc.) remain static
 Rust binaries. On the host, `make gnu-coreutils-test` boots `target/initramfs-gnu.cpio`
-and verifies `ls`, `ldd`, `tty`, `stty`, `stdbuf`, and coexisting SaeOS tools.
+and verifies Coreutils (`ls`, `ldd`, `tty`, `stty`, `stdbuf`), all 12 Phase 1 GNU
+suites, and coexisting SaeOS tools.

@@ -951,17 +951,17 @@ dev-tools:
 	CARGO_TARGET_DIR=target/dev-tools $(USER_BUILD) -p coreutils --features native-dev --bin cc --bin tar --bin sha256sum
 	@for tool in cc tar sha256sum; do ./scripts/check-user-elf.sh target/dev-tools/x86_64-saeos/release/$$tool || exit; done
 
-initramfs-dev: userspace dynamic-sdk native-toolchain dev-tools make-port openssl-userspace openssl-ca bash-port bash-build-tools coreutils-source doas-port
+initramfs-dev: userspace dynamic-sdk native-toolchain dev-tools make-port openssl-userspace openssl-ca bash-port bash-build-tools coreutils-source gnu-utils-source doas-port
 	python3 scripts/openssl-image.py --dev
 	$(MKINITRAMFS) build target/dev-image.toml -o $(DEV_INITRAMFS_BASE_IMAGE)
 
-initramfs-gnu: userspace dynamic-sdk coreutils-port doas-port
+initramfs-gnu: userspace dynamic-sdk coreutils-port gnu-utils-port doas-port
 	python3 scripts/gnu-coreutils-image.py -o target/initramfs-gnu.toml
 	$(MKINITRAMFS) build target/initramfs-gnu.toml -o $(INITRAMFS_GNU_IMAGE)
 	@if $(MKINITRAMFS) list $(INITRAMFS_GNU_IMAGE) | grep -q ' /test/'; then \
 		echo "initramfs: $(INITRAMFS_GNU_IMAGE) contains /test" >&2; exit 1; fi
 
-initramfs-dev-gnu: initramfs-dev coreutils-port doas-port
+initramfs-dev-gnu: initramfs-dev coreutils-port gnu-utils-port doas-port
 	python3 scripts/gnu-coreutils-image.py --dev -o target/dev-gnu-image.toml
 	$(MKINITRAMFS) build target/dev-gnu-image.toml -o $(DEV_INITRAMFS_GNU_IMAGE)
 
@@ -1023,7 +1023,7 @@ nasm-port make-port: %-port: c-sdk
 	SAEOS_CLANG=$(SAEOS_CLANG) SAEOS_AR=$(SAEOS_AR) bash $(C_SDK_SRC)/build-port.sh $* $(C_SDK) $(C_PORTS)
 	./scripts/check-user-elf.sh $(C_PORTS)/bin/$*
 
-.PHONY: bash-port bash-build-tools native-bash-test coreutils-source coreutils-port doas-port initramfs-gnu initramfs-dev-gnu native-coreutils-test gnu-coreutils-test
+.PHONY: bash-port bash-build-tools native-bash-test coreutils-source coreutils-port gnu-utils-source gnu-utils-port doas-port initramfs-gnu initramfs-dev-gnu native-coreutils-test gnu-coreutils-test
 bash-port: dynamic-sdk
 	SAEOS_CLANG=$(SAEOS_CLANG) SAEOS_AR=$(SAEOS_AR) bash $(C_SDK_SRC)/bash/build.sh $(C_SDK) $(C_PORTS)
 	@readelf -l $(C_PORTS)/bin/bash | grep -q '/lib/ld-saeos-x86_64.so.1'
@@ -1040,6 +1040,12 @@ coreutils-source:
 coreutils-port: dynamic-sdk coreutils-source
 	SAEOS_CLANG=$(SAEOS_CLANG) SAEOS_AR=$(SAEOS_AR) bash $(C_SDK_SRC)/coreutils/build.sh $(C_SDK) $(C_PORTS)
 
+gnu-utils-source:
+	bash $(C_SDK_SRC)/gnu-utils/prepare.sh $(C_PORTS)
+
+gnu-utils-port: dynamic-sdk gnu-utils-source
+	SAEOS_CLANG=$(SAEOS_CLANG) SAEOS_AR=$(SAEOS_AR) bash $(C_SDK_SRC)/gnu-utils/build.sh $(C_SDK) $(C_PORTS)
+
 doas-port: dynamic-sdk
 	SAEOS_CLANG=$(SAEOS_CLANG) SAEOS_AR=$(SAEOS_AR) bash $(C_SDK_SRC)/opendoas/build.sh $(C_SDK) $(C_PORTS)
 	@readelf -l $(C_PORTS)/opendoas/bin/doas | grep -q '/lib/ld-saeos-x86_64.so.1'
@@ -1050,7 +1056,7 @@ gnu-coreutils-test: initramfs-gnu
 	$(MKINITRAMFS) build target/initramfs-gnu.toml --add-manifest $(C_SDK_SRC)/coreutils/gnu-switch-test.toml -o $(C_PORTS)/gnu-coreutils-test.cpio
 	cargo build -p $(KERNEL) --target $(BIOS_TARGET) --features $(BIOS_TEST_FEATURES),rtc,virtio-rng,user-test
 	INITRAMFS=$(C_PORTS)/gnu-coreutils-test.cpio CMDLINE='loglevel=warn init=/bin/sh -- /test/gnu-switch-test.sh' \
-		QEMU_TEST_EXPECT="$$(printf 'GNU coreutils.*9\.7\nlibc\.so\.1 => /lib/libc\.so\.1\n/dev/tty\ntty-silent-status-0\nnot a tty\nnotty-status-1\nstty-a-status-0\n25 80\nstty-noecho-status-0\nstty-sane-status-0\nstdbuf-auto-ok\n2 /tmp/gnu-work/uniq\.txt\nsha256-status-0\nsysctl-status-0\nmount-status-0\nlspci-status-0\n4755\ndoas-conf-status-0\nGNU_CORE_UTILS=y image test: PASS')" \
+		QEMU_TEST_EXPECT="$$(printf 'GNU coreutils.*9\.7\nlibc\.so\.1 => /lib/libc\.so\.1\n/dev/tty\ntty-silent-status-0\nnot a tty\nnotty-status-1\nstty-a-status-0\n25 80\nstty-noecho-status-0\nstty-sane-status-0\nstdbuf-auto-ok\n2 /tmp/gnu-work/uniq\.txt\nsha256-status-0\nsysctl-status-0\nmount-status-0\nlspci-status-0\n4755\ndoas-conf-status-0\npatch-cmp-status-0\ngzip-roundtrip-ok\ngawk-sum-60\n/bin/ls\ntime-status-0\nbc-out-42\ndc-out-7\ned-out-hello-saeos\nm4-out-SAEOS-OK\nfind-xargs-count-2\ntar-gz-roundtrip-ok\ncpio-roundtrip-ok\nGNU_CORE_UTILS=y image test: PASS')" \
 		./scripts/run-qemu-test.sh $(BIOS_TEST_IMAGE) -m 1G $(DEV_RNG)
 
 native-bash-test: initramfs-dev

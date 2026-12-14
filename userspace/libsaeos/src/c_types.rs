@@ -398,3 +398,27 @@ pub const FE_INEXACT: c_int = 0x20;
 pub const FE_ALL_EXCEPT: c_int = 0x3d;
 #[c_api(header = "fenv.h")]
 pub type fexcept_t = core::ffi::c_uint;
+
+// ---- <sys/resource.h> ----
+
+#[cfg(feature = "c-runtime")]
+#[c_api(header = "sys/resource.h", name = "rusage")]
+#[repr(C)]
+pub struct Rusage {
+    pub ru_utime: crate::c_fs::Timeval,
+    pub ru_stime: crate::c_fs::Timeval,
+    pub ru_maxrss: c_long,
+    pub ru_ixrss: c_long,
+    pub ru_idrss: c_long,
+    pub ru_isrss: c_long,
+    pub ru_minflt: c_long,
+    pub ru_majflt: c_long,
+    pub ru_nswap: c_long,
+    pub ru_inblock: c_long,
+    pub ru_oublock: c_long,
+    pub ru_msgsnd: c_long,
+    pub ru_msgrcv: c_long,
+    pub ru_nsignals: c_long,
+    pub ru_nvcsw: c_long,
+    pub ru_nivcsw: c_long,
+}

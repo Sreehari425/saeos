@@ -34,6 +34,36 @@ pub unsafe extern "C" fn wait(status: *mut c_int) -> pid_t {
     unsafe { waitpid(-1, status, 0) }
 }
 
+#[c_api(header = "sys/wait.h")]
+pub unsafe extern "C" fn wait4(
+    pid: pid_t,
+    status: *mut c_int,
+    options: c_int,
+    rusage: *mut crate::c_types::Rusage,
+) -> pid_t {
+    let rc = c_result(unsafe {
+        raw::syscall6(
+            nr::WAIT4,
+            [pid as u64, status as u64, options as u64, 0, 0, 0],
+        )
+    }) as pid_t;
+    if rc > 0 && !rusage.is_null() {
+        unsafe {
+            ptr::write_bytes(rusage, 0, 1);
+        }
+    }
+    rc
+}
+
+#[c_api(header = "sys/wait.h")]
+pub unsafe extern "C" fn wait3(
+    status: *mut c_int,
+    options: c_int,
+    rusage: *mut crate::c_types::Rusage,
+) -> pid_t {
+    unsafe { wait4(-1, status, options, rusage) }
+}
+
 #[c_api(header = "unistd.h")]
 pub unsafe extern "C" fn execve(
     path: *const c_char,
@@ -543,6 +573,12 @@ pub extern "C" fn getpwuid(uid: uid_t) -> *mut Passwd {
     passwd(|accounts| accounts.user_by_id(uid))
 }
 
+#[c_api(header = "pwd.h")]
+pub extern "C" fn setpwent() {}
+
+#[c_api(header = "pwd.h")]
+pub extern "C" fn endpwent() {}
+
 #[c_api(header = "grp.h", name = "group")]
 #[repr(C)]
 pub struct Group {
@@ -713,6 +749,22 @@ pub unsafe extern "C" fn getgroups(size: c_int, list: *mut gid_t) -> c_int {
 #[c_api(header = "unistd.h")]
 pub extern "C" fn getpgid(pid: pid_t) -> pid_t {
     c_result(unsafe { raw::syscall3(nr::GETPGID, pid as i64 as u64, 0, 0) }) as pid_t
+}
+
+#[c_api(header = "unistd.h")]
+pub extern "C" fn getpgrp() -> pid_t {
+    getpgid(0)
+}
+
+#[c_api(header = "signal.h")]
+pub unsafe extern "C" fn sigwait(set: *const sigset_t, sig: *mut c_int) -> c_int {
+    if set.is_null() || sig.is_null() {
+        return Errno::EINVAL.0 as c_int;
+    }
+    unsafe {
+        sig.write(0);
+    }
+    0
 }
 
 #[c_api(header = "unistd.h")]

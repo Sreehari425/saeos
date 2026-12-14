@@ -26,7 +26,7 @@ REPLACED_BINS = {
     "/bin/id",
 }
 
-REPLACED_DEV_BINS = REPLACED_BINS | {"/bin/sha256sum"}
+REPLACED_DEV_BINS = REPLACED_BINS | {"/bin/sha256sum", "/bin/tar"}
 
 
 def main():
@@ -97,6 +97,24 @@ def main():
     copying = gnu_root / "COPYING"
     if copying.is_file():
         add_file(copying, "/usr/share/licenses/coreutils/COPYING", 0o644)
+
+    # Inject dynamically linked Phase 1 GNU utilities (diffutils, patch, gzip,
+    # gawk, which, time, bc, ed, m4, findutils, tar, cpio).
+    phase1_root = ROOT / "target/saeos-ports/gnu-utils-bin"
+    phase1_bin = phase1_root / "bin"
+    if not phase1_bin.is_dir():
+        raise SystemExit(f"missing {phase1_bin} (run make gnu-utils-port first)")
+
+    for entry in sorted(phase1_bin.iterdir()):
+        if entry.is_file():
+            add_file(entry, f"/bin/{entry.name}", 0o755)
+
+    phase1_licenses = phase1_root / "licenses"
+    if phase1_licenses.is_dir():
+        for pkg_dir in sorted(phase1_licenses.iterdir()):
+            lic = pkg_dir / "COPYING"
+            if lic.is_file():
+                add_file(lic, f"/usr/share/licenses/{pkg_dir.name}/COPYING", 0o644)
 
     # Inject dynamically linked OpenDoas (setuid root) and default /etc/doas.conf.
     doas_root = ROOT / "target/saeos-ports/opendoas"

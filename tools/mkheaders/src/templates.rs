@@ -99,11 +99,96 @@ pub fn template_for(header: &str) -> HeaderTemplate {
         "nl_types.h" => HeaderTemplate {
             guard: Some("_SAEOS_NL_TYPES_H"),
             includes: &[],
-            pre_decls: "typedef void *nl_catd;\n#define NL_CAT_LOCALE 1\n#define NL_SETD 1",
+            pre_decls: "typedef int nl_item;\ntypedef void *nl_catd;\n#define NL_CAT_LOCALE 1\n#define NL_SETD 1",
             mid_macros: "\
 static inline nl_catd catopen(const char *name, int flag) { (void)name; (void)flag; return (nl_catd)-1; }\n\
 static inline char *catgets(nl_catd cat, int set, int msg, const char *dflt) { (void)cat; (void)set; (void)msg; return (char *)dflt; }\n\
 static inline int catclose(nl_catd cat) { (void)cat; return -1; }",
+            post_macros: "",
+        },
+        "glob.h" => HeaderTemplate {
+            guard: Some("_SAEOS_GLOB_H"),
+            includes: &["<stddef.h>"],
+            pre_decls: "\
+typedef struct {
+    size_t gl_pathc;
+    char **gl_pathv;
+    size_t gl_offs;
+} glob_t;
+#define GLOB_ERR      (1 << 0)
+#define GLOB_MARK     (1 << 1)
+#define GLOB_NOSORT   (1 << 2)
+#define GLOB_DOOFFS   (1 << 3)
+#define GLOB_NOCHECK  (1 << 4)
+#define GLOB_APPEND   (1 << 5)
+#define GLOB_NOESCAPE (1 << 6)
+#define GLOB_NOSPACE  1
+#define GLOB_ABORTED  2
+#define GLOB_NOMATCH  3",
+            mid_macros: "\
+static inline int glob(const char *pattern, int flags, int (*errfunc)(const char *, int), glob_t *pglob) {
+    (void)pattern; (void)flags; (void)errfunc;
+    if (pglob) { pglob->gl_pathc = 0; pglob->gl_pathv = (char **)0; pglob->gl_offs = 0; }
+    return GLOB_NOMATCH;
+}
+static inline void globfree(glob_t *pglob) { (void)pglob; }",
+            post_macros: "",
+        },
+        "langinfo.h" => HeaderTemplate {
+            guard: Some("_SAEOS_LANGINFO_H"),
+            includes: &["<nl_types.h>"],
+            pre_decls: "\
+#define CODESET 14
+#define D_T_FMT 0x20028
+#define D_FMT 0x20029
+#define T_FMT 0x2002a
+#define T_FMT_AMPM 0x2002b
+#define AM_STR 0x20026
+#define PM_STR 0x20027
+#define DAY_1 0x20007
+#define DAY_2 0x20008
+#define DAY_3 0x20009
+#define DAY_4 0x2000a
+#define DAY_5 0x2000b
+#define DAY_6 0x2000c
+#define DAY_7 0x2000d
+#define ABDAY_1 0x20000
+#define ABDAY_2 0x20001
+#define ABDAY_3 0x20002
+#define ABDAY_4 0x20003
+#define ABDAY_5 0x20004
+#define ABDAY_6 0x20005
+#define ABDAY_7 0x20006
+#define MON_1 0x2001a
+#define MON_2 0x2001b
+#define MON_3 0x2001c
+#define MON_4 0x2001d
+#define MON_5 0x2001e
+#define MON_6 0x2001f
+#define MON_7 0x20020
+#define MON_8 0x20021
+#define MON_9 0x20022
+#define MON_10 0x20023
+#define MON_11 0x20024
+#define MON_12 0x20025
+#define ABMON_1 0x2000e
+#define ABMON_2 0x2000f
+#define ABMON_3 0x20010
+#define ABMON_4 0x20011
+#define ABMON_5 0x20012
+#define ABMON_6 0x20013
+#define ABMON_7 0x20014
+#define ABMON_8 0x20015
+#define ABMON_9 0x20016
+#define ABMON_10 0x20017
+#define ABMON_11 0x20018
+#define ABMON_12 0x20019
+#define RADIXCHAR 0x10000
+#define THOUSEP 0x10001
+#define YESEXPR 0x50000
+#define NOEXPR 0x50001
+#define CRNCYSTR 0x4000f",
+            mid_macros: "",
             post_macros: "",
         },
         "elf.h"=>HeaderTemplate{guard:Some("_SAEOS_ELF_H"),includes:&["<stdint.h>"],pre_decls:include_str!("elf.h"),mid_macros:"",post_macros:""},
@@ -153,7 +238,25 @@ static inline int dladdr(const void *addr, Dl_info *info) { (void)addr; (void)in
             guard: Some("_SAEOS_LIMITS_H"),
             includes: &[],
             pre_decls: "",
-            mid_macros: "#define PATH_MAX 4096\n#define NAME_MAX 255\n#define PIPE_BUF 4096\n#define IOV_MAX 1024\n#define ARG_MAX 131072\n#define _POSIX_ARG_MAX 4096\n#define LINE_MAX 2048\n#define HOST_NAME_MAX 64\n#define _POSIX_HOST_NAME_MAX 255\n#define NGROUPS_MAX 32\n#if __has_include_next(<limits.h>)\n#include_next <limits.h>\n#endif",
+            mid_macros: "#define PATH_MAX 4096\n#define NAME_MAX 255\n#define PIPE_BUF 4096\n#define IOV_MAX 1024\n#define ARG_MAX 131072\n#define _POSIX_ARG_MAX 4096\n#define _POSIX_OPEN_MAX 20\n#define _POSIX_PATH_MAX 256\n#define _POSIX_NAME_MAX 14\n#define LINE_MAX 2048\n#define HOST_NAME_MAX 64\n#define _POSIX_HOST_NAME_MAX 255\n#define NGROUPS_MAX 32\n#if __has_include_next(<limits.h>)\n#include_next <limits.h>\n#endif",
+            post_macros: "",
+        },
+        "sys/param.h" => HeaderTemplate {
+            guard: Some("_SAEOS_SYS_PARAM_H"),
+            includes: &["<limits.h>", "<sys/types.h>"],
+            pre_decls: "",
+            mid_macros: "\
+#define MAXPATHLEN PATH_MAX
+#define NOFILE 256
+#define NBBY 8
+#ifndef MIN
+#define MIN(a,b) (((a)<(b))?(a):(b))
+#endif
+#ifndef MAX
+#define MAX(a,b) (((a)>(b))?(a):(b))
+#endif
+#define howmany(x,y) (((x)+((y)-1))/(y))
+#define roundup(x,y) ((((x)+((y)-1))/(y))*(y))",
             post_macros: "",
         },
         "sys/utsname.h" => HeaderTemplate {
@@ -180,7 +283,7 @@ static inline int dladdr(const void *addr, Dl_info *info) { (void)addr; (void)in
         "sys/resource.h" => HeaderTemplate {
             guard: Some("_SAEOS_SYS_RESOURCE_H"),
             includes: &["<sys/time.h>"],
-            pre_decls: "typedef unsigned long rlim_t;\nstruct rlimit { rlim_t rlim_cur; rlim_t rlim_max; };\n#define RLIM_INFINITY (~0UL)\n#define RLIMIT_DATA 2\n#define RLIMIT_STACK 3\n#define RLIMIT_RSS 5\n#define RLIMIT_NOFILE 7\n#define RLIMIT_AS 9",
+            pre_decls: "typedef unsigned long rlim_t;\nstruct rlimit { rlim_t rlim_cur; rlim_t rlim_max; };\n#define RLIM_INFINITY (~0UL)\n#define RLIMIT_DATA 2\n#define RLIMIT_STACK 3\n#define RLIMIT_RSS 5\n#define RLIMIT_NOFILE 7\n#define RLIMIT_AS 9\n#define RUSAGE_SELF 0\n#define RUSAGE_CHILDREN (-1)",
             mid_macros: "",
             post_macros: "",
         },
@@ -606,7 +709,7 @@ int memcmp(const void *, const void *, size_t);",
         "sys/wait.h" => HeaderTemplate {
             guard: Some("_SAEOS_SYS_WAIT_H"),
             includes: &["<sys/types.h>"],
-            pre_decls: "",
+            pre_decls: "struct rusage;",
             mid_macros: "\
 #define WEXITSTATUS(status) (((status) >> 8) & 255)
 #define WTERMSIG(status) ((status) & 127)
