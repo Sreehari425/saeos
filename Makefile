@@ -48,11 +48,19 @@ FEATURE_ARGS = $(if $(FEATURES),--features $(FEATURES),)
 # dynamically linked GNU Coreutils 9.7 (including tty, stty, and stdbuf).
 GNU_CORE_UTILS ?= n
 GNU_CORE_UTILS_ENABLED := $(filter y yes true 1,$(GNU_CORE_UTILS))
+IS_DEV ?= n
+IS_DEV_ENABLED := $(filter y yes true 1,$(IS_DEV))
 MKINITRAMFS := cargo run --quiet -p mkinitramfs --
 INITRAMFS_BASE_IMAGE := target/initramfs.cpio
 INITRAMFS_GNU_IMAGE := target/initramfs-gnu.cpio
 INITRAMFS_IMAGE := $(if $(GNU_CORE_UTILS_ENABLED),$(INITRAMFS_GNU_IMAGE),$(INITRAMFS_BASE_IMAGE))
 INITRAMFS_TARGET := $(if $(GNU_CORE_UTILS_ENABLED),initramfs-gnu,initramfs)
+DEV_INITRAMFS_BASE_IMAGE := target/initramfs-dev.cpio
+DEV_INITRAMFS_GNU_IMAGE := target/initramfs-dev-gnu.cpio
+DEV_INITRAMFS_IMAGE := $(if $(GNU_CORE_UTILS_ENABLED),$(DEV_INITRAMFS_GNU_IMAGE),$(DEV_INITRAMFS_BASE_IMAGE))
+DEV_INITRAMFS_TARGET := $(if $(GNU_CORE_UTILS_ENABLED),initramfs-dev-gnu,initramfs-dev)
+DEV_KERNEL_PROFILE ?= dev-kernel
+DEV_KERNEL_DIR = $(if $(filter dev,$(DEV_KERNEL_PROFILE)),debug,$(DEV_KERNEL_PROFILE))
 INITRAMFS_TEST_IMAGE := target/initramfs-test.cpio
 CMDLINE ?=
 BOOT_ENV = INITRAMFS=$(INITRAMFS_IMAGE) CMDLINE='$(CMDLINE)'
@@ -769,17 +777,26 @@ endif
 endif
 ifeq ($(BOOT_TYPE),uefi)
 NETBOOT_TARGET := $(UEFI_TARGET)
-NETBOOT_KERNEL := target/$(UEFI_TARGET)/debug/$(KERNEL).efi
+NETBOOT_KERNEL_SUFFIX := .efi
 NETBOOT_TEST_FEATURES := $(UEFI_TEST_FEATURES)
 else
 NETBOOT_TARGET := $(BIOS_TARGET)
-NETBOOT_KERNEL := target/$(BIOS_TARGET)/debug/$(KERNEL)
+NETBOOT_KERNEL_SUFFIX :=
 NETBOOT_TEST_FEATURES := $(BIOS_TEST_FEATURES)
 endif
+NETBOOT_INITRAMFS_TARGET := $(if $(IS_DEV_ENABLED),$(DEV_INITRAMFS_TARGET),$(INITRAMFS_TARGET))
+NETBOOT_INITRAMFS_IMAGE := $(if $(IS_DEV_ENABLED),$(DEV_INITRAMFS_IMAGE),$(INITRAMFS_IMAGE))
+ifeq ($(IS_DEV_ENABLED),)
+NETBOOT_KERNEL := target/$(NETBOOT_TARGET)/debug/$(KERNEL)$(NETBOOT_KERNEL_SUFFIX)
+NETBOOT_KERNEL_BUILD = cargo build -p $(KERNEL) --target $(NETBOOT_TARGET) $(FEATURE_ARGS)
+else
+NETBOOT_KERNEL := target/$(NETBOOT_TARGET)/$(DEV_KERNEL_DIR)/$(KERNEL)$(NETBOOT_KERNEL_SUFFIX)
+NETBOOT_KERNEL_BUILD = cargo build -p $(KERNEL) --profile $(DEV_KERNEL_PROFILE) --target $(NETBOOT_TARGET) $(FEATURE_ARGS) --features e1000,rtc,virtio-rng,virtio-blk
+endif
 netboot: private export CMDLINE := $(CMDLINE)
-netboot: olddefconfig initramfs
-	cargo build -p $(KERNEL) --target $(NETBOOT_TARGET) $(FEATURE_ARGS)
-	./scripts/make-netboot.sh $(NETBOOT_KERNEL) $(INITRAMFS_IMAGE) "$(NETBOOT_ROOT)" "$(BOOT_TYPE)"
+netboot: olddefconfig $(NETBOOT_INITRAMFS_TARGET)
+	$(NETBOOT_KERNEL_BUILD)
+	./scripts/make-netboot.sh $(NETBOOT_KERNEL) $(NETBOOT_INITRAMFS_IMAGE) "$(NETBOOT_ROOT)" "$(BOOT_TYPE)"
 
 netboot-serve: netboot
 	NETBOOT_IPXE_ARCHIVE="$(NETBOOT_IPXE_ARCHIVE)" NETBOOT_IPXE_EFI="$(NETBOOT_IPXE_EFI)" ./scripts/serve-netboot.sh "$(NETBOOT_ROOT)" "$(NETBOOT_IFACE)" "$(NETBOOT_NETWORK)" "$(NETBOOT_MAC)" "$(NETBOOT_HTTP_PORT)" "$(BOOT_TYPE)"
@@ -886,10 +903,6 @@ C_SDK := target/saeos-sdk
 C_SDK_SRC := userspace/c-sdk
 C_SDK_GUEST := $(C_SDK_SRC)/guest-sdk.toml
 include userspace/c-sdk/dynamic.mk
-DEV_INITRAMFS_BASE_IMAGE := target/initramfs-dev.cpio
-DEV_INITRAMFS_GNU_IMAGE := target/initramfs-dev-gnu.cpio
-DEV_INITRAMFS_IMAGE := $(if $(GNU_CORE_UTILS_ENABLED),$(DEV_INITRAMFS_GNU_IMAGE),$(DEV_INITRAMFS_BASE_IMAGE))
-DEV_INITRAMFS_TARGET := $(if $(GNU_CORE_UTILS_ENABLED),initramfs-dev-gnu,initramfs-dev)
 C_PORTS := target/saeos-ports
 SAEOS_CLANG ?= clang
 SAEOS_AR ?= llvm-ar
@@ -955,8 +968,6 @@ initramfs-dev-gnu: initramfs-dev coreutils-port doas-port
 DEV_RUN_MEM = $(if $(filter file,$(origin RUN_MEM)),4G,$(RUN_MEM))
 DEV_NET ?= -nic user,model=e1000
 DEV_RNG ?= -object rng-random,id=devrng,filename=/dev/urandom -device virtio-rng-pci,rng=devrng,disable-legacy=on
-DEV_KERNEL_PROFILE ?= dev-kernel
-DEV_KERNEL_DIR = $(if $(filter dev,$(DEV_KERNEL_PROFILE)),debug,$(DEV_KERNEL_PROFILE))
 
 run-dev: olddefconfig $(DEV_INITRAMFS_TARGET) $(DISK_DEP)
 	cargo build -p $(KERNEL) --profile $(DEV_KERNEL_PROFILE) --target $(BIOS_TARGET) $(FEATURE_ARGS) --features e1000,rtc,virtio-rng,virtio-blk
@@ -1094,7 +1105,7 @@ authors:
 help:
 	@echo "SaeOS build targets:"
 	@echo "  openssl-port initramfs-openssl run-openssl run-openssl-uefi openssl-test (opt-in)"
-	@echo "  GNU_CORE_UTILS=y (opt-in on run, run-uefi, run-debug, run-uefi-debug, run-dev, run-dev-uefi)"
+	@echo "  GNU_CORE_UTILS=y (opt-in on run, run-uefi, run-debug, run-uefi-debug, run-dev, run-dev-uefi, netboot, netboot-serve)"
 	@echo "  coreutils-port initramfs-gnu initramfs-dev-gnu gnu-coreutils-test native-coreutils-test"
 	@echo "  all bios uefi asm asm-bios asm-uefi run run-uefi run-debug run-uefi-debug check"
 	@printf '%s\n' '  Launch the debug build in QEMU with SMP and a USB mouse' \
@@ -1119,7 +1130,7 @@ help:
 	@echo "  badapple-data (convert Bad Apple video into initramfs/badapple/ for /bin/badapple)"
 	@echo "  prep-sshd sets the SaeOS development password; run-sshd starts QEMU with host SSH"
 	@echo "  iso: target/saeos.iso for BIOS and UEFI, CD or USB stick (CMDLINE built in)"
-	@echo "  netboot netboot-serve netboot-test (PXE with BOOT_TYPE=bios or BOOT_TYPE=uefi)"
+	@echo "  netboot netboot-serve netboot-test (PXE with BOOT_TYPE=bios|uefi, optional IS_DEV=y and GNU_CORE_UTILS=y)"
 	@echo "  menuconfig defconfig tinyconfig olddefconfig savedefconfig"
 	@echo "  test boot-test iommu-test smp-test smp-stress user-test net-test net-peer-test tcp-test ssh-test rng-test usb-keyboard-test sound-test fb-test virtio-gpu-test badapple-test iso-test usb-keyboard-iso host-test miri mm-stress mm-stress-uefi mm-guard-test fault-test panic-lock-test"
 	@echo "  fb-multi-test modeset-test gpu-modeset-test virtio-gpu-virgl-test (the VirGL test needs a QEMU OpenGL display backend)"
