@@ -49,6 +49,39 @@ def main():
     for target in ["/etc/ssl/cert.pem", "/etc/ssl/certs/ca-certificates.crt"]:
         file("target/saeos-ports/distfiles/cacert-2026-12-03.pem", target)
     if args.dev:
+        # Dev images ship /bin/bash: default `sae` to /bin/bash and list it in /etc/shells.
+        dev_etc = ROOT / "target/dev-etc"
+        dev_etc.mkdir(parents=True, exist_ok=True)
+        passwd_lines = []
+        for line in (ROOT / "initramfs/etc/passwd").read_text().splitlines():
+            if line.startswith("sae:") and line.endswith(":/bin/sh"):
+                line = line[: -len(":/bin/sh")] + ":/bin/bash"
+            passwd_lines.append(line)
+        dev_passwd = dev_etc / "passwd"
+        dev_passwd.write_text("\n".join(passwd_lines) + "\n")
+        dev_shells = dev_etc / "shells"
+        dev_shells.write_text("# Valid login shells for SaeOS.\n/bin/sh\n/bin/bash\n")
+
+        # Expand the base initramfs tree so /etc/passwd and /etc/shells can be overridden
+        # without colliding with mkinitramfs's duplicate-path check.
+        overrides = {
+            "/etc/passwd": str(dev_passwd),
+            "/etc/shells": str(dev_shells),
+        }
+        new_trees = []
+        for entry in image.get("tree", []):
+            if Path(entry["source"]).resolve() == (ROOT / "initramfs").resolve() and entry.get("target") == "/":
+                base_dir = ROOT / "initramfs"
+                for src in sorted(base_dir.rglob("*")):
+                    if src.is_file():
+                        rel = "/" + src.relative_to(base_dir).as_posix()
+                        image["file"].append(
+                            dict(source=overrides.get(rel, str(src)), target=rel, mode=0o644)
+                        )
+            else:
+                new_trees.append(entry)
+        image["tree"] = new_trees
+
         image.setdefault("directory", []).append(dict(target="/tmp", mode=0o777))
         stage = "target/native-toolchain/stage"
         for name in ["clang", "ld.lld", "ar", "ranlib"]:

@@ -71,7 +71,7 @@ fn decode_metadata(stat: &[u8; 144]) -> Metadata {
         inode: field64(8),
         nlink: field64(16),
         mtime_ns: (mtime_ns != 0).then_some(mtime_ns),
-        mode: mode & 0o777,
+        mode: mode & 0o7777,
         uid: field32(28),
         gid: field32(32),
     }

@@ -1,0 +1,8 @@
+# System-wide login shell profile for SaeOS.
+export PATH="/bin:/sbin"
+
+if [ -n "${BASH_VERSION:-}" ]; then
+    export PS1='\u@\h:\w\$ '
+else
+    export PS1='saeos:$PWD$ '
+fi

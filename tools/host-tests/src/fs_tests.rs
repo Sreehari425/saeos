@@ -71,11 +71,7 @@ fn sysfs_is_a_read_only_tree() {
     assert!(vfs.mounts().contains(&("/sys".into(), "sysfs", true)));
     let directory = "/sys/class";
     let path = "/sys/class/graphics/stride";
-    let user = Credentials {
-        uid: 1000,
-        gid: 1000,
-        groups: vec![],
-    };
+    let user = Credentials::new(1000, 1000, vec![]);
     for (path, mode) in [(directory, 0o555), (path, 0o444)] {
         assert_eq!(
             vfs.stat_as(path, &user).unwrap().permissions,
@@ -1071,21 +1067,9 @@ fn owner_group_and_other_permissions_apply_to_opens_and_exec() {
 
     let (vfs, files) = setup();
     let root = Credentials::ROOT;
-    let group = Credentials {
-        uid: 1001,
-        gid: 1001,
-        groups: vec![44],
-    };
-    let outsider = Credentials {
-        uid: 1002,
-        gid: 1002,
-        groups: Vec::new(),
-    };
-    let owner = Credentials {
-        uid: 1000,
-        gid: 1000,
-        groups: vec![44],
-    };
+    let group = Credentials::new(1001, 1001, vec![44]);
+    let outsider = Credentials::new(1002, 1002, Vec::new());
+    let owner = Credentials::new(1000, 1000, vec![44]);
     write_file(&vfs, &files, "/protected", b"contents");
     vfs.chown("/protected", Some(1000), Some(44), &root)
         .unwrap();
@@ -1176,11 +1160,7 @@ fn initramfs_permissions_survive_unpack_and_overrides() {
         vfs.stat("/home/test/note").unwrap().permissions,
         Permissions::new(1234, 2345, 0o640)
     );
-    let other = Credentials {
-        uid: 1000,
-        gid: 2345,
-        groups: Vec::new(),
-    };
+    let other = Credentials::new(1000, 2345, Vec::new());
     assert_eq!(vfs.stat_as("/home/test/note", &other), Err(Errno::EACCES));
 
     let directory = Member {
@@ -1215,15 +1195,8 @@ fn pty_slave_ownership_and_master_lifetime() {
     use crate::fs::credentials::{Credentials, Permissions};
 
     let (vfs, files) = setup();
-    let owner = Credentials {
-        uid: 1000,
-        gid: 1001,
-        groups: Vec::new(),
-    };
-    let other = Credentials {
-        uid: 1002,
-        ..owner.clone()
-    };
+    let owner = Credentials::new(1000, 1001, Vec::new());
+    let other = Credentials::new(1002, 1001, Vec::new());
     assert_eq!(
         vfs.stat("/dev/ptmx").unwrap().permissions,
         Permissions::root(0o666)
@@ -1446,4 +1419,49 @@ fn pty_raw_roundtrip_and_mode_changes_preserve_or_flush_data() {
     assert_eq!(vfs.write(&files, master, b"discard"), Ok(7));
     slave_device.set_settings(raw, true).unwrap();
     assert_eq!(vfs.read(&files, slave, &mut data), Err(Errno::EAGAIN));
+}
+
+#[test]
+fn setuid_bit_and_credentials_transitions() {
+    use crate::fs::credentials::{Credentials, Permissions, S_ISUID};
+
+    let (vfs, files) = setup();
+    let root = Credentials::ROOT;
+    let user = Credentials::new(1000, 1000, Vec::new());
+
+    write_file(&vfs, &files, "/suid-bin", b"binary");
+    vfs.chmod("/suid-bin", 0o4755, &root).unwrap();
+    assert_eq!(
+        vfs.stat("/suid-bin").unwrap().permissions,
+        Permissions::new(0, 0, S_ISUID | 0o755)
+    );
+
+    // Non-root write clears S_ISUID.
+    vfs.chmod("/suid-bin", 0o4777, &root).unwrap();
+    let fd = vfs
+        .open_as(&files, "/suid-bin", OpenFlags::WRITE, 0, &user)
+        .unwrap();
+    assert_eq!(vfs.write_as(&files, fd, b"x", &user), Ok(1));
+    vfs.close(&files, fd).unwrap();
+    assert_eq!(vfs.stat("/suid-bin").unwrap().permissions.mode, 0o777);
+
+    // chown clears S_ISUID.
+    vfs.chmod("/suid-bin", 0o4755, &root).unwrap();
+    vfs.chown("/suid-bin", Some(1000), None, &root).unwrap();
+    assert_eq!(vfs.stat("/suid-bin").unwrap().permissions.mode, 0o755);
+
+    // Real/effective/saved UID transitions on execve setuid and setuid().
+    let mut creds = Credentials::new(1000, 1000, Vec::new());
+    creds.apply_setuid(Some(0));
+    assert_eq!(creds.real_uid, 1000);
+    assert_eq!(creds.uid, 0);
+    assert_eq!(creds.saved_uid, 0);
+
+    // Root setuid drops all three UIDs.
+    creds.set_uid(1000).unwrap();
+    assert_eq!(
+        (creds.real_uid, creds.uid, creds.saved_uid),
+        (1000, 1000, 1000)
+    );
+    assert_eq!(creds.set_uid(0), Err(Errno::EPERM));
 }

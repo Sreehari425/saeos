@@ -53,6 +53,8 @@ pub struct PreparedImage {
     pub map: crate::mm::vma::MemoryMap,
     pub entry: u64,
     pub stack_pointer: u64,
+    /// Effective UID to adopt on `execve` when the binary carries `S_ISUID`.
+    pub setuid: Option<u32>,
 }
 
 /// The memory map of a freshly loaded image: its segments and the stack;
@@ -172,6 +174,9 @@ pub fn prepare_as(
 ) -> Result<PreparedImage, Errno> {
     let _timer = crate::perf::ExecTimer::start();
     let inode = crate::fs::VFS.executable(path, credentials)?;
+    let perms = inode.stat().permissions;
+    let setuid = (perms.mode & crate::fs::credentials::S_ISUID != 0).then_some(perms.uid);
+    let secure = setuid.is_some_and(|file_uid| file_uid != credentials.real_uid);
     let snapshot = inode
         .as_any()
         .downcast_ref::<RamFile>()
@@ -242,8 +247,7 @@ pub fn prepare_as(
                     0
                 },
             ),
-            // SaeOS exec currently preserves credentials (no set-ID transition).
-            (stack::AT_SECURE, 0),
+            (stack::AT_SECURE, u64::from(secure)),
         ],
         random_bytes(),
         ARGUMENT_LIMIT,
@@ -314,6 +318,7 @@ pub fn prepare_as(
         map,
         entry,
         stack_pointer: stack.stack_pointer,
+        setuid,
     })
 }
 

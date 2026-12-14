@@ -7,10 +7,17 @@ pub const MAX_GROUPS: usize = 32;
 pub const EXECUTE: u16 = 1;
 pub const WRITE: u16 = 2;
 pub const READ: u16 = 4;
+pub const S_ISUID: u16 = 0o4000;
+pub const MODE_MASK: u16 = 0o4777;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Credentials {
+    /// Effective user ID (used for filesystem and privilege checks).
     pub uid: u32,
+    /// Real user ID (returned by `getuid`).
+    pub real_uid: u32,
+    /// Saved set-user-ID (set on `execve` / privileged `setuid`).
+    pub saved_uid: u32,
     pub gid: u32,
     pub groups: Vec<u32>,
 }
@@ -18,16 +25,42 @@ pub struct Credentials {
 impl Credentials {
     pub const ROOT: Self = Self {
         uid: 0,
+        real_uid: 0,
+        saved_uid: 0,
         gid: 0,
         groups: Vec::new(),
     };
 
-    pub fn set_uid(&mut self, uid: u32) -> FsResult<()> {
-        if self.uid != 0 && self.uid != uid {
-            return Err(Errno::EPERM);
+    pub fn new(uid: u32, gid: u32, groups: Vec<u32>) -> Self {
+        Self {
+            uid,
+            real_uid: uid,
+            saved_uid: uid,
+            gid,
+            groups,
         }
-        self.uid = uid;
-        Ok(())
+    }
+
+    pub fn set_uid(&mut self, uid: u32) -> FsResult<()> {
+        if self.uid == 0 {
+            self.uid = uid;
+            self.real_uid = uid;
+            self.saved_uid = uid;
+            return Ok(());
+        }
+        if uid == self.real_uid || uid == self.saved_uid || uid == self.uid {
+            self.uid = uid;
+            return Ok(());
+        }
+        Err(Errno::EPERM)
+    }
+
+    /// Apply a set-user-ID transition during `execve`.
+    pub fn apply_setuid(&mut self, file_uid: Option<u32>) {
+        if let Some(file_uid) = file_uid {
+            self.uid = file_uid;
+        }
+        self.saved_uid = self.uid;
     }
 
     pub fn set_gid(&mut self, gid: u32) -> FsResult<()> {
@@ -75,7 +108,7 @@ impl Permissions {
         Self {
             uid,
             gid,
-            mode: mode & 0o777,
+            mode: mode & MODE_MASK,
         }
     }
 

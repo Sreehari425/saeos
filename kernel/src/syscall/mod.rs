@@ -340,7 +340,8 @@ pub fn dispatch<M: UserMemory>(context: &Context<M>, number: u64, args: [u64; 6]
         GETPGID => context.process.job(a0 as i32).map(|job| job.group.0),
         SETSID => context.process.create_session(),
         SETPGID => context.process.set_group(a0 as i32, a1 as i32).map(|()| 0),
-        GETUID | GETEUID => Ok(u64::from(context.process.credentials().uid)),
+        GETUID => Ok(u64::from(context.process.credentials().real_uid)),
+        GETEUID => Ok(u64::from(context.process.credentials().uid)),
         GETGID | GETEGID => Ok(u64::from(context.process.credentials().gid)),
         SETUID => change_id(context, a0 as u32, CredentialChange::Uid),
         SETGID => change_id(context, a0 as u32, CredentialChange::Gid),
@@ -2015,6 +2016,7 @@ mod kernel {
                 let mut processes = PROCESSES.lock();
                 let process = processes.process_mut(pid).expect("current process exists");
                 process.has_execed = true;
+                process.credentials.apply_setuid(image.setuid);
                 process.signals.reset_for_exec();
                 (process.files.clone(), process.signals.ignored_mask())
             };

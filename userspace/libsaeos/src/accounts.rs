@@ -49,10 +49,82 @@ fn id(value: &str) -> Result<u32> {
 }
 
 fn absolute_path(value: &str) -> Result<String> {
-    if !value.starts_with('/') || value.as_bytes().contains(&0) {
+    if !value.starts_with('/')
+        || value
+            .bytes()
+            .any(|byte| matches!(byte, 0 | b':' | b'\n' | b'\r'))
+    {
         return Err(Errno::EINVAL);
     }
     Ok(value.to_string())
+}
+
+/// Parse `/etc/shells`: one absolute shell path per non-empty, non-comment line.
+pub fn parse_shells(text: &str) -> Result<Vec<String>> {
+    let mut shells = Vec::new();
+    for line in records(text) {
+        let shell = absolute_path(line)?;
+        if !shells.contains(&shell) {
+            shells.push(shell);
+        }
+    }
+    Ok(shells)
+}
+
+/// Load the list of valid login shells from `/etc/shells`.
+pub fn load_shells() -> Result<Vec<String>> {
+    parse_shells(&fs::read_to_string("/etc/shells")?)
+}
+
+/// Rewrite `/etc/passwd` content, replacing only the login shell of `username`.
+/// Comments and all other records are preserved verbatim.
+pub fn replace_shell(passwd: &str, username: &str, new_shell: &str) -> Result<String> {
+    let new_shell = absolute_path(new_shell)?;
+    let mut out = String::with_capacity(passwd.len() + new_shell.len());
+    let mut found = false;
+
+    for raw_line in passwd.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            out.push_str(raw_line);
+            out.push('\n');
+            continue;
+        }
+        let fields: Vec<_> = trimmed.split(':').collect();
+        let [user, pw, uid, gid, gecos, home, _shell] = fields.as_slice() else {
+            return Err(Errno::EINVAL);
+        };
+        if *user == username {
+            if found {
+                return Err(Errno::EINVAL);
+            }
+            found = true;
+            out.push_str(user);
+            out.push(':');
+            out.push_str(pw);
+            out.push(':');
+            out.push_str(uid);
+            out.push(':');
+            out.push_str(gid);
+            out.push(':');
+            out.push_str(gecos);
+            out.push(':');
+            out.push_str(home);
+            out.push(':');
+            out.push_str(&new_shell);
+            out.push('\n');
+        } else {
+            out.push_str(raw_line);
+            out.push('\n');
+        }
+    }
+
+    if !found {
+        return Err(Errno::ENOENT);
+    }
+    // Verify the rewritten passwd still parses cleanly.
+    Accounts::parse(&out, "")?;
+    Ok(out)
 }
 
 impl Accounts {

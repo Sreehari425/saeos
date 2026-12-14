@@ -309,11 +309,7 @@ fn proc_snapshots_permissions_truncation_offsets_and_registry_discovery() {
         .unwrap();
     let ptr = w.put(1024, b"1");
     assert_eq!(w.call(WRITE, &[fd as u64, ptr, 1]), -1); // EPERM on a root-opened descriptor
-    let unprivileged = Credentials {
-        uid: 1000,
-        gid: 1000,
-        groups: vec![],
-    };
+    let unprivileged = Credentials::new(1000, 1000, vec![]);
     assert_eq!(
         w.vfs
             .open_as(&w.files, path, OpenFlags::WRITE, 0, &unprivileged),

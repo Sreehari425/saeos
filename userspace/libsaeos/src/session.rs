@@ -97,5 +97,6 @@ fn launch(account: &Account, groups: &[u32], term: &str, status_fd: Option<u32>)
     ];
     let environment = environment.each_ref().map(String::as_str);
     let shell_name = account.shell.rsplit('/').next().unwrap_or("sh");
-    Err(process::exec(&account.shell, &[shell_name], &environment))
+    let login_name = format!("-{shell_name}");
+    Err(process::exec(&account.shell, &[&login_name], &environment))
 }

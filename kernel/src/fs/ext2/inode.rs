@@ -845,7 +845,7 @@ impl Inode for Ext2Inode {
             permissions: Permissions {
                 uid: meta.raw.uid,
                 gid: meta.raw.gid,
-                mode: meta.raw.mode & 0o777,
+                mode: meta.raw.mode & crate::fs::credentials::MODE_MASK,
             },
         }
     }
@@ -859,12 +859,12 @@ impl Inode for Ext2Inode {
         let mut perms = Permissions {
             uid: meta.raw.uid,
             gid: meta.raw.gid,
-            mode: meta.raw.mode & 0o777,
+            mode: meta.raw.mode & crate::fs::credentials::MODE_MASK,
         };
         change(&mut perms)?;
         meta.raw.uid = perms.uid;
         meta.raw.gid = perms.gid;
-        meta.raw.mode = (meta.raw.mode & S_IFMT) | (perms.mode & 0o777);
+        meta.raw.mode = (meta.raw.mode & S_IFMT) | (perms.mode & crate::fs::credentials::MODE_MASK);
         meta.raw.ctime = self.fs.now_secs();
         meta.dirty = true;
         self.fs.mark_inode_dirty(self.ino);
@@ -1021,7 +1021,7 @@ impl Inode for Ext2Inode {
             .alloc_inode(&self.fs.block_cache, parent_group, is_dir)?;
         let now = self.fs.now_secs();
         let mut raw = RawInode {
-            mode: kind_to_mode(kind) | (permissions.mode & 0o777),
+            mode: kind_to_mode(kind) | (permissions.mode & crate::fs::credentials::MODE_MASK),
             uid: permissions.uid,
             gid: permissions.gid,
             size: 0,

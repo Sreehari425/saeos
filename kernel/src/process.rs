@@ -295,11 +295,7 @@ mod tests {
             Credentials::ROOT
         );
         let login = table.create_child(parent, None, TaskId(2)).unwrap();
-        let account = Credentials {
-            uid: 1000,
-            gid: 1000,
-            groups: vec![29, 44],
-        };
+        let account = Credentials::new(1000, 1000, vec![29, 44]);
         table.process_mut(login).unwrap().credentials = account.clone();
         let command = table.create_child(login, None, TaskId(3)).unwrap();
         assert_eq!(table.process(command).unwrap().credentials, account);

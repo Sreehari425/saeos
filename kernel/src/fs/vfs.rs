@@ -534,7 +534,7 @@ impl Vfs {
             if credentials.uid != 0 && credentials.uid != permissions.uid {
                 return Err(Errno::EPERM);
             }
-            permissions.mode = mode & 0o777;
+            permissions.mode = mode & super::credentials::MODE_MASK;
             Ok(())
         })
     }
@@ -588,6 +588,9 @@ impl Vfs {
             }
             if let Some(gid) = gid {
                 permissions.gid = gid;
+            }
+            if uid.is_some() || gid.is_some() {
+                permissions.mode &= !super::credentials::S_ISUID;
             }
             Ok(())
         })
@@ -739,6 +742,12 @@ impl Vfs {
             *offset = file.inode.stat().size;
         }
         let count = file.inode.write_at_as(*offset, buf, credentials)?;
+        if count > 0 && credentials.uid != 0 && file.inode.kind() == InodeKind::File {
+            let _ = file.inode.update_permissions(&|permissions| {
+                permissions.mode &= !super::credentials::S_ISUID;
+                Ok(())
+            });
+        }
         *offset += count as u64;
         Ok(count)
     }
@@ -780,7 +789,14 @@ impl Vfs {
             InodeKind::CharDevice | InodeKind::Socket | InodeKind::Pipe => Err(Errno::ESPIPE),
             InodeKind::Symlink => Err(Errno::EINVAL),
             InodeKind::File | InodeKind::BlockDevice => {
-                file.inode.write_at_as(offset, buf, credentials)
+                let count = file.inode.write_at_as(offset, buf, credentials)?;
+                if count > 0 && credentials.uid != 0 && file.inode.kind() == InodeKind::File {
+                    let _ = file.inode.update_permissions(&|permissions| {
+                        permissions.mode &= !super::credentials::S_ISUID;
+                        Ok(())
+                    });
+                }
+                Ok(count)
             }
         }
     }
