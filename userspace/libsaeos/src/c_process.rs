@@ -967,7 +967,22 @@ pub unsafe extern "C" fn ttyname_r(fd: c_int, buf: *mut c_char, buflen: usize) -
         tmp[prefix.len()..total].copy_from_slice(&digits[..dlen]);
         &tmp[..total]
     } else {
-        b"/dev/tty"
+        let mut id: u32 = 0;
+        if raw::ioctl(fd as u32, 0x5341_4502, &mut id as *mut u32 as u64) >= 0 {
+            match id {
+                0 => b"/dev/console",
+                1 => b"/dev/tty1",
+                2 => b"/dev/tty2",
+                3 => b"/dev/tty3",
+                4 => b"/dev/tty4",
+                5 => b"/dev/tty5",
+                6 => b"/dev/tty6",
+                100 => b"/dev/ttyS0",
+                _ => b"/dev/tty",
+            }
+        } else {
+            b"/dev/tty"
+        }
     };
     if buflen < bytes.len() + 1 {
         return Errno::ERANGE.0;
@@ -990,6 +1005,51 @@ pub unsafe extern "C" fn ttyname(fd: c_int) -> *mut c_char {
         return ptr::null_mut();
     }
     ptr
+}
+
+#[c_api(header = "unistd.h")]
+pub extern "C" fn tcgetpgrp(fd: c_int) -> pid_t {
+    let mut group = 0i32;
+    let rc = raw::ioctl(fd as u32, 0x540f, &mut group as *mut i32 as u64);
+    if rc < 0 {
+        set_errno(Errno((-rc) as i32));
+        return -1;
+    }
+    group
+}
+
+#[c_api(header = "unistd.h")]
+pub extern "C" fn tcsetpgrp(fd: c_int, pgrp: pid_t) -> c_int {
+    let group = pgrp;
+    c_result(raw::ioctl(fd as u32, 0x5410, &group as *const i32 as u64)) as c_int
+}
+
+#[c_api(header = "termios.h")]
+pub extern "C" fn tcgetsid(fd: c_int) -> pid_t {
+    let mut sid = 0i32;
+    let rc = raw::ioctl(fd as u32, 0x5429, &mut sid as *mut i32 as u64);
+    if rc < 0 {
+        set_errno(Errno((-rc) as i32));
+        return -1;
+    }
+    sid
+}
+
+#[c_api(header = "termios.h")]
+pub unsafe extern "C" fn cfmakeraw(attributes: *mut CTermios) {
+    if attributes.is_null() {
+        return;
+    }
+    unsafe {
+        // Linux cfmakeraw(3) bitmasks
+        (*attributes).c_iflag &= !(0o1 | 0o2 | 0o10 | 0o40 | 0o100 | 0o200 | 0o400 | 0o2000);
+        (*attributes).c_oflag &= !0o1;
+        (*attributes).c_lflag &= !(0o10 | 0o100 | 0o2 | 0o1 | 0o100000);
+        (*attributes).c_cflag &= !(0o60 | 0o400);
+        (*attributes).c_cflag |= 0o60;
+        (*attributes).c_cc[6] = 1; // VMIN
+        (*attributes).c_cc[5] = 0; // VTIME
+    }
 }
 
 #[c_api(header = "unistd.h")]

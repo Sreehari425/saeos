@@ -244,7 +244,23 @@ static inline int dladdr(const void *addr, Dl_info *info) { (void)addr; (void)in
         "sys/ioctl.h" => HeaderTemplate {
             guard: Some("_SAEOS_SYS_IOCTL_H"),
             includes: &["<stddef.h>"],
-            pre_decls: "struct winsize { unsigned short ws_row; unsigned short ws_col; unsigned short ws_xpixel; unsigned short ws_ypixel; };\n#define TIOCGWINSZ 0x5413\n#define TIOCSWINSZ 0x5414\n#define TIOCGPTN 0x80045430U",
+            pre_decls: "\
+struct winsize { unsigned short ws_row; unsigned short ws_col; unsigned short ws_xpixel; unsigned short ws_ypixel; };
+#define TIOCSCTTY 0x540e
+#define TIOCGPGRP 0x540f
+#define TIOCSPGRP 0x5410
+#define TIOCOUTQ 0x5411
+#define TIOCGWINSZ 0x5413
+#define TIOCSWINSZ 0x5414
+#define FIONREAD 0x541b
+#define TIOCINQ FIONREAD
+#define TIOCNOTTY 0x5422
+#define TIOCGSID 0x5429
+#define TIOCGPTN 0x80045430U
+#define TIOCSPTLCK 0x40045431U
+#define VT_GETSTATE 0x5603
+#define VT_ACTIVATE 0x5606
+#define VT_WAITACTIVE 0x5607",
             mid_macros: "",
             post_macros: "",
         },

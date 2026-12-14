@@ -111,3 +111,45 @@ fn lines_are_limited() {
     assert_eq!(reads[0].last(), Some(&b'\n'));
     assert_eq!(echo.len(), LINE_MAX, "dropped characters are not echoed");
 }
+
+#[test]
+fn echoctl_vlnext_vreprint_and_veol() {
+    use crate::tty::CanonicalControls;
+
+    let mut tty = LineDiscipline::new();
+    let mut echo = Vec::new();
+    let ctrl = CanonicalControls::default();
+
+    // ECHOCTL echoes ESC (0x1b) as `^[` (width 2), and Backspace erases both columns.
+    tty.input_canonical(b'a', &mut echo, ctrl);
+    tty.input_canonical(0x1b, &mut echo, ctrl);
+    tty.input_canonical(0x7f, &mut echo, ctrl);
+    tty.input_canonical(b'\n', &mut echo, ctrl);
+    assert_eq!(echo, b"a^[\x08 \x08\x08 \x08\n");
+    let mut buf = [0u8; 16];
+    assert_eq!(tty.read(&mut buf), Some(2));
+    assert_eq!(&buf[..2], b"a\n");
+
+    // VLNEXT (^V) quotes ^U literally instead of killing the line.
+    echo.clear();
+    tty.input_canonical(b'x', &mut echo, ctrl);
+    tty.input_canonical(0x16, &mut echo, ctrl);
+    assert!(tty.is_literal_next());
+    tty.input_canonical(0x15, &mut echo, ctrl);
+    assert!(!tty.is_literal_next());
+    tty.input_canonical(b'\n', &mut echo, ctrl);
+    assert_eq!(tty.read(&mut buf), Some(3));
+    assert_eq!(&buf[..3], b"x\x15\n");
+
+    // VREPRINT (^R) echoes ^R\n and reprints the line.
+    echo.clear();
+    for &b in b"hi" {
+        tty.input_canonical(b, &mut echo, ctrl);
+    }
+    echo.clear();
+    tty.input_canonical(0x12, &mut echo, ctrl);
+    assert_eq!(echo, b"^R\nhi");
+    tty.input_canonical(b'\n', &mut echo, ctrl);
+    assert_eq!(tty.read(&mut buf), Some(3));
+    assert_eq!(&buf[..3], b"hi\n");
+}

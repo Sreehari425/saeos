@@ -9,29 +9,55 @@ const TCSETSF: u64 = 0x5404;
 const TIOCSCTTY: u64 = 0x540e;
 const TIOCGPGRP: u64 = 0x540f;
 const TIOCSPGRP: u64 = 0x5410;
+const TIOCOUTQ: u64 = 0x5411;
 const TIOCGWINSZ: u64 = 0x5413;
 const TIOCSWINSZ: u64 = 0x5414;
+const FIONREAD: u64 = 0x541b;
+const TIOCNOTTY: u64 = 0x5422;
+const TIOCGSID: u64 = 0x5429;
 const TIOCGPTN: u64 = 0x8004_5430;
 const TIOCSPTLCK: u64 = 0x4004_5431;
+const VT_GETSTATE: u64 = 0x5603;
+const VT_ACTIVATE: u64 = 0x5606;
+const VT_WAITACTIVE: u64 = 0x5607;
 const SAEOS_CONSOLE_RENEW: u64 = 0x5341_4501;
+const SAEOS_TTY_INDEX: u64 = 0x5341_4502;
 pub const ECHO: u32 = 0o10;
 pub const ISIG: u32 = 0o1;
 pub const ICANON: u32 = 0o2;
 pub const ECHOE: u32 = 0o20;
 pub const ECHOK: u32 = 0o40;
+pub const ECHONL: u32 = 0o100;
+pub const NOFLSH: u32 = 0o200;
+pub const TOSTOP: u32 = 0o400;
+pub const ECHOCTL: u32 = 0o1000;
+pub const ECHOKE: u32 = 0o4000;
+pub const IEXTEN: u32 = 0o100000;
 pub const INLCR: u32 = 0o100;
 pub const IGNCR: u32 = 0o200;
 pub const ICRNL: u32 = 0o400;
+pub const IXON: u32 = 0o2000;
+pub const IXANY: u32 = 0o4000;
 pub const OPOST: u32 = 0o1;
 pub const ONLCR: u32 = 0o4;
+pub const OCRNL: u32 = 0o10;
+pub const XTABS: u32 = 0o14000;
 
 pub const VINTR: usize = 0;
+pub const VQUIT: usize = 1;
 pub const VERASE: usize = 2;
 pub const VKILL: usize = 3;
 pub const VEOF: usize = 4;
 pub const VTIME: usize = 5;
 pub const VMIN: usize = 6;
+pub const VSTART: usize = 8;
+pub const VSTOP: usize = 9;
+pub const VSUSP: usize = 10;
+pub const VEOL: usize = 11;
+pub const VREPRINT: usize = 12;
 pub const VWERASE: usize = 14;
+pub const VLNEXT: usize = 15;
+pub const VEOL2: usize = 16;
 
 /// Linux x86-64 kernel termios layout.
 #[derive(Clone, Copy)]
@@ -181,4 +207,62 @@ pub fn unlock_pty_slave(master: u32) -> Result<()> {
         (&unlocked as *const i32) as u64,
     ))
     .map(|_| ())
+}
+
+pub fn in_queue_bytes(fd: u32) -> Result<i32> {
+    let mut count = 0i32;
+    check(raw::ioctl(fd, FIONREAD, (&mut count as *mut i32) as u64))?;
+    Ok(count)
+}
+
+pub fn out_queue_bytes(fd: u32) -> Result<i32> {
+    let mut count = 0i32;
+    check(raw::ioctl(fd, TIOCOUTQ, (&mut count as *mut i32) as u64))?;
+    Ok(count)
+}
+
+pub fn detach_controlling(fd: u32) -> Result<()> {
+    check(raw::ioctl(fd, TIOCNOTTY, 0)).map(|_| ())
+}
+
+pub fn session_id(fd: u32) -> Result<i32> {
+    let mut sid = 0i32;
+    check(raw::ioctl(fd, TIOCGSID, (&mut sid as *mut i32) as u64))?;
+    Ok(sid)
+}
+
+pub fn tty_device_id(fd: u32) -> Result<u32> {
+    let mut id = 0u32;
+    check(raw::ioctl(
+        fd,
+        SAEOS_TTY_INDEX,
+        (&mut id as *mut u32) as u64,
+    ))?;
+    Ok(id)
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VtStat {
+    pub v_active: u16,
+    pub v_signal: u16,
+    pub v_state: u16,
+}
+
+pub fn vt_get_state(fd: u32) -> Result<VtStat> {
+    let mut state = VtStat::default();
+    check(raw::ioctl(
+        fd,
+        VT_GETSTATE,
+        (&mut state as *mut VtStat) as u64,
+    ))?;
+    Ok(state)
+}
+
+pub fn vt_activate(fd: u32, vt: u16) -> Result<()> {
+    check(raw::ioctl(fd, VT_ACTIVATE, u64::from(vt))).map(|_| ())
+}
+
+pub fn vt_wait_active(fd: u32, vt: u16) -> Result<()> {
+    check(raw::ioctl(fd, VT_WAITACTIVE, u64::from(vt))).map(|_| ())
 }

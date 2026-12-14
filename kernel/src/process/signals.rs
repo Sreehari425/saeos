@@ -8,6 +8,11 @@ pub const SIGUSR1: i32 = 10;
 pub const SIGPIPE: i32 = 13;
 pub const SIGTERM: i32 = 15;
 pub const SIGCHLD: i32 = 17;
+pub const SIGCONT: i32 = 18;
+pub const SIGSTOP: i32 = 19;
+pub const SIGTSTP: i32 = 20;
+pub const SIGTTIN: i32 = 21;
+pub const SIGTTOU: i32 = 22;
 pub const SIGWINCH: i32 = 28;
 pub const SA_RESTORER: u64 = 0x0400_0000;
 pub const SA_RESTART: u64 = 0x1000_0000;
@@ -18,8 +23,26 @@ const CATCHABLE: u64 = bit(SIGHUP)
     | bit(SIGPIPE)
     | bit(SIGTERM)
     | bit(SIGCHLD)
+    | bit(SIGCONT)
+    | bit(SIGTSTP)
+    | bit(SIGTTIN)
+    | bit(SIGTTOU)
     | bit(SIGWINCH);
-const SUPPORTED: u64 = CATCHABLE | bit(SIGKILL);
+const SUPPORTED: u64 = CATCHABLE | bit(SIGKILL) | bit(SIGSTOP);
+const STOP_MASK: u64 = bit(SIGSTOP) | bit(SIGTSTP) | bit(SIGTTIN) | bit(SIGTTOU);
+
+const ALL_CATCHABLE: [i32; 12] = [
+    SIGHUP, SIGINT, SIGQUIT, SIGUSR1, SIGPIPE, SIGTERM, SIGCHLD, SIGCONT, SIGTSTP, SIGTTIN,
+    SIGTTOU, SIGWINCH,
+];
+
+pub const fn is_stop_signal(signal: i32) -> bool {
+    matches!(signal, SIGSTOP | SIGTSTP | SIGTTIN | SIGTTOU)
+}
+
+pub const fn is_supported_kill_signal(signal: i32) -> bool {
+    signal >= 1 && signal <= 64 && (SUPPORTED & bit(signal) != 0)
+}
 
 pub const fn bit(signal: i32) -> u64 {
     1 << (signal - 1)
@@ -45,7 +68,10 @@ pub struct SignalAction {
 
 impl SignalAction {
     pub fn ignores(self, signal: i32) -> bool {
-        self.handler == 1 || (self.handler == 0 && matches!(signal, SIGCHLD | SIGWINCH))
+        if matches!(signal, SIGKILL | SIGSTOP) {
+            return false;
+        }
+        self.handler == 1 || (self.handler == 0 && matches!(signal, SIGCHLD | SIGWINCH | SIGCONT))
     }
 }
 
@@ -63,7 +89,7 @@ impl Signals {
     }
 
     pub fn action(&self, signal: i32) -> SignalAction {
-        if signal == SIGKILL {
+        if matches!(signal, SIGKILL | SIGSTOP) {
             return SignalAction::default();
         }
         self.actions[Self::index(signal)]
@@ -84,7 +110,16 @@ impl Signals {
         self.blocked = sanitize_mask(blocked);
     }
 
+    fn apply_job_control_cancellation(&mut self, signal: i32) {
+        if signal == SIGCONT {
+            self.pending &= !STOP_MASK;
+        } else if is_stop_signal(signal) {
+            self.pending &= !bit(SIGCONT);
+        }
+    }
+
     pub fn queue(&mut self, signal: i32) -> bool {
+        self.apply_job_control_cancellation(signal);
         if self.action(signal).ignores(signal) {
             return false;
         }
@@ -95,6 +130,7 @@ impl Signals {
     /// Queue a process-wide signal regardless of any single thread's mask,
     /// returning `true` if the signal is not ignored by the process's action.
     pub fn queue_process(&mut self, signal: i32) -> bool {
+        self.apply_job_control_cancellation(signal);
         if self.action(signal).ignores(signal) {
             return false;
         }
@@ -103,12 +139,10 @@ impl Signals {
     }
 
     /// Bitmask of supported signals whose current disposition ignores them
-    /// (`SIG_IGN` or `SIG_DFL` for `SIGWINCH`; never `SIGKILL`).
+    /// (`SIG_IGN` or `SIG_DFL` for `SIGCHLD`/`SIGWINCH`/`SIGCONT`; never `SIGKILL`/`SIGSTOP`).
     pub fn ignored_mask(&self) -> u64 {
         let mut mask = 0u64;
-        for signal in [
-            SIGHUP, SIGINT, SIGQUIT, SIGUSR1, SIGPIPE, SIGTERM, SIGCHLD, SIGWINCH,
-        ] {
+        for signal in ALL_CATCHABLE {
             if self.action(signal).ignores(signal) {
                 mask |= bit(signal);
             }
@@ -193,9 +227,7 @@ impl Signals {
     }
 
     pub fn reset_for_exec(&mut self) {
-        for signal in [
-            SIGHUP, SIGINT, SIGQUIT, SIGUSR1, SIGPIPE, SIGTERM, SIGCHLD, SIGWINCH,
-        ] {
+        for signal in ALL_CATCHABLE {
             if self.action(signal).handler > 1 {
                 self.set_action(signal, SignalAction::default());
             }

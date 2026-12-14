@@ -385,6 +385,7 @@ pub(super) fn should_interrupt_current_locked(scheduler: &Scheduler) -> bool {
     };
     PROCESSES.lock().process(pid).is_some_and(|process| {
         process.group_exit_status.is_some()
+            || process.stopped
             || process.exec_leader.is_some_and(|leader| leader != current)
             || process
                 .signals
@@ -481,6 +482,11 @@ pub fn interrupt_group(job: crate::process::Job) {
     wake_signaled(&tasks);
 }
 
+pub fn signal_group(job: crate::process::Job, signal: i32) {
+    let tasks = PROCESSES.lock().signal_group(job, signal);
+    wake_signaled(&tasks);
+}
+
 pub fn resize_group(job: crate::process::Job) {
     let tasks = PROCESSES.lock().resize_group(job);
     wake_signaled(&tasks);
@@ -489,6 +495,74 @@ pub fn resize_group(job: crate::process::Job) {
 pub fn hangup_terminal(job: crate::process::Job) {
     let tasks = PROCESSES.lock().hangup_terminal(job);
     wake_signaled(&tasks);
+}
+
+pub fn is_orphaned_group(job: crate::process::Job) -> bool {
+    PROCESSES.lock().is_orphaned_group(job)
+}
+
+pub fn signal_ignored_or_blocked(signal: i32) -> bool {
+    use crate::process::signals::bit;
+    with_scheduler(|scheduler| {
+        let Some(current) = scheduler.current() else {
+            return false;
+        };
+        let Some(task) = scheduler.task(current) else {
+            return false;
+        };
+        if task.signal_mask & bit(signal) != 0 {
+            return true;
+        }
+        let Some(pid) = task.process_id else {
+            return false;
+        };
+        PROCESSES
+            .lock()
+            .process(pid)
+            .is_some_and(|process| process.signals.action(signal).handler == 1)
+    })
+}
+
+/// Send `signal` to every process in process group `pgid`.
+pub fn kill_process_group(pgid: ProcessId, signal: i32) -> Result<(), crate::fs::Errno> {
+    use crate::fs::Errno;
+    use crate::process::signals::is_supported_kill_signal;
+
+    if signal != 0 && !is_supported_kill_signal(signal) {
+        return Err(Errno::EINVAL);
+    }
+    let caller = current_process().ok_or(Errno::ESRCH)?;
+    let tasks = {
+        let mut table = PROCESSES.lock();
+        let caller_uid = table.process(caller).ok_or(Errno::ESRCH)?.credentials.uid;
+        let members: Vec<(ProcessId, u32)> = table
+            .iter()
+            .filter(|p| p.exit_status.is_none() && p.job.group == pgid)
+            .map(|p| (p.id, p.credentials.uid))
+            .collect();
+        if members.is_empty() {
+            return Err(Errno::ESRCH);
+        }
+        let mut permitted = Vec::new();
+        for (pid, uid) in members {
+            if caller_uid == 0 || caller_uid == uid {
+                permitted.push(pid);
+            }
+        }
+        if permitted.is_empty() {
+            return Err(Errno::EPERM);
+        }
+        if signal == 0 {
+            return Ok(());
+        }
+        let mut wake = Vec::new();
+        for pid in permitted {
+            wake.extend(table.queue_signal_to(pid, signal));
+        }
+        wake
+    };
+    wake_signaled(&tasks);
+    Ok(())
 }
 
 pub fn terminate_child(caller: ProcessId, pid: ProcessId) -> Result<(), crate::fs::Errno> {
@@ -581,16 +655,16 @@ pub fn tgkill(tgid: ProcessId, tid: TaskId, signal: i32) -> Result<(), crate::fs
 
 pub fn signal_process(target: ProcessId, signal: i32) -> Result<(), crate::fs::Errno> {
     use crate::fs::Errno;
-    use crate::process::signals::supported;
+    use crate::process::signals::{SIGKILL, is_supported_kill_signal};
 
-    if signal != 0 && !supported(signal) {
+    if signal != 0 && !is_supported_kill_signal(signal) {
         return Err(Errno::EINVAL);
     }
     let caller = current_process().ok_or(Errno::ESRCH)?;
     let signaled = {
         let mut table = PROCESSES.lock();
         let caller_uid = table.process(caller).ok_or(Errno::ESRCH)?.credentials.uid;
-        let process = table.process_mut(target).ok_or(Errno::ESRCH)?;
+        let process = table.process(target).ok_or(Errno::ESRCH)?;
         if caller_uid != 0 && caller_uid != process.credentials.uid {
             return Err(Errno::EPERM);
         }
@@ -598,13 +672,12 @@ pub fn signal_process(target: ProcessId, signal: i32) -> Result<(), crate::fs::E
             return Ok(());
         }
         let action = process.signals.action(signal);
-        if target == crate::process::INIT_PID && action.handler == 0 && !action.ignores(signal) {
+        if target == crate::process::INIT_PID
+            && (signal == SIGKILL || (action.handler == 0 && !action.ignores(signal)))
+        {
             return Err(Errno::EPERM);
         }
-        if !process.signals.queue_process(signal) {
-            return Ok(());
-        }
-        process.threads.clone()
+        table.queue_signal_to(target, signal)
     };
     wake_signaled(&signaled);
     Ok(())
@@ -622,6 +695,7 @@ pub(super) fn wake_signaled(tasks: &[TaskId]) {
     });
     // Wait predicates check the pending signal before blocking again.
     wake_all(&CHILD_WAIT);
+    wake_all(&JOB_STOP_WAIT);
     crate::fs::physical_tty::wake_readers();
     wake_io();
     crate::time::request_reschedule();
@@ -630,7 +704,8 @@ pub(super) fn wake_signaled(tasks: &[TaskId]) {
 enum UserReturnAction {
     Continue,
     ExitThread(ExitStatus),
-    Signal(i32, crate::process::signals::SignalAction, u64),
+    ParkStopped(ProcessId),
+    Signal(ProcessId, i32, crate::process::signals::SignalAction, u64),
 }
 
 /// Run with the selected task's address space and FPU live, on its kernel stack,
@@ -653,103 +728,122 @@ pub fn prepare_user_return(
     if !from_user(frame.cs) {
         return;
     }
-    let decision = with_scheduler(|scheduler| {
-        let Some(current) = scheduler.current() else {
-            return UserReturnAction::Continue;
-        };
-        let Some(task) = scheduler.task_mut(current) else {
-            return UserReturnAction::Continue;
-        };
-        let Some(pid) = task.process_id else {
-            return UserReturnAction::Continue;
-        };
-        let mut processes = PROCESSES.lock();
-        let Some(process) = processes.process_mut(pid) else {
-            return UserReturnAction::Continue;
-        };
-        if let Some(status) = process.group_exit_status {
-            return UserReturnAction::ExitThread(status);
-        }
-        if process.exec_leader.is_some_and(|leader| leader != current) {
-            return UserReturnAction::ExitThread(ExitStatus(0));
-        }
-        let old_mask = task.signal_mask;
-        let restored = task.saved_wait_mask.take().unwrap_or(old_mask);
-        let Some((signal, action, new_mask)) = process
-            .signals
-            .take_pending_for(&mut task.pending_signals, old_mask)
-        else {
-            task.signal_mask = restored;
-            return UserReturnAction::Continue;
-        };
-        task.signal_mask = new_mask;
-        UserReturnAction::Signal(signal, action, restored)
-    });
+    loop {
+        let decision = with_scheduler(|scheduler| {
+            let Some(current) = scheduler.current() else {
+                return UserReturnAction::Continue;
+            };
+            let Some(task) = scheduler.task_mut(current) else {
+                return UserReturnAction::Continue;
+            };
+            let Some(pid) = task.process_id else {
+                return UserReturnAction::Continue;
+            };
+            let mut processes = PROCESSES.lock();
+            let Some(process) = processes.process_mut(pid) else {
+                return UserReturnAction::Continue;
+            };
+            if let Some(status) = process.group_exit_status {
+                return UserReturnAction::ExitThread(status);
+            }
+            if process.exec_leader.is_some_and(|leader| leader != current) {
+                return UserReturnAction::ExitThread(ExitStatus(0));
+            }
+            if process.stopped {
+                return UserReturnAction::ParkStopped(pid);
+            }
+            let old_mask = task.signal_mask;
+            let restored = task.saved_wait_mask.take().unwrap_or(old_mask);
+            let Some((signal, action, new_mask)) = process
+                .signals
+                .take_pending_for(&mut task.pending_signals, old_mask)
+            else {
+                task.signal_mask = restored;
+                return UserReturnAction::Continue;
+            };
+            task.signal_mask = new_mask;
+            UserReturnAction::Signal(pid, signal, action, restored)
+        });
 
-    let (signal, action, mask) = match decision {
-        UserReturnAction::Continue => return,
-        UserReturnAction::ExitThread(status) => exit_thread(status),
-        UserReturnAction::Signal(signal, action, mask) => (signal, action, mask),
-    };
-    if action.ignores(signal) {
+        let (pid, signal, action, mask) = match decision {
+            UserReturnAction::Continue => return,
+            UserReturnAction::ExitThread(status) => exit_thread(status),
+            UserReturnAction::ParkStopped(pid) => {
+                wait_event(&JOB_STOP_WAIT, || {
+                    PROCESSES.lock().process(pid).is_none_or(|p| {
+                        !p.stopped || p.group_exit_status.is_some() || p.exit_status.is_some()
+                    })
+                });
+                continue;
+            }
+            UserReturnAction::Signal(pid, signal, action, mask) => (pid, signal, action, mask),
+        };
+        if action.ignores(signal) {
+            continue;
+        }
+        if action.handler == 0 {
+            if crate::process::signals::is_stop_signal(signal) {
+                let wake = PROCESSES.lock().mark_stopped(pid, signal);
+                wake_signaled(&wake);
+                continue;
+            }
+            exit_group(ExitStatus::killed(signal));
+        }
+        // Respect the interrupted SysV red zone and the handler's call alignment.
+        const RED_ZONE: u64 = 128;
+        const MAX_SIGNAL_DEPTH: usize = 8;
+        let stack = frame
+            .rsp
+            .checked_sub(RED_ZONE)
+            .and_then(|address| (address & !15).checked_sub(8));
+        let Some(stack) = stack else {
+            exit_group(ExitStatus::killed(11));
+        };
+        if copy_to_user(stack, &action.restorer.to_le_bytes()).is_err() {
+            exit_group(ExitStatus::killed(11));
+        }
+        let mut saved = SavedSignal {
+            frame: *frame,
+            fpu: FpuState::INITIAL,
+            mask,
+        };
+        if action.flags & crate::process::signals::SA_RESTART != 0
+            && let Some(number) = restart_syscall
+        {
+            // SYSCALL is two bytes. Replay it after the handler, with the
+            // original arguments still in the saved registers.
+            saved.frame.rip -= 2;
+            saved.frame.rax = number;
+        }
+        // The kernel never uses FPU/SSE registers except to save/restore user state.
+        unsafe { fpu::save(&mut saved.fpu) };
+        let stored = with_scheduler(|scheduler| {
+            let Some(current) = scheduler.current() else {
+                return false;
+            };
+            let Some(task) = scheduler.task_mut(current) else {
+                return false;
+            };
+            if task.signal_frames.len() == MAX_SIGNAL_DEPTH
+                || task.signal_frames.try_reserve(1).is_err()
+            {
+                false
+            } else {
+                task.signal_frames.push(saved);
+                true
+            }
+        });
+        if !stored {
+            exit_group(ExitStatus::killed(11));
+        }
+        frame.rip = action.handler;
+        frame.rsp = stack;
+        frame.rdi = signal as u64;
+        // The interrupted direction flag and single-step state belong to the
+        // saved frame. Enter the handler with the normal SysV direction flag.
+        frame.rflags &= !((1 << 10) | (1 << 8));
         return;
     }
-    if action.handler == 0 {
-        exit_group(ExitStatus::killed(signal));
-    }
-    // Respect the interrupted SysV red zone and the handler's call alignment.
-    const RED_ZONE: u64 = 128;
-    const MAX_SIGNAL_DEPTH: usize = 8;
-    let stack = frame
-        .rsp
-        .checked_sub(RED_ZONE)
-        .and_then(|address| (address & !15).checked_sub(8));
-    let Some(stack) = stack else {
-        exit_group(ExitStatus::killed(11));
-    };
-    if copy_to_user(stack, &action.restorer.to_le_bytes()).is_err() {
-        exit_group(ExitStatus::killed(11));
-    }
-    let mut saved = SavedSignal {
-        frame: *frame,
-        fpu: FpuState::INITIAL,
-        mask,
-    };
-    if action.flags & crate::process::signals::SA_RESTART != 0
-        && let Some(number) = restart_syscall
-    {
-        // SYSCALL is two bytes. Replay it after the handler, with the
-        // original arguments still in the saved registers.
-        saved.frame.rip -= 2;
-        saved.frame.rax = number;
-    }
-    // The kernel never uses FPU/SSE registers except to save/restore user state.
-    unsafe { fpu::save(&mut saved.fpu) };
-    let stored = with_scheduler(|scheduler| {
-        let Some(current) = scheduler.current() else {
-            return false;
-        };
-        let Some(task) = scheduler.task_mut(current) else {
-            return false;
-        };
-        if task.signal_frames.len() == MAX_SIGNAL_DEPTH
-            || task.signal_frames.try_reserve(1).is_err()
-        {
-            false
-        } else {
-            task.signal_frames.push(saved);
-            true
-        }
-    });
-    if !stored {
-        exit_group(ExitStatus::killed(11));
-    }
-    frame.rip = action.handler;
-    frame.rsp = stack;
-    frame.rdi = signal as u64;
-    // The interrupted direction flag and single-step state belong to the
-    // saved frame. Enter the handler with the normal SysV direction flag.
-    frame.rflags &= !((1 << 10) | (1 << 8));
 }
 
 pub fn return_from_signal(
@@ -855,38 +949,92 @@ pub fn wait_for_child(
     target: Option<ProcessId>,
     no_hang: bool,
 ) -> Result<Option<(ProcessId, ExitStatus)>, WaitError> {
-    let parent = current_process().ok_or(WaitError::NoChild)?;
-    // The child to collect, if one is ready.
-    let ready = || -> Result<Option<ProcessId>, WaitError> {
-        let table = PROCESSES.lock();
-        match target {
-            Some(child) => {
-                let record = table.process(child).ok_or(WaitError::NoChild)?;
-                if record.parent != Some(parent) {
-                    return Err(WaitError::NoChild);
-                }
-                Ok((record.exit_status.is_some() && record.threads.is_empty()).then_some(child))
-            }
-            None if !table.has_children(parent) => Err(WaitError::NoChild),
-            None => Ok(table.exited_child(parent)),
-        }
+    let target = match target {
+        Some(pid) => crate::process::WaitTarget::Pid(pid),
+        None => crate::process::WaitTarget::Any,
     };
-    let child = match ready()? {
-        Some(child) => child,
-        None if no_hang => return Ok(None),
-        None => {
+    let options = crate::process::WaitOptions {
+        no_hang,
+        untraced: false,
+        continued: false,
+    };
+    match wait_for_child_options(target, options)? {
+        Some(crate::process::WaitEvent::Exited(pid, status)) => Ok(Some((pid, status))),
+        _ => Ok(None),
+    }
+}
+
+pub fn wait_for_child_options(
+    target: crate::process::WaitTarget,
+    options: crate::process::WaitOptions,
+) -> Result<Option<crate::process::WaitEvent>, WaitError> {
+    use crate::process::WaitEvent;
+
+    let parent = current_process().ok_or(WaitError::NoChild)?;
+    let poll = || -> Result<Option<WaitEvent>, WaitError> {
+        PROCESSES
+            .lock()
+            .poll_wait_event(parent, target, options)
+            .map_err(|_| WaitError::NoChild)
+    };
+    let event = match poll()? {
+        Some(event) => event,
+        None if options.no_hang => return Ok(None),
+        None => loop {
             wait_event(&CHILD_WAIT, || {
-                signal_pending() || !matches!(ready(), Ok(None))
+                signal_pending() || !matches!(poll_peek(parent, target, options), Ok(None))
             });
             if signal_pending() {
                 return Err(WaitError::Interrupted);
             }
-            ready()?.ok_or(WaitError::NoChild)?
-        }
+            if let Some(event) = poll()? {
+                break event;
+            }
+        },
     };
-    collect_child_status(parent, child)
-        .map(|status| Some((child, status)))
-        .map_err(|_| WaitError::NoChild)
+    match event {
+        WaitEvent::Exited(child, _) => collect_child_status(parent, child)
+            .map(|status| Some(WaitEvent::Exited(child, status)))
+            .map_err(|_| WaitError::NoChild),
+        other => Ok(Some(other)),
+    }
+}
+
+fn poll_peek(
+    parent: ProcessId,
+    target: crate::process::WaitTarget,
+    options: crate::process::WaitOptions,
+) -> Result<Option<()>, WaitError> {
+    let table = PROCESSES.lock();
+    let Some(record) = table.process(parent) else {
+        return Err(WaitError::NoChild);
+    };
+    let mut matched = false;
+    for &child in &record.children {
+        let Some(c) = table.process(child) else {
+            continue;
+        };
+        let ok = match target {
+            crate::process::WaitTarget::Any => true,
+            crate::process::WaitTarget::Pid(pid) => c.id == pid,
+            crate::process::WaitTarget::Pgid(pgid) => c.job.group == pgid,
+        };
+        if !ok {
+            continue;
+        }
+        matched = true;
+        if (c.exit_status.is_some() && c.threads.is_empty())
+            || (options.untraced && c.stop_signal.is_some())
+            || (options.continued && c.continued)
+        {
+            return Ok(Some(()));
+        }
+    }
+    if !matched {
+        Err(WaitError::NoChild)
+    } else {
+        Ok(None)
+    }
 }
 
 /// Never runs: a forked task starts from its copied user frame instead.

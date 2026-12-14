@@ -1,6 +1,7 @@
 use crate::boot::boot_info::{FramebufferInfo, PixelFormat};
-use crate::drivers::font::{FONT_8X16, FONT_HEIGHT, FONT_WIDTH};
+use crate::drivers::font::{FONT_8X16, FONT_HEIGHT, FONT_WIDTH, glyph_for};
 use crate::drivers::vga::Color;
+use crate::drivers::vt::{Cell, CellAttrs, VtScreen};
 use crate::sync::SpinMutex;
 use core::fmt::{self, Write};
 use core::ptr::write_volatile;
@@ -13,6 +14,7 @@ pub struct GopWriter {
     pixel_format: PixelFormat,
     cursor_col: usize,
     cursor_row: usize,
+    drawn_cursor: Option<(usize, usize)>,
     fg_color: u32,
     bg_color: u32,
     #[cfg(feature = "gpm")]
@@ -31,6 +33,7 @@ impl GopWriter {
             pixel_format: PixelFormat::Rgb,
             cursor_col: 0,
             cursor_row: 0,
+            drawn_cursor: None,
             fg_color: 0x00FFFFFF, // White
             bg_color: 0x00000000, // Black
             #[cfg(feature = "gpm")]
@@ -47,11 +50,16 @@ impl GopWriter {
         self.pixel_format = info.pixel_format;
         self.cursor_col = 0;
         self.cursor_row = 0;
+        self.drawn_cursor = None;
         self.fg_color = 0x00FFFFFF;
         self.bg_color = 0x00000000;
         #[cfg(feature = "gpm")]
         self.text.resize(self.cols() * self.rows(), b' ');
         self.clear_screen();
+    }
+
+    pub fn pixel_size(&self) -> (usize, usize) {
+        (self.width, self.height)
     }
 
     /// Virtual address of the first pixel (0 until initialized).
@@ -250,6 +258,131 @@ impl GopWriter {
         }
         self.cursor_col = 0;
         self.cursor_row = 0;
+        self.drawn_cursor = None;
+    }
+
+    #[inline]
+    fn pack_rgb(&self, (r, g, b): (u8, u8, u8)) -> u32 {
+        match self.pixel_format {
+            PixelFormat::Rgb => ((r as u32) << 16) | ((g as u32) << 8) | (b as u32),
+            PixelFormat::Bgr | PixelFormat::Unknown => {
+                ((b as u32) << 16) | ((g as u32) << 8) | (r as u32)
+            }
+        }
+    }
+
+    pub fn draw_cell(
+        &mut self,
+        col: usize,
+        row: usize,
+        cell: Cell,
+        palette: &[(u8, u8, u8); 16],
+        reverse_screen: bool,
+        invert_cursor: bool,
+    ) {
+        if !self.is_active() || col >= self.cols() || row >= self.rows() {
+            return;
+        }
+        let mut fg_rgb = cell
+            .fg
+            .to_rgb(palette, cell.attrs.contains(CellAttrs::BOLD));
+        let mut bg_rgb = cell.bg.to_rgb(palette, false);
+        if cell.attrs.contains(CellAttrs::DIM) {
+            fg_rgb = (fg_rgb.0 / 2, fg_rgb.1 / 2, fg_rgb.2 / 2);
+        }
+        if cell.attrs.contains(CellAttrs::REVERSE) ^ reverse_screen ^ invert_cursor {
+            core::mem::swap(&mut fg_rgb, &mut bg_rgb);
+        }
+        if cell.attrs.contains(CellAttrs::HIDDEN) {
+            fg_rgb = bg_rgb;
+        }
+        let fg = self.pack_rgb(fg_rgb);
+        let bg = self.pack_rgb(bg_rgb);
+
+        #[cfg(feature = "gpm")]
+        {
+            let idx = row * self.cols() + col;
+            if idx < self.text.len() {
+                self.text[idx] = if cell.ch.is_ascii() {
+                    cell.ch as u8
+                } else {
+                    b'?'
+                };
+            }
+        }
+
+        let x_start = col * FONT_WIDTH;
+        let y_start = row * FONT_HEIGHT;
+        let glyph = glyph_for(cell.ch);
+        let underline = cell.attrs.contains(CellAttrs::UNDERLINE);
+        let base = self.mapped_base_addr as *mut u32;
+        for (dy, &row_byte) in glyph.iter().enumerate() {
+            let y = y_start + dy;
+            if y >= self.height {
+                break;
+            }
+            let bits = if underline && dy == FONT_HEIGHT - 2 {
+                0xff
+            } else {
+                row_byte
+            };
+            let row_offset = y * self.stride + x_start;
+            for dx in 0..FONT_WIDTH {
+                if x_start + dx >= self.width {
+                    break;
+                }
+                let color = if (bits & (1 << (7 - dx))) != 0 {
+                    fg
+                } else {
+                    bg
+                };
+                unsafe {
+                    write_volatile(base.add(row_offset + dx), color);
+                }
+            }
+        }
+    }
+
+    pub fn render_vt(&mut self, vt: &mut VtScreen) {
+        if !self.is_active() || self.cols() == 0 || self.rows() == 0 {
+            vt.clear_dirty();
+            return;
+        }
+        let cols = self.cols().min(vt.cols());
+        let rows = self.rows().min(vt.rows());
+        let palette = *vt.palette();
+        let reverse_screen = vt.reverse_screen();
+
+        // Erase old software cursor if its row isn't already being repainted.
+        if let Some((old_c, old_r)) = self.drawn_cursor.take()
+            && old_c < cols
+            && old_r < rows
+            && !vt.is_row_dirty(old_r)
+        {
+            let cell = vt.visible_cell(old_c, old_r);
+            self.draw_cell(old_c, old_r, cell, &palette, reverse_screen, false);
+        }
+
+        for row in 0..rows {
+            if !vt.is_row_dirty(row) {
+                continue;
+            }
+            for col in 0..cols {
+                let cell = vt.visible_cell(col, row);
+                self.draw_cell(col, row, cell, &palette, reverse_screen, false);
+            }
+        }
+
+        let (cur_c, cur_r) = vt.cursor();
+        self.cursor_col = cur_c.min(cols - 1);
+        self.cursor_row = cur_r.min(rows - 1);
+        if vt.cursor_visible() && cur_c < cols && cur_r < rows {
+            let cell = vt.visible_cell(cur_c, cur_r);
+            self.draw_cell(cur_c, cur_r, cell, &palette, reverse_screen, true);
+            self.drawn_cursor = Some((cur_c, cur_r));
+        }
+
+        vt.clear_dirty();
     }
 }
 

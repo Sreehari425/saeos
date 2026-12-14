@@ -64,7 +64,11 @@ pub fn exec_inherit(path: &str, args: &[&str]) -> Errno {
     execve(path, args, crate::env::raw_environment())
 }
 
-/// How a child ended.
+pub const WNOHANG: u64 = raw::WNOHANG;
+pub const WUNTRACED: u64 = 2;
+pub const WCONTINUED: u64 = 8;
+
+/// How a child ended or changed job-control state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExitStatus(pub i32);
 
@@ -76,12 +80,30 @@ impl ExitStatus {
 
     /// The signal that killed it, if any.
     pub fn signal(self) -> Option<i32> {
+        if self.stopped().is_some() || self.continued() {
+            return None;
+        }
         raw::killed_by(self.0)
+    }
+
+    /// The signal that stopped it (`WIFSTOPPED`), if any.
+    pub fn stopped(self) -> Option<i32> {
+        ((self.0 & 0xff) == 0x7f).then_some((self.0 >> 8) & 0xff)
+    }
+
+    /// Whether the child was resumed by `SIGCONT` (`WIFCONTINUED`).
+    pub fn continued(self) -> bool {
+        self.0 == 0xffff
     }
 
     pub fn success(self) -> bool {
         self.code() == Some(0)
     }
+}
+
+/// Send `signal` to process `pid` (or process group `-pgid` when negative).
+pub fn kill(pid: i64, signal: i32) -> Result<()> {
+    check(unsafe { raw::syscall3(raw::nr::KILL, pid as u64, signal as u64, 0) }).map(|_| ())
 }
 
 /// End a direct child without letting it mask or catch the signal.
@@ -95,6 +117,15 @@ pub fn wait(pid: Option<u64>) -> Result<(u64, ExitStatus)> {
     let target = pid.map_or(-1, |pid| pid as i64);
     let child = check(raw::wait4(target, &mut status, 0))?;
     Ok((child, ExitStatus(status)))
+}
+
+/// Wait with explicit `wait4` target and options (`WNOHANG | WUNTRACED | WCONTINUED`).
+pub fn wait_options(target: i64, options: u64) -> Result<Option<(u64, ExitStatus)>> {
+    let mut status = 0;
+    match check(raw::wait4(target, &mut status, options))? {
+        0 => Ok(None),
+        child => Ok(Some((child, ExitStatus(status)))),
+    }
 }
 
 /// Like [`wait`], but `None` if no such child has ended yet.

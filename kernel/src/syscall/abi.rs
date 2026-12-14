@@ -161,6 +161,12 @@ pub fn exit_status_word(status: i32) -> i32 {
     }
 }
 
+pub const fn stopped_status_word(signal: i32) -> i32 {
+    ((signal & 0xff) << 8) | 0x7f
+}
+
+pub const CONTINUED_STATUS_WORD: i32 = 0xffff;
+
 /// How an `ioctl` request moves its argument, from the `_IOC` encoding
 /// (`include/uapi/asm-generic/ioctl.h`): bits 30-31 the direction, 16-29
 /// the size.
@@ -208,22 +214,32 @@ pub const TCIOFLUSH: u64 = 2;
 pub const TIOCSCTTY: u64 = 0x540e;
 pub const TIOCGPGRP: u64 = 0x540f;
 pub const TIOCSPGRP: u64 = 0x5410;
+pub const TIOCOUTQ: u64 = 0x5411;
 pub const SAEOS_CONSOLE_RENEW: u64 = 0x5341_4501;
+pub const SAEOS_TTY_INDEX: u64 = 0x5341_4502;
 pub const ECHO: u32 = 0o10;
 pub const TIOCGWINSZ: u64 = 0x5413;
 pub const TIOCSWINSZ: u64 = 0x5414;
+pub const FIONREAD: u64 = 0x541b;
+pub const TIOCNOTTY: u64 = 0x5422;
+pub const TIOCGSID: u64 = 0x5429;
 pub const WINSIZE_SIZE: usize = 8;
 pub const TIOCGPTN: u64 = 0x8004_5430;
 pub const TIOCSPTLCK: u64 = 0x4004_5431;
+pub const VT_GETSTATE: u64 = 0x5603;
+pub const VT_ACTIVATE: u64 = 0x5606;
+pub const VT_WAITACTIVE: u64 = 0x5607;
+pub const KDSETMODE: u64 = 0x4b3a;
+pub const KDGETMODE: u64 = 0x4b3b;
 
 /// `sizeof(struct termios)` as the kernel copies it (x86_64).
 pub const TERMIOS_SIZE: usize = 36;
 
-/// Terminal settings for `TCGETS`: canonical mode with echo, the
-/// editing characters `drivers/tty.rs` implements, CR mapped to NL on
-/// input and NL to CR-NL on output. Echo is configurable.
+/// Terminal settings for `TCGETS`: Linux-compatible canonical mode defaults.
 pub fn terminal_termios(echo: bool) -> [u8; TERMIOS_SIZE] {
     const ICRNL: u32 = 0o400;
+    const IXON: u32 = 0o2000;
+    const IUTF8: u32 = 0o40000;
     const OPOST: u32 = 0o1;
     const ONLCR: u32 = 0o4;
     const B38400: u32 = 0o17;
@@ -233,22 +249,32 @@ pub fn terminal_termios(echo: bool) -> [u8; TERMIOS_SIZE] {
     const ICANON: u32 = 0o2;
     const ECHOE: u32 = 0o20;
     const ECHOK: u32 = 0o40;
+    const ECHOCTL: u32 = 0o1000;
+    const ECHOKE: u32 = 0o4000;
+    const IEXTEN: u32 = 0o100000;
     let mut termios = [0u8; TERMIOS_SIZE];
-    termios[0..4].copy_from_slice(&ICRNL.to_le_bytes()); // c_iflag
+    termios[0..4].copy_from_slice(&(ICRNL | IXON | IUTF8).to_le_bytes()); // c_iflag
     termios[4..8].copy_from_slice(&(OPOST | ONLCR).to_le_bytes()); // c_oflag
     termios[8..12].copy_from_slice(&(B38400 | CS8 | CREAD).to_le_bytes()); // c_cflag
-    let local_flags = ISIG | ICANON | ECHOE | ECHOK | if echo { ECHO } else { 0 };
+    let local_flags =
+        ISIG | ICANON | ECHOE | ECHOK | ECHOCTL | ECHOKE | IEXTEN | if echo { ECHO } else { 0 };
     termios[12..16].copy_from_slice(&local_flags.to_le_bytes()); // c_lflag
     // c_line = 0; c_cc[]: VINTR, VQUIT, VERASE, VKILL, VEOF, VTIME, VMIN,
-    // ..., VWERASE (index 14).
+    // VSWTC, VSTART, VSTOP, VSUSP, VEOL, VREPRINT, VDISCARD, VWERASE, VLNEXT, VEOL2.
     let control = &mut termios[17..];
-    control[0] = 0x03;
-    control[1] = 0x1c;
-    control[2] = 0x7f;
-    control[3] = 0x15;
-    control[4] = 0x04;
-    control[6] = 1;
-    control[14] = 0x17;
+    control[0] = 0x03; // VINTR (^C)
+    control[1] = 0x1c; // VQUIT (^\)
+    control[2] = 0x7f; // VERASE (DEL)
+    control[3] = 0x15; // VKILL (^U)
+    control[4] = 0x04; // VEOF (^D)
+    control[6] = 1; // VMIN
+    control[8] = 0x11; // VSTART (^Q)
+    control[9] = 0x13; // VSTOP (^S)
+    control[10] = 0x1a; // VSUSP (^Z)
+    control[12] = 0x12; // VREPRINT (^R)
+    control[13] = 0x0f; // VDISCARD (^O)
+    control[14] = 0x17; // VWERASE (^W)
+    control[15] = 0x16; // VLNEXT (^V)
     termios
 }
 

@@ -150,7 +150,7 @@ def password_login(runner, image, prompt, identity):
 def console_interrupts(guest, prompt):
     guest.command("export CONSOLE_TEST=same-shell", prompt)
     for action in ("sleep", "spin", "read", "wait"):
-        guest.command(f"/test/bin/usertest foreground {action}", b"foreground ready\n")
+        guest.command(f"/test/bin/usertest foreground {action}", b"foreground ready")
         # Let the test reach its syscall or spin loop after printing readiness.
         time.sleep(0.15)
         if action == "read":
@@ -216,7 +216,7 @@ def split_terminals(runner, image, monitor, prompt, identity):
 
         guest.type_keyboard("/test/bin/usertest foreground tty1-sleep\n")
         expect_file(guest, prompt, "tty1-ready", b"ready")
-        guest.command("/test/bin/usertest foreground sleep", b"foreground ready\n")
+        guest.command("/test/bin/usertest foreground sleep", b"foreground ready")
         time.sleep(0.15)
         guest.send(b"\x03")
         assert b"killed by SIGINT" in guest.expect(prompt, timeout=5)

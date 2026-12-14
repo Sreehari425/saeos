@@ -69,14 +69,33 @@ impl Input {
     fn report(&mut self, report: &[u8]) {
         match self {
             #[cfg(feature = "usb-keyboard")]
-            Self::Keyboard(keys) => keys.report(report, |byte| {
-                physical_tty::push_input(Backend::Display, byte);
-            }),
+            Self::Keyboard(keys) => {
+                let modes = physical_tty::active_vt_key_modes();
+                keys.report_at(report, time::ticks(), modes, |bytes| {
+                    physical_tty::push_input_slice(Backend::Display(0), bytes);
+                });
+            }
             #[cfg(feature = "usb-mouse")]
             Self::Mouse(mouse) => {
                 if let Some(motion) = crate::drivers::mouse_packet::usb(report) {
                     mouse.report(motion);
                 }
+            }
+        }
+    }
+
+    fn tick(&mut self, now_ms: u64) {
+        match self {
+            #[cfg(feature = "usb-keyboard")]
+            Self::Keyboard(keys) => {
+                let modes = physical_tty::active_vt_key_modes();
+                keys.tick(now_ms, modes, |bytes| {
+                    physical_tty::push_input_slice(Backend::Display(0), bytes);
+                });
+            }
+            #[cfg(feature = "usb-mouse")]
+            Self::Mouse(_) => {
+                let _ = now_ms;
             }
         }
     }

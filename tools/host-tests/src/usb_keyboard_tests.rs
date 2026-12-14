@@ -65,8 +65,46 @@ fn keyboard_decodes_presses_modifiers_and_recovery_from_bad_reports() {
     report(&[0, 0, 7, 0, 0, 0, 0, 0]); // D, Ctrl released.
     report(&[0, 1, 8, 0, 0, 0, 0, 0]); // Reserved byte set.
     report(&[0, 0, 8]); // Truncated.
-    report(&[0, 0, 42, 40, 43, 41, 0, 0]); // Backspace, Enter, Tab, Escape.
-    assert_eq!(input, b"A!aB\x03D\x08\n\t\x1b");
+    report(&[0, 0, 42, 40, 43, 41, 0, 0]); // Backspace (DEL), Enter (CR), Tab, Escape.
+    assert_eq!(input, b"A!aB\x03D\x7f\r\t\x1b");
+}
+
+#[test]
+fn keyboard_decodes_arrows_fkeys_alt_and_software_repeat() {
+    use crate::keymap::KeyModes;
+
+    let mut keyboard = Keys::default();
+    let mut input = Vec::new();
+    let modes = KeyModes::default();
+
+    // Up arrow (HID 0x52) at t=100ms, then repeat ticks at 200ms (no), 350ms (yes), 385ms (yes).
+    keyboard.report_at(&[0, 0, 0x52, 0, 0, 0, 0, 0], 100, modes, |s| {
+        input.extend_from_slice(s);
+    });
+    assert_eq!(input, b"\x1b[A");
+    keyboard.tick(200, modes, |s| input.extend_from_slice(s));
+    assert_eq!(input, b"\x1b[A");
+    keyboard.tick(350, modes, |s| input.extend_from_slice(s));
+    assert_eq!(input, b"\x1b[A\x1b[A");
+    keyboard.tick(385, modes, |s| input.extend_from_slice(s));
+    assert_eq!(input, b"\x1b[A\x1b[A\x1b[A");
+
+    // Release stops repeat.
+    keyboard.report_at(&[0, 0, 0, 0, 0, 0, 0, 0], 400, modes, |s| {
+        input.extend_from_slice(s);
+    });
+    keyboard.tick(500, modes, |s| input.extend_from_slice(s));
+    assert_eq!(input, b"\x1b[A\x1b[A\x1b[A");
+
+    // Alt+b (modifier 0x04, HID 0x05) and F1 (HID 0x3a).
+    input.clear();
+    keyboard.report_at(&[0x04, 0, 0x05, 0, 0, 0, 0, 0], 510, modes, |s| {
+        input.extend_from_slice(s);
+    });
+    keyboard.report_at(&[0, 0, 0x3a, 0, 0, 0, 0, 0], 520, modes, |s| {
+        input.extend_from_slice(s);
+    });
+    assert_eq!(input, b"\x1bb\x1b[[A");
 }
 
 #[test]

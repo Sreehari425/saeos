@@ -28,8 +28,109 @@ pub(super) fn run() -> i32 {
     exec_descriptors();
     read_timers();
     resize_signals();
+    job_control_and_dev_tty();
     super::say(b"usertest: terminal-io PASS\n");
     0
+}
+
+fn job_control_and_dev_tty() {
+    use libsaeos::signal::{SIGCONT, SIGQUIT, SIGTSTP};
+
+    // 1. /dev/tty returns ENXIO without a controlling terminal, then works after TIOCSCTTY.
+    let (master, slave, _) = pair(0);
+    let child = spawn(|| {
+        close(master);
+        process::setsid().unwrap();
+        assert_eq!(open(b"/dev/tty\0", raw::O_RDWR), -i64::from(Errno::ENXIO.0));
+        tty::attach_controlling(slave).unwrap();
+        let pid = process::id() as i32;
+        assert_eq!(tty::session_id(slave).unwrap(), pid);
+        let ctty = open(b"/dev/tty\0", raw::O_RDWR);
+        assert!(ctty >= 0, "open /dev/tty after TIOCSCTTY");
+        let ctty = ctty as u32;
+        assert_eq!(write(ctty, b"ok"), 2);
+        // Session leader in foreground receives SIGHUP on TIOCNOTTY (POSIX/Linux).
+        signal::set_action(SIGHUP, Disposition::Ignore, SignalSet::EMPTY).unwrap();
+        tty::detach_controlling(ctty).unwrap();
+        assert_eq!(open(b"/dev/tty\0", raw::O_RDWR), -i64::from(Errno::ENXIO.0));
+        close(ctty);
+        close(slave);
+        0
+    });
+    close(slave);
+    let mut buf = [0u8; 4];
+    assert_eq!(read(master, &mut buf[..2]), 2);
+    assert_eq!(&buf[..2], b"ok");
+    assert_eq!(wait_for(child, FAILURE), 0);
+    close(master);
+
+    // 2. FIONREAD + SIGTSTP (^Z) / WUNTRACED / SIGCONT / WCONTINUED / SIGQUIT (^\).
+    let (master, slave, _) = pair(0);
+    let session = spawn(|| {
+        close(master);
+        process::setsid().unwrap();
+        tty::attach_controlling(slave).unwrap();
+
+        let worker = spawn(|| {
+            process::setpgid(0, 0).unwrap();
+            tty::set_foreground_group(slave, process::id() as i32).unwrap();
+            assert_eq!(write(slave, b"R"), 1);
+            loop {
+                time::sleep(20 * MS);
+            }
+        });
+        // Wait for worker to stop on Ctrl-Z (SIGTSTP).
+        let worker_u64 = worker as u64;
+        let (stopped_pid, st) = process::wait_options(worker, process::WUNTRACED)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stopped_pid, worker_u64);
+        assert_eq!(st.stopped(), Some(SIGTSTP));
+
+        // Resume with SIGCONT and observe WCONTINUED.
+        process::kill(-worker, SIGCONT).unwrap();
+        let (cont_pid, st) = process::wait_options(worker, process::WCONTINUED)
+            .unwrap()
+            .unwrap();
+        assert_eq!(cont_pid, worker_u64);
+        assert!(st.continued());
+
+        // Signal readiness for Ctrl-\ (SIGQUIT).
+        assert_eq!(write(slave, b"Q"), 1);
+        let (quit_pid, st) = process::wait(Some(worker_u64)).unwrap();
+        assert_eq!(quit_pid, worker_u64);
+        assert_eq!(st.signal(), Some(SIGQUIT));
+        close(slave);
+        0
+    });
+    close(slave);
+    let mut m = [0u8; 1];
+    assert_eq!(read(master, &mut m), 1);
+    assert_eq!(&m, b"R");
+    time::sleep(30 * MS);
+    assert_eq!(write(master, b"\x1a"), 1); // Ctrl-Z -> SIGTSTP
+    // Drain echo until 'Q' arrives.
+    loop {
+        assert_eq!(read(master, &mut m), 1);
+        if m[0] == b'Q' {
+            break;
+        }
+    }
+    time::sleep(20 * MS);
+    assert_eq!(write(master, b"\x1c"), 1); // Ctrl-\ -> SIGQUIT
+    assert_eq!(wait_for(session, FAILURE), 0);
+    close(master);
+
+    // 3. FIONREAD on PTY slave.
+    let (master, slave, _) = pair(0);
+    assert_eq!(tty::in_queue_bytes(slave).unwrap(), 0);
+    assert_eq!(write(master, b"abc\n"), 4);
+    assert_eq!(tty::in_queue_bytes(slave).unwrap(), 4);
+    let mut drain = [0u8; 8];
+    assert_eq!(read(slave, &mut drain), 4);
+    assert_eq!(tty::in_queue_bytes(slave).unwrap(), 0);
+    close(master);
+    close(slave);
 }
 
 fn exec_descriptors() {

@@ -368,7 +368,7 @@ pub(crate) fn legacy_gpu_in_use() -> bool {
     })
 }
 
-pub(crate) fn prune_parked_seats(live: [u64; 2]) {
+pub(crate) fn prune_parked_seats(live: &[u64]) {
     let gpus = DISPLAYS.lock().gpus.clone();
     for (_, controller) in gpus {
         controller
@@ -379,7 +379,7 @@ pub(crate) fn prune_parked_seats(live: [u64; 2]) {
     }
 }
 
-pub(crate) fn switch_seat(active: u64, live: [u64; 2]) {
+pub(crate) fn switch_seat(active: u64, live: &[u64]) {
     let gpus = DISPLAYS.lock().gpus.clone();
     for (_, controller) in gpus {
         let mut state = controller.idle();

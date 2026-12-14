@@ -70,6 +70,8 @@ pub mod klog_ring;
 #[cfg(test)]
 mod libsaeos_tests;
 #[cfg(test)]
+mod line_edit_tests;
+#[cfg(test)]
 #[path = "../../../kernel/src/mm/mapping_model.rs"]
 mod mapping_model;
 #[cfg(test)]
@@ -88,6 +90,8 @@ mod pci_tests;
 pub mod refcount;
 #[cfg(test)]
 mod resample_tests;
+#[path = "../../../userspace/sh/src/line_edit.rs"]
+pub mod sh_line_edit;
 #[path = "../../../userspace/sh/src/parse.rs"]
 pub mod sh_parse;
 #[cfg(test)]
@@ -210,6 +214,8 @@ mod ext2_tests;
 #[path = "../../../kernel/src/drivers/keymap.rs"]
 mod keymap;
 #[cfg(test)]
+mod keymap_tests;
+#[cfg(test)]
 mod mouse_tests;
 #[cfg(test)]
 mod usb_keyboard_tests;
@@ -219,6 +225,11 @@ mod user_c_types;
 #[cfg(test)]
 #[path = "../../../userspace/libsaeos/src/fstab.rs"]
 mod user_fstab;
+#[cfg(test)]
+#[path = "../../../kernel/src/drivers/vt.rs"]
+mod vt;
+#[cfg(test)]
+mod vt_tests;
 
 #[cfg(feature = "crypto-user-api")]
 #[path = "../../../kernel/src/crypto/mod.rs"]

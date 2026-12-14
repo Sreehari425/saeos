@@ -630,15 +630,17 @@ fn exit_and_wait4() {
         "pid -1: any child"
     );
     assert_eq!(world.call(WAIT4, &[4, 0, 0, 0]), errno(Errno::ECHILD));
+    // WUNTRACED and WCONTINUED are accepted; unknown options return EINVAL.
+    assert_eq!(world.call(WAIT4, &[9, 0, 2, 0]), 9);
     assert_eq!(
-        world.call(WAIT4, &[9, 0, 2, 0]),
+        world.call(WAIT4, &[9, 0, 0x100, 0]),
         errno(Errno::EINVAL),
-        "WUNTRACED"
+        "unknown wait4 option"
     );
     assert_eq!(
         world.call(WAIT4, &[0, 0, 0, 0]),
-        errno(Errno::EINVAL),
-        "process group"
+        errno(Errno::ECHILD),
+        "process group with no matching child"
     );
     // A status pointer outside the user half is refused before waiting; one
     // that is merely unmapped fails after the child is collected, as on
@@ -653,7 +655,7 @@ fn exit_and_wait4() {
     );
     assert_eq!(
         *world.process.waited.borrow(),
-        [Some(9), None, Some(4), Some(9)]
+        [Some(9), None, Some(4), Some(9), Some(9)]
     );
 }
 
@@ -1119,7 +1121,7 @@ fn termios_echo_control_flushes_typeahead_without_echoing_it() {
     let device = file.inode.as_any().downcast_ref::<ConsoleFile>().unwrap();
     device.feed_input(b"sae\ntypeahead\n");
     assert_eq!(world.call(READ, &[console, BASE + 100, 256]), 4);
-    assert_eq!(device.take_output(), b"sae\n");
+    assert_eq!(device.take_output(), b"sae\r\n");
 
     let off = world.put(400, &abi::terminal_termios(false));
     assert_eq!(world.call(IOCTL, &[console, abi::TCSETSF, off]), 0);
@@ -1138,7 +1140,46 @@ fn termios_echo_control_flushes_typeahead_without_echoing_it() {
     device.feed_input(b"kept\n");
     assert_eq!(world.call(IOCTL, &[console, abi::TCSETS, on]), 0);
     assert_eq!(world.call(READ, &[console, BASE + 100, 256]), 5);
-    assert_eq!(device.take_output(), b"kept\n");
+    assert_eq!(device.take_output(), b"kept\r\n");
+}
+
+#[test]
+fn dev_tty_and_fionread_and_tiocgsid_work() {
+    use crate::fs::devfs::ConsoleFile;
+
+    let world = World::new();
+    // Before attaching a controlling terminal, /dev/tty returns ENXIO.
+    assert_eq!(
+        world.call(OPEN, &[world.string(0, "/dev/tty"), abi::O_RDWR]),
+        errno(Errno::ENXIO)
+    );
+    let console = world.call(OPEN, &[world.string(16, "/dev/console"), abi::O_RDWR]) as u64;
+    assert_eq!(world.call(SETSID, &[]), 5);
+    assert_eq!(world.call(IOCTL, &[console, abi::TIOCSCTTY, 0]), 0);
+    // TIOCGSID reports session id 5.
+    assert_eq!(world.call(IOCTL, &[console, abi::TIOCGSID, BASE + 100]), 0);
+    assert_eq!(
+        i32::from_le_bytes(world.user(100, 4).try_into().unwrap()),
+        5
+    );
+    // Opening /dev/tty now succeeds and shares the controlling terminal!
+    let dev_tty = world.call(OPEN, &[world.string(0, "/dev/tty"), abi::O_RDWR]) as u64;
+    let file = world.files.get(console as u32).unwrap();
+    let device = file.inode.as_any().downcast_ref::<ConsoleFile>().unwrap();
+    device.feed_input(b"hello\n");
+    assert_eq!(world.call(IOCTL, &[dev_tty, abi::FIONREAD, BASE + 120]), 0);
+    assert_eq!(
+        i32::from_le_bytes(world.user(120, 4).try_into().unwrap()),
+        6
+    );
+    // TIOCNOTTY detaches the controlling terminal; subsequent /dev/tty opens return ENXIO.
+    assert_eq!(world.call(IOCTL, &[dev_tty, abi::TIOCNOTTY, 0]), 0);
+    assert_eq!(world.call(READ, &[dev_tty, BASE + 200, 32]), 6);
+    assert_eq!(world.user(200, 6), b"hello\n");
+    assert_eq!(
+        world.call(OPEN, &[world.string(0, "/dev/tty"), abi::O_RDWR]),
+        errno(Errno::ENXIO)
+    );
 }
 
 #[test]

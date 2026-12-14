@@ -68,6 +68,9 @@ pub trait ProcessOps {
     fn signal_process(&self, _pid: u64, _signal: i32) -> Result<(), Errno> {
         Err(Errno::EOPNOTSUPP)
     }
+    fn signal_group(&self, _pgid: u64, _signal: i32) -> Result<(), Errno> {
+        Err(Errno::EOPNOTSUPP)
+    }
     fn set_signal_mask(&self, mask: u64);
     fn credentials(&self) -> Credentials;
     fn file_creation_mask(&self, _replacement: Option<u16>) -> u16 {
@@ -77,6 +80,16 @@ pub trait ProcessOps {
     /// Wait for a child (`None`: any child) to exit; returns its pid and
     /// exit status, or `None` with `no_hang` when none has exited yet.
     fn wait(&self, pid: Option<u64>, no_hang: bool) -> Result<Option<(u64, i32)>, Errno>;
+    /// Extended `wait4`: returns `(child_pid, raw_wait_status_word)`.
+    fn wait_options(&self, target: i64, options: u64) -> Result<Option<(u64, i32)>, Errno> {
+        let pid = match target {
+            -1 => None,
+            p if p > 0 => Some(p as u64),
+            _ => return Err(Errno::ECHILD),
+        };
+        self.wait(pid, options & 1 != 0)
+            .map(|res| res.map(|(child, code)| (child, abi::exit_status_word(code))))
+    }
     /// `fork`: the child's pid (the child itself sees 0).
     fn fork(&self) -> Result<u64, Errno>;
     /// Replace the program; on success the syscall returns into the new
@@ -349,13 +362,7 @@ pub fn dispatch<M: UserMemory>(context: &Context<M>, number: u64, args: [u64; 6]
         EXIT => return Outcome::ExitThread((a0 & 0xff) as i32),
         EXIT_GROUP => return Outcome::ExitGroup((a0 & 0xff) as i32),
         WAIT4 => wait4(context, a0, a1, a2, a3),
-        KILL if a0 > 0 && a0 <= i32::MAX as u64 && a1 == 9 => {
-            context.process.terminate_child(a0).map(|()| 0)
-        }
-        KILL if a0 > 0 && a0 <= i32::MAX as u64 && a1 <= 64 => {
-            context.process.signal_process(a0, a1 as i32).map(|()| 0)
-        }
-        KILL => Err(Errno::EINVAL),
+        KILL => kill_syscall(context, a0 as i64, a1),
         RENAME => path(context, a0)
             .and_then(|old| Ok((old, path(context, a1)?)))
             .and_then(|(old, new)| {
@@ -1118,9 +1125,56 @@ fn ioctl<M: UserMemory>(
             abi::TCSBRK => {
                 console.check_current()?;
             }
-            abi::TCXONC => {
+            abi::TCXONC => console.flow_control(argument)?,
+            abi::FIONREAD => {
+                let count = console.in_queue_bytes()?;
+                context.memory.write(argument, &count.to_le_bytes())?;
+            }
+            abi::TIOCOUTQ => {
+                let count = console.out_queue_bytes()?;
+                context.memory.write(argument, &count.to_le_bytes())?;
+            }
+            abi::SAEOS_TTY_INDEX => {
+                let id = console.tty_device_id()?;
+                context.memory.write(argument, &id.to_le_bytes())?;
+            }
+            #[cfg(not(host_model))]
+            abi::VT_GETSTATE => {
                 console.check_current()?;
-                if argument > 3 {
+                let active = (crate::drivers::seat::active_vt() + 1) as u16;
+                let mask = crate::drivers::seat::vt_state_mask();
+                let mut state = [0u8; 6];
+                state[0..2].copy_from_slice(&active.to_le_bytes());
+                state[4..6].copy_from_slice(&mask.to_le_bytes());
+                context.memory.write(argument, &state)?;
+            }
+            #[cfg(not(host_model))]
+            abi::VT_ACTIVATE => {
+                console.check_current()?;
+                if argument == 0 {
+                    return Err(Errno::EINVAL);
+                }
+                crate::drivers::seat::activate_vt((argument - 1) as usize)?;
+            }
+            #[cfg(not(host_model))]
+            abi::VT_WAITACTIVE => {
+                console.check_current()?;
+                if argument == 0 {
+                    return Err(Errno::EINVAL);
+                }
+                crate::drivers::seat::wait_active_vt((argument - 1) as usize)?;
+            }
+            #[cfg(not(host_model))]
+            abi::KDGETMODE => {
+                console.check_current()?;
+                let mode: i32 = i32::from(crate::drivers::seat::is_graphics_mode(
+                    crate::drivers::seat::active_vt(),
+                ));
+                context.memory.write(argument, &mode.to_le_bytes())?;
+            }
+            abi::KDSETMODE => {
+                console.check_current()?;
+                if argument > 1 {
                     return Err(Errno::EINVAL);
                 }
             }
@@ -1152,11 +1206,14 @@ fn ioctl<M: UserMemory>(
             abi::TCSBRK => {
                 let _ = slave.settings()?;
             }
-            abi::TCXONC => {
-                let _ = slave.settings()?;
-                if argument > 3 {
-                    return Err(Errno::EINVAL);
-                }
+            abi::TCXONC => slave.flow_control(argument)?,
+            abi::FIONREAD => {
+                let count = slave.in_queue_bytes()?;
+                context.memory.write(argument, &count.to_le_bytes())?;
+            }
+            abi::TIOCOUTQ => {
+                let count = slave.out_queue_bytes()?;
+                context.memory.write(argument, &count.to_le_bytes())?;
             }
             _ => return terminal_ioctl(context, slave, request, argument),
         }
@@ -1177,6 +1234,14 @@ fn ioctl<M: UserMemory>(
                 let mut bytes = [0; 4];
                 context.memory.read(argument, &mut bytes)?;
                 master.lock_slave(i32::from_le_bytes(bytes) != 0);
+            }
+            abi::FIONREAD => {
+                let count = master.in_queue_bytes()?;
+                context.memory.write(argument, &count.to_le_bytes())?;
+            }
+            abi::TIOCOUTQ => {
+                let count = master.out_queue_bytes()?;
+                context.memory.write(argument, &count.to_le_bytes())?;
             }
             _ => return Err(Errno::ENOTTY),
         }
@@ -1306,9 +1371,28 @@ fn terminal_ioctl<M: UserMemory>(
         abi::TIOCSCTTY if argument == 0 => {
             let pid = ProcessId(context.process.getpid());
             let job = context.process.job(0)?;
-            terminal.with_terminal(|state| state.attach(pid, job))?;
+            terminal.attach_controlling(pid, job)?;
         }
         abi::TIOCSCTTY => return Err(Errno::EPERM),
+        abi::TIOCNOTTY => {
+            let pid = ProcessId(context.process.getpid());
+            let caller = context.process.job(0)?;
+            let fg = terminal.with_terminal(|state| state.detach_controlling(pid, caller))?;
+            #[cfg(not(host_model))]
+            if let Some(job) = fg {
+                crate::scheduler::signal_group(job, crate::process::signals::SIGHUP);
+                crate::scheduler::signal_group(job, crate::process::signals::SIGCONT);
+            }
+            #[cfg(host_model)]
+            let _ = fg;
+        }
+        abi::TIOCGSID => {
+            let caller = context.process.job(0)?;
+            let sid = terminal.with_terminal(|state| state.session_id(caller))?;
+            context
+                .memory
+                .write(argument, &(sid.0 as i32).to_le_bytes())?;
+        }
         abi::TIOCGPGRP => {
             let caller = context.process.job(0)?;
             let group = terminal.with_terminal(|state| state.foreground(caller))?;
@@ -1544,6 +1628,33 @@ fn lseek<M: UserMemory>(
         .lseek(context.files, fd, offset as i64, abi::whence(whence)?)
 }
 
+fn kill_syscall<M: UserMemory>(context: &Context<M>, pid: i64, signal: u64) -> Result<u64, Errno> {
+    if signal > 64 {
+        return Err(Errno::EINVAL);
+    }
+    let sig = signal as i32;
+    if pid > 0 && pid <= i32::MAX as i64 {
+        if sig == 9 {
+            // Preserve direct-child fast path when caller is parent; fallback to signal_process.
+            match context.process.terminate_child(pid as u64) {
+                Ok(()) => return Ok(0),
+                Err(Errno::EPERM) | Err(Errno::EOPNOTSUPP) => {
+                    return context.process.signal_process(pid as u64, sig).map(|()| 0);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        context.process.signal_process(pid as u64, sig).map(|()| 0)
+    } else if pid == 0 {
+        let pgid = context.process.job(0)?.group.0;
+        context.process.signal_group(pgid, sig).map(|()| 0)
+    } else if pid < -1 && -pid <= i32::MAX as i64 {
+        context.process.signal_group((-pid) as u64, sig).map(|()| 0)
+    } else {
+        Err(Errno::EINVAL)
+    }
+}
+
 fn wait4<M: UserMemory>(
     context: &Context<M>,
     pid: u64,
@@ -1551,28 +1662,25 @@ fn wait4<M: UserMemory>(
     options: u64,
     _rusage: u64,
 ) -> Result<u64, Errno> {
-    // WUNTRACED, WCONTINUED and the like come with signals.
     const WNOHANG: u64 = 1;
-    if options & !WNOHANG != 0 {
+    const WUNTRACED: u64 = 2;
+    const WCONTINUED: u64 = 8;
+    if options & !(WNOHANG | WUNTRACED | WCONTINUED) != 0 {
         return Err(Errno::EINVAL);
     }
-    let pid = match pid as i64 {
-        -1 => None,
-        pid if pid > 0 => Some(pid as u64),
-        // Process groups do not exist yet.
-        _ => return Err(Errno::EINVAL),
-    };
+    let target = pid as i64;
+    if target < i64::from(i32::MIN) || target > i64::from(i32::MAX) {
+        return Err(Errno::EINVAL);
+    }
     if status != 0 {
         check_range(status, 4)?;
     }
-    let Some((child, code)) = context.process.wait(pid, options & WNOHANG != 0)? else {
-        // WNOHANG and no child has exited yet.
+    let Some((child, word)) = context.process.wait_options(target, options)? else {
+        // WNOHANG and no child state change is ready yet.
         return Ok(0);
     };
     if status != 0 {
-        context
-            .memory
-            .write(status, &abi::exit_status_word(code).to_le_bytes())?;
+        context.memory.write(status, &word.to_le_bytes())?;
     }
     Ok(child)
 }
@@ -1769,6 +1877,10 @@ mod kernel {
             crate::scheduler::signal_process(ProcessId(pid), signal)
         }
 
+        fn signal_group(&self, pgid: u64, signal: i32) -> Result<(), Errno> {
+            crate::scheduler::kill_process_group(ProcessId(pgid), signal)
+        }
+
         fn signal_mask(&self) -> u64 {
             crate::scheduler::current_signal_mask()
         }
@@ -1805,6 +1917,40 @@ mod kernel {
         fn wait(&self, pid: Option<u64>, no_hang: bool) -> Result<Option<(u64, i32)>, Errno> {
             crate::scheduler::wait_for_child(pid.map(ProcessId), no_hang)
                 .map(|ready| ready.map(|(child, status)| (child.0, status.0)))
+                .map_err(|error| match error {
+                    crate::scheduler::WaitError::NoChild => Errno::ECHILD,
+                    crate::scheduler::WaitError::Interrupted => Errno::EINTR,
+                })
+        }
+
+        fn wait_options(&self, target: i64, options: u64) -> Result<Option<(u64, i32)>, Errno> {
+            use crate::process::{WaitEvent, WaitOptions, WaitTarget};
+            let target = if target == -1 {
+                WaitTarget::Any
+            } else if target > 0 {
+                WaitTarget::Pid(ProcessId(target as u64))
+            } else if target == 0 {
+                WaitTarget::Pgid(self.job(0)?.group)
+            } else {
+                WaitTarget::Pgid(ProcessId((-target) as u64))
+            };
+            let opts = WaitOptions {
+                no_hang: options & 1 != 0,
+                untraced: options & 2 != 0,
+                continued: options & 8 != 0,
+            };
+            crate::scheduler::wait_for_child_options(target, opts)
+                .map(|ready| {
+                    ready.map(|event| match event {
+                        WaitEvent::Exited(pid, status) => {
+                            (pid.0, super::abi::exit_status_word(status.0))
+                        }
+                        WaitEvent::Stopped(pid, sig) => {
+                            (pid.0, super::abi::stopped_status_word(sig))
+                        }
+                        WaitEvent::Continued(pid) => (pid.0, super::abi::CONTINUED_STATUS_WORD),
+                    })
+                })
                 .map_err(|error| match error {
                     crate::scheduler::WaitError::NoChild => Errno::ECHILD,
                     crate::scheduler::WaitError::Interrupted => Errno::EINTR,

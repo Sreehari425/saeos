@@ -1,5 +1,6 @@
-//! Input and display ownership for the two local virtual terminals.
+//! Input and display ownership for the local virtual terminals.
 use crate::fs::inode::InodeKind;
+use crate::fs::physical_tty::NUM_VTS;
 use crate::fs::readiness::{POLLHUP, POLLIN};
 use crate::fs::{Errno, FsResult, Inode, Stat};
 use crate::process::Job;
@@ -18,7 +19,7 @@ static VT: AtomicUsize = AtomicUsize::new(0);
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 struct State {
-    leases: [Option<Weak<SeatFile>>; 2],
+    leases: [Option<Weak<SeatFile>>; NUM_VTS],
     target: usize,
     ticket: u64,
     applied: u64,
@@ -43,7 +44,7 @@ impl State {
 }
 
 static STATE: IrqSpinMutex<State> = IrqSpinMutex::new(State {
-    leases: [None, None],
+    leases: [const { None }; NUM_VTS],
     target: 0,
     ticket: 0,
     applied: 0,
@@ -52,8 +53,60 @@ static STATE: IrqSpinMutex<State> = IrqSpinMutex::new(State {
     acquiring: false,
 });
 
+pub(crate) fn active_vt() -> usize {
+    VT.load(Ordering::Acquire)
+}
+
 pub(crate) fn visible(vt: usize) -> bool {
     VT.load(Ordering::Acquire) == vt
+}
+
+pub(crate) fn is_graphics_mode(vt: usize) -> bool {
+    if vt >= NUM_VTS {
+        return false;
+    }
+    STATE.lock().leases[vt]
+        .as_ref()
+        .is_some_and(|lease| lease.strong_count() != 0)
+}
+
+pub(crate) fn vt_state_mask() -> u16 {
+    let mut mask = 0u16;
+    for i in 1..=NUM_VTS {
+        mask |= 1 << i;
+    }
+    mask
+}
+
+pub(crate) fn activate_vt(target: usize) -> FsResult<()> {
+    if target >= NUM_VTS || !crate::fs::physical_tty::local_vts() {
+        return Err(Errno::EINVAL);
+    }
+    let mut state = STATE.lock();
+    if state.target != target {
+        state.target = target;
+        state.ticket += 1;
+        state.handoff = true;
+        ACTIVE.store(NONE, Ordering::Release);
+        drop(state);
+        crate::scheduler::wake_io();
+    }
+    Ok(())
+}
+
+pub(crate) fn wait_active_vt(target: usize) -> FsResult<()> {
+    if target >= NUM_VTS || !crate::fs::physical_tty::local_vts() {
+        return Err(Errno::EINVAL);
+    }
+    crate::scheduler::wait_io(|| {
+        if VT.load(Ordering::Acquire) == target {
+            ControlFlow::Break(Ok(()))
+        } else if crate::scheduler::signal_pending() {
+            ControlFlow::Break(Err(Errno::EINTR))
+        } else {
+            ControlFlow::Continue(None)
+        }
+    })
 }
 
 pub(crate) fn permits(seat: u64) -> bool {
@@ -259,7 +312,8 @@ fn deliver(state: &State, kind: u32, fields: [u32; 3]) -> Option<Arc<SeatFile>> 
 
 // Set-1 scancodes, with bit 8 indicating an E0 prefix.
 pub(crate) fn key(code: u16, pressed: bool) -> bool {
-    let vt_key = matches!(code, 0x3b | 0x3c) && crate::fs::physical_tty::local_vts();
+    let vt_key =
+        (0x3b..0x3b + NUM_VTS as u16).contains(&code) && crate::fs::physical_tty::local_vts();
     let mut state = STATE.lock();
     let mask = match code {
         0x1d => 1,
@@ -273,7 +327,12 @@ pub(crate) fn key(code: u16, pressed: bool) -> bool {
     } else {
         state.modifiers &= !mask;
     }
-    if vt_key && state.modifiers & 3 != 0 && state.modifiers & 12 != 0 {
+    let has_ctrl = state.modifiers & 3 != 0;
+    let has_alt = state.modifiers & 12 != 0;
+    let text_mode = state.leases[state.target]
+        .as_ref()
+        .is_none_or(|lease| lease.strong_count() == 0);
+    if vt_key && has_alt && (has_ctrl || text_mode) {
         let target = usize::from(code - 0x3b);
         let switch = pressed && state.target != target;
         if switch {
@@ -369,16 +428,16 @@ fn worker() -> ! {
             if let Some(old) = live.iter().flatten().find(|lease| lease.id == previous) {
                 old.event(2, [0; 3], true);
             }
-            super::fb::switch_seat(id, ids);
+            super::fb::switch_seat(id, &ids);
             VT.store(target, Ordering::Release);
             if id == NONE {
-                super::console::release_screen();
+                super::console::release_screen_keep_vt();
                 crate::fs::physical_tty::redraw_vt(target);
             } else {
                 super::console::take_screen();
             }
         } else {
-            super::fb::prune_parked_seats(ids);
+            super::fb::prune_parked_seats(&ids);
         }
         let mut state = STATE.lock();
         state.applied = ticket;

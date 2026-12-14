@@ -1,14 +1,20 @@
+use crate::drivers::keymap::{self, Modifiers};
 use crate::fs::physical_tty::{self, Backend};
 use crate::sync::IrqSpinMutex;
 
 struct KeyboardState {
     lshift: bool,
     rshift: bool,
+    lctrl: bool,
+    rctrl: bool,
+    lalt: bool,
+    ralt: bool,
     caps_lock: bool,
-    /// Either Ctrl key (the right one arrives as E0 1D, and the E0 prefix
-    /// is ignored).
-    control: bool,
+    num_lock: bool,
+    scroll_lock: bool,
     extended: bool,
+    /// Remaining bytes of a `0xE1` Pause sequence to ignore.
+    pause_skip: u8,
 }
 
 impl KeyboardState {
@@ -16,9 +22,25 @@ impl KeyboardState {
         Self {
             lshift: false,
             rshift: false,
+            lctrl: false,
+            rctrl: false,
+            lalt: false,
+            ralt: false,
             caps_lock: false,
-            control: false,
+            num_lock: true,
+            scroll_lock: false,
             extended: false,
+            pause_skip: 0,
+        }
+    }
+
+    fn modifiers(&self) -> Modifiers {
+        Modifiers {
+            shift: self.lshift || self.rshift,
+            ctrl: self.lctrl || self.rctrl,
+            alt: self.lalt || self.ralt,
+            caps_lock: self.caps_lock,
+            num_lock: self.num_lock,
         }
     }
 }
@@ -101,62 +123,94 @@ unsafe fn wait_input_full() {
 pub fn handle_scancode(scancode: u8) {
     let mut state = KEYBOARD_STATE.lock();
 
+    if state.pause_skip > 0 {
+        state.pause_skip -= 1;
+        return;
+    }
+    if scancode == 0xe1 {
+        // Pause/Break sends 6 bytes: E1 1D 45 E1 9D C5.
+        state.pause_skip = 5;
+        return;
+    }
     if scancode == 0xe0 {
         state.extended = true;
         return;
     }
     let extended = core::mem::take(&mut state.extended);
+    let pressed = scancode & 0x80 == 0;
     let code = u16::from(scancode & 0x7f) | (u16::from(extended) << 8);
-    let captured = super::seat::key(code, scancode & 0x80 == 0);
+    let captured = super::seat::key(code, pressed);
 
-    // Check release events (high bit set = 0x80)
-    match scancode {
+    match code {
         0x2A => {
-            state.lshift = true;
-            return;
-        }
-        0xAA => {
-            state.lshift = false;
+            state.lshift = pressed;
             return;
         }
         0x36 => {
-            state.rshift = true;
-            return;
-        }
-        0xB6 => {
-            state.rshift = false;
-            return;
-        }
-        0x3A => {
-            state.caps_lock = !state.caps_lock;
+            state.rshift = pressed;
             return;
         }
         0x1D => {
-            state.control = true;
+            state.lctrl = pressed;
             return;
         }
-        0x9D => {
-            state.control = false;
+        0x11D => {
+            state.rctrl = pressed;
+            return;
+        }
+        0x38 => {
+            state.lalt = pressed;
+            return;
+        }
+        0x138 => {
+            state.ralt = pressed;
+            return;
+        }
+        0x3A => {
+            if pressed {
+                state.caps_lock = !state.caps_lock;
+            }
+            return;
+        }
+        0x45 => {
+            if pressed {
+                state.num_lock = !state.num_lock;
+            }
+            return;
+        }
+        0x46 => {
+            if pressed {
+                state.scroll_lock = !state.scroll_lock;
+            }
             return;
         }
         _ => {}
     }
 
-    if scancode & 0x80 != 0 {
-        // Other key release event, ignore
+    if !pressed || captured {
         return;
     }
 
-    let byte = super::keymap::translate(
-        scancode,
-        state.lshift || state.rshift,
-        state.caps_lock,
-        state.control,
-    );
+    let mods = state.modifiers();
     drop(state);
-    if let Some(byte) = byte
-        && !captured
-    {
-        physical_tty::push_input(Backend::Display, byte);
+
+    // Linux console scrollback: Shift+PageUp / Shift+PageDown.
+    if mods.shift && !mods.ctrl && !mods.alt {
+        match code {
+            0x149 => {
+                physical_tty::scroll_active_vt(12);
+                return;
+            }
+            0x151 => {
+                physical_tty::scroll_active_vt(-12);
+                return;
+            }
+            _ => {}
+        }
+    }
+
+    let modes = physical_tty::active_vt_key_modes();
+    if let Some(output) = keymap::translate(code, mods, modes) {
+        physical_tty::push_input_slice(Backend::Display(0), output.as_slice());
     }
 }

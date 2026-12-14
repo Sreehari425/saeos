@@ -33,7 +33,7 @@ pub enum ProcessError {
 
 #[path = "process/signals.rs"]
 pub mod signals;
-use signals::{SIGHUP, SIGINT, SIGWINCH, Signals};
+use signals::{SIGCHLD, SIGCONT, SIGHUP, SIGINT, SIGKILL, SIGWINCH, Signals, is_stop_signal};
 
 #[cfg(not(host_model))]
 #[derive(Clone)]
@@ -80,6 +80,12 @@ pub struct ProcessControlBlock {
     pub job: Job,
     pub has_execed: bool,
     pub signals: Signals,
+    /// True while the process is stopped by a job-control stop signal.
+    pub stopped: bool,
+    /// Unreported stop signal for `wait4(..., WUNTRACED)`.
+    pub stop_signal: Option<i32>,
+    /// Unreported continue event for `wait4(..., WCONTINUED)`.
+    pub continued: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -123,6 +129,9 @@ impl ProcessControlBlock {
             },
             has_execed: false,
             signals: Signals::default(),
+            stopped: false,
+            stop_signal: None,
+            continued: false,
         }
     }
 
@@ -138,16 +147,40 @@ impl ProcessControlBlock {
             .next_pending_for(thread_pending, blocked)
             .filter(|&signal| {
                 let action = self.signals.action(signal);
-                action.handler == 0 && !action.ignores(signal)
+                action.handler == 0 && !action.ignores(signal) && !is_stop_signal(signal)
             })
     }
 
     pub fn termination_pending(&self) -> Option<i32> {
         self.signals.next_pending().filter(|&signal| {
             let action = self.signals.action(signal);
-            action.handler == 0 && !action.ignores(signal)
+            action.handler == 0 && !action.ignores(signal) && !is_stop_signal(signal)
         })
     }
+}
+
+/// Target selector for `wait4(pid, ...)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitTarget {
+    Any,
+    Pid(ProcessId),
+    Pgid(ProcessId),
+}
+
+/// Options for `wait4(..., options, ...)`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WaitOptions {
+    pub no_hang: bool,
+    pub untraced: bool,
+    pub continued: bool,
+}
+
+/// Event returned by `wait4`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaitEvent {
+    Exited(ProcessId, ExitStatus),
+    Stopped(ProcessId, i32),
+    Continued(ProcessId),
 }
 
 pub struct ProcessTable {
@@ -552,6 +585,10 @@ impl ProcessTable {
         self.signal_matching(SIGINT, |process| process.job == job)
     }
 
+    pub fn signal_group(&mut self, job: Job, signal: i32) -> Vec<TaskId> {
+        self.signal_matching(signal, |process| process.job == job)
+    }
+
     pub fn resize_group(&mut self, job: Job) -> Vec<TaskId> {
         self.signal_matching(SIGWINCH, |process| process.job == job)
     }
@@ -563,20 +600,102 @@ impl ProcessTable {
         })
     }
 
+    /// POSIX orphaned process group check: a group is orphaned iff no member
+    /// has a parent in a different group of the same session.
+    pub fn is_orphaned_group(&self, job: Job) -> bool {
+        !self.processes.iter().any(|process| {
+            process.exit_status.is_none()
+                && process.job == job
+                && process.parent.is_some_and(|parent_id| {
+                    self.process(parent_id).is_some_and(|parent| {
+                        parent.exit_status.is_none()
+                            && parent.job.session == job.session
+                            && parent.job.group != job.group
+                    })
+                })
+        })
+    }
+
+    /// Mark `pid` stopped by `signal`, queueing `SIGCHLD` to its parent.
+    pub fn mark_stopped(&mut self, pid: ProcessId, signal: i32) -> Vec<TaskId> {
+        let (parent, siblings) = match self.process_mut(pid) {
+            Some(process) if process.exit_status.is_none() && pid != INIT_PID => {
+                process.stopped = true;
+                process.stop_signal = Some(signal);
+                process.continued = false;
+                (process.parent, process.threads.clone())
+            }
+            _ => return Vec::new(),
+        };
+        let mut wake = siblings;
+        if let Some(parent_id) = parent
+            && let Some(parent_proc) = self.process_mut(parent_id)
+            && parent_proc.exit_status.is_none()
+            && parent_proc.signals.queue_process(SIGCHLD)
+        {
+            wake.extend_from_slice(&parent_proc.threads);
+        }
+        wake
+    }
+
+    /// Queue `signal` to `process` (handling `SIGCONT` immediate resume and `SIGKILL` resume).
+    pub fn queue_signal_to(&mut self, pid: ProcessId, signal: i32) -> Vec<TaskId> {
+        let mut wake = Vec::new();
+        let mut notify_parent = None;
+        if let Some(process) = self.process_mut(pid) {
+            if process.exit_status.is_some() {
+                return wake;
+            }
+            if process.id == INIT_PID
+                && (signal == SIGKILL
+                    || (process.signals.action(signal).handler == 0
+                        && !process.signals.action(signal).ignores(signal)))
+            {
+                return wake;
+            }
+            if signal == SIGCONT && process.stopped {
+                process.stopped = false;
+                process.stop_signal = None;
+                process.continued = true;
+                notify_parent = process.parent;
+                wake.extend_from_slice(&process.threads);
+            } else if signal == SIGKILL && process.stopped {
+                process.stopped = false;
+                process.stop_signal = None;
+                wake.extend_from_slice(&process.threads);
+            }
+            if process.signals.queue_process(signal) {
+                for &tid in &process.threads {
+                    if !wake.contains(&tid) {
+                        wake.push(tid);
+                    }
+                }
+            }
+        }
+        if let Some(parent_id) = notify_parent
+            && let Some(parent_proc) = self.process_mut(parent_id)
+            && parent_proc.exit_status.is_none()
+            && parent_proc.signals.queue_process(SIGCHLD)
+        {
+            wake.extend_from_slice(&parent_proc.threads);
+        }
+        wake
+    }
+
     fn signal_matching(
         &mut self,
         signal: i32,
         matches: impl Fn(&ProcessControlBlock) -> bool,
     ) -> Vec<TaskId> {
+        let targets: Vec<ProcessId> = self
+            .processes
+            .iter()
+            .filter(|process| process.exit_status.is_none() && matches(process))
+            .map(|process| process.id)
+            .collect();
         let mut tasks = Vec::new();
-        for process in &mut self.processes {
-            if process.exit_status.is_none()
-                && (process.id != INIT_PID || process.signals.action(signal).handler > 1)
-                && matches(process)
-                && process.signals.queue_process(signal)
-            {
-                tasks.extend_from_slice(&process.threads);
-            }
+        for pid in targets {
+            tasks.extend(self.queue_signal_to(pid, signal));
         }
         tasks
     }
@@ -704,6 +823,69 @@ impl ProcessTable {
     pub fn has_children(&self, parent: ProcessId) -> bool {
         self.process(parent)
             .is_some_and(|record| !record.children.is_empty())
+    }
+
+    /// Check whether `parent` has any child matching `target`.
+    pub fn has_matching_child(&self, parent: ProcessId, target: WaitTarget) -> bool {
+        let Some(record) = self.process(parent) else {
+            return false;
+        };
+        record.children.iter().copied().any(|child| {
+            self.process(child).is_some_and(|c| match target {
+                WaitTarget::Any => true,
+                WaitTarget::Pid(pid) => c.id == pid,
+                WaitTarget::Pgid(pgid) => c.job.group == pgid,
+            })
+        })
+    }
+
+    /// Inspect and consume a ready child event matching `(target, options)`.
+    /// Exited children are returned as `WaitEvent::Exited` (caller still calls
+    /// `collect_child_status` to reap); stopped/continued events are consumed here.
+    pub fn poll_wait_event(
+        &mut self,
+        parent: ProcessId,
+        target: WaitTarget,
+        options: WaitOptions,
+    ) -> Result<Option<WaitEvent>, ProcessError> {
+        let children = self
+            .process(parent)
+            .ok_or(ProcessError::UnknownProcess)?
+            .children
+            .clone();
+        let mut matched_any = false;
+        for child in children {
+            let Some(record) = self.process_mut(child) else {
+                continue;
+            };
+            let matches = match target {
+                WaitTarget::Any => true,
+                WaitTarget::Pid(pid) => record.id == pid,
+                WaitTarget::Pgid(pgid) => record.job.group == pgid,
+            };
+            if !matches {
+                continue;
+            }
+            matched_any = true;
+            if let Some(status) = record.exit_status
+                && record.threads.is_empty()
+            {
+                return Ok(Some(WaitEvent::Exited(child, status)));
+            }
+            if options.untraced
+                && let Some(sig) = record.stop_signal.take()
+            {
+                return Ok(Some(WaitEvent::Stopped(child, sig)));
+            }
+            if options.continued && record.continued {
+                record.continued = false;
+                return Ok(Some(WaitEvent::Continued(child)));
+            }
+        }
+        if !matched_any {
+            return Err(ProcessError::UnknownProcess);
+        }
+        Ok(None)
     }
 
     /// Hand `process`'s children to `new_parent` (init), as Linux does when

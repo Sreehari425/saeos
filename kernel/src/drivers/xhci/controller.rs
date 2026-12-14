@@ -494,6 +494,12 @@ impl Controller {
                 self.scan_ports(false)?;
                 next_scan = deadline(100);
             }
+            let now_ms = time::ticks();
+            for (_, slot) in &mut self.memory.active {
+                for endpoint in &mut slot.endpoints {
+                    endpoint.input.tick(now_ms);
+                }
+            }
             if self.memory.active.is_empty() {
                 scheduler::sleep_until(next_scan);
             } else {

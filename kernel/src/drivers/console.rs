@@ -67,6 +67,58 @@ pub fn release_screen() {
     let mut state = CONSOLE_STATE.lock();
     GRAPHICS.store(false, Ordering::Release);
     clear_locked(&mut state);
+    drop(state);
+    crate::fs::physical_tty::clear_visible_vt();
+}
+
+/// A graphical seat let go: allow console drawing again without wiping the VT
+/// cell grid (the caller immediately repaints the target VT via `redraw_vt`).
+pub fn release_screen_keep_vt() {
+    let _state = CONSOLE_STATE.lock();
+    GRAPHICS.store(false, Ordering::Release);
+}
+
+/// Active console dimensions `(rows, cols, x_pixels, y_pixels)`.
+pub fn dimensions() -> (u16, u16, u16, u16) {
+    let state = CONSOLE_STATE.lock();
+    match state.kind {
+        #[cfg(feature = "framebuffer")]
+        ConsoleKind::Gop => {
+            let writer = GOP_WRITER.lock();
+            if writer.is_active() && writer.cols() > 0 && writer.rows() > 0 {
+                let (w, h) = writer.pixel_size();
+                return (
+                    writer.rows().min(u16::MAX as usize) as u16,
+                    writer.cols().min(u16::MAX as usize) as u16,
+                    w.min(u16::MAX as usize) as u16,
+                    h.min(u16::MAX as usize) as u16,
+                );
+            }
+            (25, 80, 0, 0)
+        }
+        ConsoleKind::Vga => (25, 80, 0, 0),
+    }
+}
+
+/// Flush dirty rows and cursor from a VT screen buffer to the active display.
+pub(crate) fn render_vt(vt: &mut super::vt::VtScreen) {
+    #[allow(unused_mut)]
+    let mut state = CONSOLE_STATE.lock();
+    if !drawing() {
+        return;
+    }
+    #[cfg(feature = "gpm")]
+    state.before_write();
+    match state.kind {
+        #[cfg(feature = "vga-text")]
+        ConsoleKind::Vga => VGA_WRITER.lock().render_vt(vt),
+        #[cfg(not(feature = "vga-text"))]
+        ConsoleKind::Vga => vt.clear_dirty(),
+        #[cfg(feature = "framebuffer")]
+        ConsoleKind::Gop => GOP_WRITER.lock().render_vt(vt),
+    }
+    #[cfg(feature = "gpm")]
+    state.after_write();
 }
 
 /// For the fatal path: draw again, whatever the screen shows.

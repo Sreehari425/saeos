@@ -7,18 +7,17 @@ use crate::syscall::abi::{TERMIOS_SIZE, WINSIZE_SIZE, terminal_window_size};
 use core::ops::ControlFlow;
 
 mod modes;
-use super::terminal::{Sessions, Terminal, TerminalLock, TerminalState};
+use super::terminal::{ControllingTty, Sessions, Terminal, TerminalLock, TerminalState};
 use super::{DirEntry, Errno, FsResult, Inode, InodeKind, Stat};
 use crate::process::Job;
-#[cfg(not(host_model))]
 use crate::task::ProcessId;
 use alloc::collections::VecDeque;
 use alloc::string::ToString;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::any::Any;
-pub(crate) use modes::Settings as TermiosSettings;
-use modes::{ReadTimer, Settings};
+use modes::Settings;
+pub(crate) use modes::{ReadTimer, Settings as TermiosSettings};
 
 const MAX_PAIRS: usize = 64;
 const QUEUE_CAPACITY: usize = 16 * 1024;
@@ -121,6 +120,8 @@ impl PtyDirectory {
                 input_paused: false,
                 output: VecDeque::new(),
                 pending_echo: VecDeque::new(),
+                output_col: 0,
+                output_stopped: false,
             }),
         });
         registry.pairs[slot] = Arc::downgrade(&pair);
@@ -249,7 +250,7 @@ fn character_stat(fs_id: u64, ino: u64, permissions: Permissions, nlink: u32) ->
     }
 }
 
-struct PtyPair {
+pub(super) struct PtyPair {
     fs_id: u64,
     number: u32,
     ino: u64,
@@ -257,6 +258,19 @@ struct PtyPair {
 }
 
 impl PtyPair {
+    pub(super) fn open_controlling(self: &Arc<Self>) -> FsResult<Arc<dyn Inode>> {
+        {
+            let mut state = self.state.lock();
+            if !state.master_open {
+                return Err(Errno::ENXIO);
+            }
+            state.slave_count += 1;
+            state.slave_opened = true;
+        }
+        wake_io();
+        Ok(Arc::new(PtySlave(self.clone())))
+    }
+
     fn slave_stat(&self) -> Stat {
         let state = self.state.lock();
         character_stat(
@@ -363,6 +377,8 @@ struct PtyState {
     output: VecDeque<u8>,
     // Finish a pending echo before processing later input or slave output.
     pending_echo: VecDeque<u8>,
+    output_col: usize,
+    output_stopped: bool,
 }
 
 impl PtyState {
@@ -394,24 +410,25 @@ impl PtyState {
                 self.input_paused = false;
             }
         }
+        if !settings.ixon() {
+            self.output_stopped = false;
+        }
         self.settings = settings;
         self.terminal.discipline.set_echo(settings.echo());
         self.pump_input();
     }
 
     fn echo_output(&mut self, echo: &[u8]) {
-        for &byte in echo {
-            if byte == b'\n' && self.settings.newline_mapping() {
-                self.pending_echo.push_back(b'\r');
-            }
-            self.pending_echo.push_back(byte);
-        }
+        let mut processed = Vec::with_capacity(echo.len());
+        self.settings
+            .process_output(echo, &mut self.output_col, &mut processed);
+        self.pending_echo.extend(processed);
     }
 
     fn pump_input(&mut self) {
         let mut echo = Vec::new();
         loop {
-            while self.output.len() < QUEUE_CAPACITY {
+            while !self.output_stopped && self.output.len() < QUEUE_CAPACITY {
                 let Some(byte) = self.pending_echo.pop_front() else {
                     break;
                 };
@@ -448,7 +465,7 @@ impl PtyState {
     fn master_written(
         &mut self,
         bytes: &[u8],
-        interrupted: &mut Option<Job>,
+        signaled: &mut Option<(Job, i32)>,
     ) -> Option<FsResult<usize>> {
         if self.slave_count == 0 {
             return self.slave_opened.then_some(Err(Errno::EIO));
@@ -456,20 +473,42 @@ impl PtyState {
         let arrived = now();
         let mut count = 0;
         for &byte in bytes.iter().take(QUEUE_CAPACITY) {
-            if let Some(value) = self.settings.map_input(byte)
-                && self.settings.interrupts(value)
+            let literal = self.settings.canonical() && self.terminal.discipline.is_literal_next();
+            if !literal && self.settings.ixon() {
+                if self.settings.is_stop(byte) {
+                    self.output_stopped = true;
+                    count += 1;
+                    continue;
+                }
+                if self.settings.is_start(byte) {
+                    self.output_stopped = false;
+                    count += 1;
+                    continue;
+                }
+                if self.output_stopped && self.settings.ixany() {
+                    self.output_stopped = false;
+                }
+            }
+            if !literal
+                && let Some(value) = self.settings.map_input(byte)
+                && let Some(sig) = self.settings.signal_for(value)
             {
-                self.flush_input();
-                self.output.clear();
-                self.pending_echo.clear();
+                self.output_stopped = false;
+                if !self.settings.noflsh() {
+                    self.flush_input();
+                    self.output.clear();
+                    self.pending_echo.clear();
+                }
                 if let Some(job) = self.terminal.foreground {
-                    self.terminal.interrupt(job);
-                    *interrupted = Some(job);
+                    if !self.settings.noflsh() {
+                        self.terminal.interrupt(job);
+                    }
+                    *signaled = Some((job, sig));
                 }
                 if self.settings.echo() {
-                    if value < 32 {
+                    if self.settings.echoctl() && value < 32 {
                         self.echo_output(&[b'^', value + 64, b'\n']);
-                    } else if value == 127 {
+                    } else if self.settings.echoctl() && value == 127 {
                         self.echo_output(b"^?\n");
                     } else {
                         self.echo_output(&[value, b'\n']);
@@ -560,23 +599,21 @@ impl PtyState {
         if !self.master_open {
             return Some(Err(Errno::EIO));
         }
-        if !self.pending_echo.is_empty() {
+        if self.output_stopped || !self.pending_echo.is_empty() {
             return None;
         }
         let mut count = 0;
+        let mut expanded = Vec::with_capacity(8);
         for &byte in bytes {
-            let width = if byte == b'\n' && self.settings.newline_mapping() {
-                2
-            } else {
-                1
-            };
-            if self.output.len() + width > QUEUE_CAPACITY {
+            expanded.clear();
+            let mut next_col = self.output_col;
+            self.settings
+                .process_output_byte(byte, &mut next_col, &mut expanded);
+            if self.output.len() + expanded.len() > QUEUE_CAPACITY {
                 break;
             }
-            if width == 2 {
-                self.output.push_back(b'\r');
-            }
-            self.output.push_back(byte);
+            self.output_col = next_col;
+            self.output.extend(expanded.iter().copied());
             count += 1;
         }
         (count != 0).then_some(Ok(count))
@@ -610,6 +647,16 @@ impl PtyMaster {
 
     pub(crate) fn lock_slave(&self, locked: bool) {
         self.pair.state.lock().locked = locked;
+    }
+
+    pub(crate) fn in_queue_bytes(&self) -> FsResult<i32> {
+        let state = self.pair.state.lock();
+        Ok(state.output.len().min(i32::MAX as usize) as i32)
+    }
+
+    pub(crate) fn out_queue_bytes(&self) -> FsResult<i32> {
+        let state = self.pair.state.lock();
+        Ok((state.input.len() + state.raw_ready.len()).min(i32::MAX as usize) as i32)
     }
 }
 
@@ -662,16 +709,12 @@ impl Inode for PtyMaster {
             return Ok(0);
         }
         PtyPair::transfer(nonblocking, || {
-            let mut interrupted = None;
-            let result = self
-                .pair
-                .state
-                .lock()
-                .master_written(bytes, &mut interrupted);
-            // Queue SIGINT before a reader can observe the cleared queues.
+            let mut signaled = None;
+            let result = self.pair.state.lock().master_written(bytes, &mut signaled);
+            // Queue signal before a reader can observe the cleared queues.
             #[cfg(not(host_model))]
-            if let Some(job) = interrupted {
-                crate::scheduler::interrupt_group(job);
+            if let Some((job, sig)) = signaled {
+                crate::scheduler::signal_group(job, sig);
             }
             result
         })
@@ -770,6 +813,46 @@ impl PtySlave {
     pub(crate) fn set_window(&self, window: [u8; WINSIZE_SIZE]) -> FsResult<()> {
         self.0.set_window(window)
     }
+
+    pub(crate) fn flow_control(&self, action: u64) -> FsResult<()> {
+        let mut state = self.0.state.lock();
+        if !state.master_open {
+            return Err(Errno::EIO);
+        }
+        match action {
+            0 => state.output_stopped = true,  // TCOOFF
+            1 => state.output_stopped = false, // TCOON
+            2 | 3 => {}                        // TCIOFF / TCION
+            _ => return Err(Errno::EINVAL),
+        }
+        state.pump_input();
+        drop(state);
+        wake_io();
+        Ok(())
+    }
+
+    pub(crate) fn in_queue_bytes(&self) -> FsResult<i32> {
+        let mut state = self.0.state.lock();
+        if !state.master_open {
+            return Err(Errno::EIO);
+        }
+        let n = if state.settings.canonical() {
+            state.prepare_canonical_read();
+            state.terminal.discipline.queued_bytes()
+        } else {
+            state.pump_input();
+            state.raw_ready.len()
+        };
+        Ok(n.min(i32::MAX as usize) as i32)
+    }
+
+    pub(crate) fn out_queue_bytes(&self) -> FsResult<i32> {
+        let state = self.0.state.lock();
+        if !state.master_open {
+            return Err(Errno::EIO);
+        }
+        Ok((state.output.len() + state.pending_echo.len()).min(i32::MAX as usize) as i32)
+    }
 }
 
 impl Terminal for PtySlave {
@@ -788,6 +871,11 @@ impl Terminal for PtySlave {
             wake_io();
         }
         result
+    }
+
+    fn attach_controlling(&self, pid: ProcessId, job: Job) -> FsResult<()> {
+        let tty = ControllingTty::Pty(Arc::downgrade(&self.0));
+        self.with_terminal(|state| state.attach_with(pid, job, tty))
     }
 
     fn set_echo(&self, enabled: bool, flush: bool) -> FsResult<()> {
@@ -857,11 +945,21 @@ impl Inode for PtySlave {
                 return finish(count);
             }
             if !state.terminal.permits_read(job) {
-                return if count != 0 {
-                    finish(count)
-                } else {
-                    ControlFlow::Break(Err(Errno::EIO))
-                };
+                if count != 0 {
+                    return finish(count);
+                }
+                #[cfg(not(host_model))]
+                if let Some(caller_job) = job
+                    && state.terminal.is_background_same_session(job)
+                {
+                    drop(state);
+                    let err = super::terminal::background_job_control(
+                        caller_job,
+                        crate::process::signals::SIGTTIN,
+                    );
+                    return ControlFlow::Break(Err(err));
+                }
+                return ControlFlow::Break(Err(Errno::EIO));
             }
             let interrupted = state.terminal.take_interrupted_read(job);
             #[cfg(not(host_model))]
@@ -938,6 +1036,21 @@ impl Inode for PtySlave {
     fn write_stream(&self, bytes: &[u8], nonblocking: bool) -> FsResult<usize> {
         if bytes.is_empty() {
             return Ok(0);
+        }
+        #[cfg(not(host_model))]
+        {
+            let job = current_job();
+            let state = self.0.state.lock();
+            if state.settings.tostop()
+                && let Some(caller_job) = job
+                && state.terminal.is_background_same_session(job)
+            {
+                drop(state);
+                return Err(super::terminal::background_job_control(
+                    caller_job,
+                    crate::process::signals::SIGTTOU,
+                ));
+            }
         }
         PtyPair::transfer(nonblocking, || self.0.state.lock().slave_written(bytes))
     }

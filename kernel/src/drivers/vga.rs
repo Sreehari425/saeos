@@ -1,4 +1,6 @@
 use crate::arch::x86_64::cpu;
+use crate::drivers::font::cp437_for;
+use crate::drivers::vt::{CellAttrs, VtScreen};
 use crate::sync::SpinMutex;
 use core::fmt::{self, Write};
 use core::ptr::{read_volatile, write_volatile};
@@ -9,6 +11,7 @@ pub const VGA_BUFFER_ADDRESS: usize = 0xb8000;
 
 const VGA_CRTC_INDEX_PORT: u16 = 0x3D4;
 const VGA_CRTC_DATA_PORT: u16 = 0x3D5;
+const CURSOR_START_REG: u8 = 0x0A;
 const CURSOR_LOCATION_HIGH_REG: u8 = 0x0E;
 const CURSOR_LOCATION_LOW_REG: u8 = 0x0F;
 
@@ -214,6 +217,61 @@ impl Writer {
         self.row_position = 0;
         self.column_position = 0;
         self.update_cursor();
+    }
+
+    pub fn set_cursor_visible(&self, visible: bool) {
+        unsafe {
+            cpu::outb(VGA_CRTC_INDEX_PORT, CURSOR_START_REG);
+            let current = cpu::inb(VGA_CRTC_DATA_PORT);
+            let next = if visible {
+                current & !0x20
+            } else {
+                current | 0x20
+            };
+            cpu::outb(VGA_CRTC_INDEX_PORT, CURSOR_START_REG);
+            cpu::outb(VGA_CRTC_DATA_PORT, next);
+        }
+    }
+
+    pub fn render_vt(&mut self, vt: &mut VtScreen) {
+        let cols = BUFFER_WIDTH.min(vt.cols());
+        let rows = BUFFER_HEIGHT.min(vt.rows());
+        let palette = *vt.palette();
+        let reverse_screen = vt.reverse_screen();
+        for row in 0..rows {
+            if !vt.is_row_dirty(row) {
+                continue;
+            }
+            for col in 0..cols {
+                let cell = vt.visible_cell(col, row);
+                let mut fg = cell
+                    .fg
+                    .to_vga(&palette, cell.attrs.contains(CellAttrs::BOLD));
+                let mut bg = cell.bg.to_vga(&palette, false) & 0x07;
+                if cell.attrs.contains(CellAttrs::REVERSE) ^ reverse_screen {
+                    let old_fg = fg;
+                    fg = bg;
+                    bg = old_fg & 0x07;
+                }
+                if cell.attrs.contains(CellAttrs::HIDDEN) {
+                    fg = bg;
+                }
+                let attr = (bg << 4) | (fg & 0x0f);
+                let screen_char = ScreenChar {
+                    ascii_character: cp437_for(cell.ch),
+                    color_code: ColorCode(attr),
+                };
+                unsafe {
+                    write_volatile(&mut (*self.buffer).chars[row][col], screen_char);
+                }
+            }
+        }
+        let (cur_c, cur_r) = vt.cursor();
+        self.column_position = cur_c.min(BUFFER_WIDTH - 1);
+        self.row_position = cur_r.min(BUFFER_HEIGHT - 1);
+        self.update_cursor();
+        self.set_cursor_visible(vt.cursor_visible());
+        vt.clear_dirty();
     }
 }
 

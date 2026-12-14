@@ -29,13 +29,14 @@ pub use dispatch::{TimerDispatch, user_preemptions};
 pub use lifecycle::{
     WaitError, collect_child_status, exit_current, exit_group, exit_thread, register_child_waiter,
     release_reaped_spaces, spawn_forked, spawn_in_new_process, spawn_kernel_task, spawn_thread,
-    terminate_siblings_for_exec, wait_child, wait_for_child,
+    terminate_siblings_for_exec, wait_child, wait_for_child, wait_for_child_options,
 };
 pub use lifecycle::{
     current_address_space, current_job, current_signal_mask, exit_if_termination_pending,
-    hangup_terminal, interrupt_group, prepare_user_return, resize_group, return_from_signal,
-    saeos_prepare_user_return, set_clear_child_tid, set_current_signal_mask, set_signal_action,
-    set_wait_signal_mask, sigint_ignored, signal_pending, signal_process, terminate_child, tgkill,
+    hangup_terminal, interrupt_group, is_orphaned_group, kill_process_group, prepare_user_return,
+    resize_group, return_from_signal, saeos_prepare_user_return, set_clear_child_tid,
+    set_current_signal_mask, set_signal_action, set_wait_signal_mask, sigint_ignored, signal_group,
+    signal_ignored_or_blocked, signal_pending, signal_process, terminate_child, tgkill,
     thread_should_stop,
 };
 #[cfg(feature = "scheduler-selftest")]
@@ -64,6 +65,7 @@ pub const DISPLAY_READ_WAIT_ID: u64 = 8;
 pub const SERIAL_READ_WAIT_ID: u64 = 9;
 pub const THREAD_EXIT_WAIT_ID: u64 = 10;
 pub const SECOND_DISPLAY_READ_WAIT_ID: u64 = 11;
+pub const JOB_STOP_WAIT_ID: u64 = 12;
 
 /// The reaper sleeps here; `exit_current` wakes it.
 pub static REAPER_WAIT: IrqSpinMutex<WaitQueue> = IrqSpinMutex::new(WaitQueue::new(REAPER_WAIT_ID));
@@ -73,6 +75,9 @@ pub static CHILD_WAIT: IrqSpinMutex<WaitQueue> = IrqSpinMutex::new(WaitQueue::ne
 /// removes a retired thread from its process.
 pub static THREAD_EXIT_WAIT: IrqSpinMutex<WaitQueue> =
     IrqSpinMutex::new(WaitQueue::new(THREAD_EXIT_WAIT_ID));
+/// Threads parked in a job-control stop (`SIGSTOP`/`SIGTSTP`/`SIGTTIN`/`SIGTTOU`).
+pub static JOB_STOP_WAIT: IrqSpinMutex<WaitQueue> =
+    IrqSpinMutex::new(WaitQueue::new(JOB_STOP_WAIT_ID));
 
 /// Scheduler tracing at `Debug` level; `loglevel debug` in the shell (or the
 /// `scheduler-debug` feature, which makes Debug the default) turns it on.

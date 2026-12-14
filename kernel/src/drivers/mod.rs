@@ -12,7 +12,7 @@ pub mod framebuffer;
 #[cfg(feature = "hda")]
 pub mod hda;
 pub mod keyboard;
-mod keymap;
+pub(crate) mod keymap;
 #[cfg(feature = "gpm")]
 pub mod mouse;
 #[cfg(feature = "gpm")]
@@ -25,6 +25,7 @@ mod text_mouse;
 pub mod tty;
 #[cfg(feature = "iommu")]
 pub mod vfio;
+pub mod vt;
 #[cfg(not(feature = "iommu"))]
 pub mod vfio {
     use crate::fs::credentials::Credentials;

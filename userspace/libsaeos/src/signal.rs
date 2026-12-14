@@ -4,6 +4,13 @@ use crate::{Result, errno::check, raw};
 
 pub const SIGHUP: i32 = crate::c_types::SIGHUP;
 pub const SIGINT: i32 = crate::c_types::SIGINT;
+pub const SIGQUIT: i32 = crate::c_types::SIGQUIT;
+pub const SIGKILL: i32 = crate::c_types::SIGKILL;
+pub const SIGCONT: i32 = crate::c_types::SIGCONT;
+pub const SIGSTOP: i32 = crate::c_types::SIGSTOP;
+pub const SIGTSTP: i32 = crate::c_types::SIGTSTP;
+pub const SIGTTIN: i32 = crate::c_types::SIGTTIN;
+pub const SIGTTOU: i32 = crate::c_types::SIGTTOU;
 pub const SIGWINCH: i32 = crate::c_types::SIGWINCH;
 const SA_RESTORER: u64 = 0x0400_0000;
 

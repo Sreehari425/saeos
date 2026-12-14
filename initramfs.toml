@@ -111,6 +111,16 @@ source = "target/x86_64-saeos/release/false"
 target = "/bin/false"
 mode = 0o755
 
+[[file]]
+source = "target/x86_64-saeos/release/clear"
+target = "/bin/clear"
+mode = 0o755
+
+[[file]]
+source = "target/x86_64-saeos/release/chvt"
+target = "/bin/chvt"
+mode = 0o755
+
 # Test image only: the shell test script and its expected output.
 [[file]]
 source = "userspace/tests/script.sh"

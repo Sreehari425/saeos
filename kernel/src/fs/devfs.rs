@@ -29,6 +29,8 @@ enum Device {
     Urandom,
     /// A physical terminal or the system console alias.
     Console,
+    /// Per-session controlling terminal alias (`/dev/tty`).
+    ControllingTty,
     /// Sound output (OSS): each open gets the card through
     /// `sound::open`; `ENODEV` without a card.
     Dsp,
@@ -57,6 +59,7 @@ struct DeviceNode {
     device: Device,
     permissions: Mutex<Permissions>,
     console: Option<Arc<PhysicalTty>>,
+    sessions: Option<Arc<Sessions>>,
 }
 
 impl Inode for DeviceNode {
@@ -97,7 +100,9 @@ impl Inode for DeviceNode {
             Device::Urandom => crate::random::fill(buf),
             #[cfg(not(host_model))]
             Device::Display(_) | Device::Gpu(_) | Device::Vfio => Err(Errno::EINVAL),
-            Device::Console | Device::Dsp | Device::Fb(_) => Err(Errno::EINVAL),
+            Device::Console | Device::ControllingTty | Device::Dsp | Device::Fb(_) => {
+                Err(Errno::EINVAL)
+            }
         }
     }
 
@@ -113,7 +118,7 @@ impl Inode for DeviceNode {
     }
 
     fn is_terminal(&self) -> bool {
-        self.device == Device::Console
+        matches!(self.device, Device::Console | Device::ControllingTty)
     }
 
     fn open(
@@ -123,6 +128,18 @@ impl Inode for DeviceNode {
     ) -> FsResult<Option<Arc<dyn Inode>>> {
         if let Some(console) = &self.console {
             return Ok(Some(ConsoleFile::open(console, self.stat())));
+        }
+        if self.device == Device::ControllingTty {
+            let sessions = self.sessions.as_ref().ok_or(Errno::ENXIO)?;
+            #[cfg(not(host_model))]
+            {
+                let session = crate::scheduler::current_job()
+                    .map(|job| job.session)
+                    .ok_or(Errno::ENXIO)?;
+                return sessions.open_controlling(session).map(Some);
+            }
+            #[cfg(host_model)]
+            return sessions.open_any_controlling().map(Some);
         }
         match self.device {
             #[cfg(not(host_model))]
@@ -235,7 +252,7 @@ impl DevFs {
             .zip(2u64..)
             .map(|(&(name, device), ino)| {
                 let mode = match device {
-                    Device::Null | Device::Zero => 0o666,
+                    Device::Null | Device::Zero | Device::ControllingTty => 0o666,
                     Device::Urandom => 0o444,
                     #[cfg(not(host_model))]
                     Device::Display(_) | Device::Gpu(_) | Device::Vfio => 0o600,
@@ -250,6 +267,7 @@ impl DevFs {
                         device,
                         permissions,
                         console: (device == Device::Console).then(|| ttys.console().clone()),
+                        sessions: None,
                     }) as Arc<dyn Inode>,
                 )
             })
@@ -264,6 +282,7 @@ impl DevFs {
                     device: Device::Fb(index),
                     permissions: Mutex::new(Permissions::root(0o600)),
                     console: None,
+                    sessions: None,
                 }),
             ));
         }
@@ -277,12 +296,13 @@ impl DevFs {
                     device: Device::Display(index),
                     permissions: Mutex::new(Permissions::root(0o600)),
                     console: None,
+                    sessions: None,
                 }),
             ));
         }
         #[cfg(not(host_model))]
         {
-            const GPU_DIRECTORY_INO: u64 = (1 << 33) + 2;
+            const GPU_DIRECTORY_INO: u64 = (1 << 33) + 64;
             let mut cards = Vec::new();
             for index in 0..crate::drivers::fb::gpu_count() {
                 let ino = GPU_DIRECTORY_INO + 1 + index as u64 * 2;
@@ -292,6 +312,7 @@ impl DevFs {
                     device: Device::Gpu(index),
                     permissions: Mutex::new(Permissions::root(0o600)),
                     console: None,
+                    sessions: None,
                 });
                 cards.push((
                     alloc::format!("{index}"),
@@ -322,27 +343,49 @@ impl DevFs {
                 device: Device::Vfio,
                 permissions: Mutex::new(Permissions::root(0o600)),
                 console: None,
+                sessions: None,
             }),
         ));
         // Physical terminals have fixed inodes below the dynamic PTY inodes.
-        for (name, ino, terminal) in [
-            ("tty1", 1u64 << 33, &ttys.display),
-            ("tty2", (1u64 << 33) + 2, &ttys.display2),
-            ("ttyS0", (1u64 << 33) + 1, &ttys.serial),
-        ] {
+        if let Some(serial) = &ttys.serial {
+            nodes.push((
+                "ttyS0".to_string(),
+                Arc::new(DeviceNode {
+                    ino: 1u64 << 33,
+                    fs_id,
+                    device: Device::Console,
+                    permissions: Mutex::new(Permissions::root(0o600)),
+                    console: Some(serial.clone()),
+                    sessions: None,
+                }),
+            ));
+        }
+        for (vt, terminal) in ttys.displays.iter().enumerate() {
             if let Some(terminal) = terminal {
                 nodes.push((
-                    name.to_string(),
+                    alloc::format!("tty{}", vt + 1),
                     Arc::new(DeviceNode {
-                        ino,
+                        ino: (1u64 << 33) + 1 + vt as u64,
                         fs_id,
                         device: Device::Console,
                         permissions: Mutex::new(Permissions::root(0o600)),
                         console: Some(terminal.clone()),
+                        sessions: None,
                     }),
                 ));
             }
         }
+        nodes.push((
+            "tty".to_string(),
+            Arc::new(DeviceNode {
+                ino: (1u64 << 33) + 7,
+                fs_id,
+                device: Device::ControllingTty,
+                permissions: Mutex::new(Permissions::root(0o666)),
+                console: None,
+                sessions: Some(sessions.clone()),
+            }),
+        ));
         #[cfg(not(host_model))]
         ttys.register();
         let pts = PtyDirectory::new(fs_id, sessions);

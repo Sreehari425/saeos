@@ -1053,7 +1053,7 @@ fn console_renewal_discards_input_and_retires_old_handles() {
     let mut input = [0; 4];
     assert_eq!(vfs.read(&files, new_fd, &mut input), Ok(4));
     assert_eq!(&input, b"new\n");
-    assert_eq!(new.take_output(), b"new\n");
+    assert_eq!(new.take_output(), b"new\r\n");
 }
 
 #[test]
@@ -1344,9 +1344,7 @@ fn pty_canonical_echo_flush_and_session_isolation() {
         session: ProcessId(2),
         group: ProcessId(2),
     };
-    terminal
-        .with_terminal(|state| state.attach(shell.session, shell))
-        .unwrap();
+    terminal.attach_controlling(shell.session, shell).unwrap();
     let second_file = files.get(second_slave).unwrap();
     let second = second_file
         .inode
@@ -1354,7 +1352,7 @@ fn pty_canonical_echo_flush_and_session_isolation() {
         .downcast_ref::<PtySlave>()
         .unwrap();
     assert_eq!(
-        second.with_terminal(|state| state.attach(shell.session, shell)),
+        second.attach_controlling(shell.session, shell),
         Err(Errno::EPERM)
     );
     let console_fd = vfs.open(&files, "/dev/console", RW).unwrap();
@@ -1365,13 +1363,11 @@ fn pty_canonical_echo_flush_and_session_isolation() {
         .downcast_ref::<ConsoleFile>()
         .unwrap();
     assert_eq!(
-        console.with_terminal(|state| state.attach(shell.session, shell)),
+        console.attach_controlling(shell.session, shell),
         Err(Errno::EPERM)
     );
     vfs.close(&files, master).unwrap();
-    second
-        .with_terminal(|state| state.attach(shell.session, shell))
-        .unwrap();
+    second.attach_controlling(shell.session, shell).unwrap();
 }
 
 #[test]

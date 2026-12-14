@@ -102,7 +102,7 @@ all: bios
 # whose entry point is in its executable segment.
 USER_PROGRAMS := hello usertest init getty login sh sshd coreutils
 # The executables they produce (checked, and installed by initramfs.toml).
-USER_BINARIES := sysctl hello usertest init getty login sh sshd ls cat echo mkdir rm mv ln mount umount sync stat id true false lspci sleep play fbinfo fbtest modetest badapple ping ip curl
+USER_BINARIES := sysctl hello usertest init getty login sh sshd ls cat echo mkdir rm mv ln mount umount sync stat id true false clear chvt lspci sleep play fbinfo fbtest modetest badapple ping ip curl
 USER_TARGET := userspace/x86_64-saeos.json
 USER_BUILD = cargo build --release -Zjson-target-spec \
 	-Zbuild-std=core,alloc -Zbuild-std-features=compiler-builtins-mem \

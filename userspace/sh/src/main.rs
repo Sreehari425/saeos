@@ -18,6 +18,7 @@
 
 extern crate alloc;
 
+mod line_edit;
 mod parse;
 
 use alloc::collections::BTreeMap;
@@ -25,22 +26,36 @@ use libsaeos::fs::FileType;
 use libsaeos::io::File;
 use libsaeos::prelude::*;
 use libsaeos::process::{self, Fork};
+use libsaeos::signal::{
+    self, Disposition, SIGCONT, SIGINT, SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU, SignalSet,
+};
 use libsaeos::{Args, entry, env, fs, io, raw, tty};
+use line_edit::{EditEvent, History, LineEditor};
 use parse::{Command, RedirectKind};
 
 entry!(main);
+
+struct JobEntry {
+    id: usize,
+    pgid: u64,
+    command: String,
+    stopped: bool,
+}
 
 struct Shell {
     variables: BTreeMap<String, String>,
     status: i32,
     foreground: Option<i32>,
+    history: History,
+    jobs: Vec<JobEntry>,
+    next_job_id: usize,
     /// Exit status requested by `exit` or `logout`.
     exit: Option<i32>,
 }
 
 const HELP: &str = "\
 builtins: cd [DIR], pwd, echo [-n] ARGS, export NAME=VALUE, unset NAME,
-          exit [CODE], logout [CODE], help
+          jobs, fg [%N], bg [%N], exit [CODE], logout [CODE], help
 programs in $PATH run with fork + exec; redirect with > >> <, chain with ;
 quote with '...' or \"...\"; $NAME and $? expand
 ";
@@ -53,6 +68,9 @@ fn main(_args: Args) -> i32 {
             .collect(),
         status: 0,
         foreground: None,
+        history: History::new(),
+        jobs: Vec::new(),
+        next_job_id: 1,
         exit: None,
     };
     match arguments.get(1).copied() {
@@ -92,16 +110,110 @@ fn signal_name(signal: i32) -> &'static str {
     match signal {
         1 => "SIGHUP",
         2 => "SIGINT",
+        3 => "SIGQUIT",
         4 => "SIGILL",
         5 => "SIGTRAP",
         7 => "SIGBUS",
         8 => "SIGFPE",
+        9 => "SIGKILL",
         11 => "SIGSEGV",
+        15 => "SIGTERM",
+        19 => "SIGSTOP",
+        20 => "SIGTSTP",
         _ => "a signal",
     }
 }
 
+fn ignore_job_signals(ignore: bool) {
+    let disp = if ignore {
+        Disposition::Ignore
+    } else {
+        Disposition::Default
+    };
+    for sig in [SIGINT, SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU] {
+        let _ = signal::set_action(sig, disp, SignalSet::EMPTY);
+    }
+}
+
 impl Shell {
+    fn read_interactive_line(
+        &mut self,
+        prompt: &str,
+    ) -> core::result::Result<Option<String>, Errno> {
+        let saved = match tty::Termios::get(0) {
+            Ok(t) => t,
+            Err(_) => {
+                // Fallback to canonical read if TCGETS is unavailable.
+                let mut line = String::new();
+                return match io::stdin_read_line(&mut line) {
+                    Ok(0) => Ok(None),
+                    Ok(_) => Ok(Some(line)),
+                    Err(e) => Err(e),
+                };
+            }
+        };
+        let edit_mode = saved
+            .with_input_flags(saved.input_flags() & !(tty::ICRNL | tty::IXON))
+            .with_local_flags(
+                saved.local_flags() & !(tty::ICANON | tty::ECHO | tty::ISIG | tty::IEXTEN),
+            )
+            .with_read_timing(1, 0);
+        if edit_mode.set(0).is_err() {
+            let mut line = String::new();
+            return match io::stdin_read_line(&mut line) {
+                Ok(0) => Ok(None),
+                Ok(_) => Ok(Some(line)),
+                Err(e) => Err(e),
+            };
+        }
+
+        let mut editor = LineEditor::new(prompt.to_string());
+        let mut out = Vec::new();
+        let mut buf = [0u8; 32];
+        let result = loop {
+            let n = raw::read(0, &mut buf);
+            if n < 0 {
+                let err = Errno((-n) as i32);
+                if err == Errno::EINTR {
+                    break Err(Errno::EINTR);
+                }
+                break Err(err);
+            }
+            if n == 0 {
+                break Ok(None);
+            }
+            let mut done = None;
+            for &byte in &buf[..n as usize] {
+                out.clear();
+                let event = editor.feed(byte, &self.history, &mut out);
+                if !out.is_empty() {
+                    let _ = io::write_all(1, &out);
+                }
+                match event {
+                    EditEvent::Continue => {}
+                    EditEvent::Submit(line) => {
+                        done = Some(Ok(Some(line)));
+                        break;
+                    }
+                    EditEvent::Interrupted => {
+                        done = Some(Err(Errno::EINTR));
+                        break;
+                    }
+                    EditEvent::Eof => {
+                        done = Some(Ok(None));
+                        break;
+                    }
+                }
+            }
+            if let Some(res) = done {
+                break res;
+            }
+        };
+
+        let _ = saved.set(0);
+        result
+    }
+
     fn interactive(&mut self) {
         let prompt = stdin_is_terminal();
         if let Ok(group) = tty::foreground_group(0)
@@ -112,32 +224,64 @@ impl Shell {
                 self.status = 1;
                 return;
             }
+            ignore_job_signals(true);
             self.foreground = Some(group);
         }
         loop {
+            self.reap_background_jobs();
             if prompt {
                 let cwd = process::current_dir().unwrap_or_else(|_| "?".to_string());
-                print!("saeos:{cwd}$ ");
+                let prompt_str = format!("saeos:{cwd}$ ");
+                print!("{prompt_str}");
                 io::flush();
-            }
-            let mut line = String::new();
-            match io::stdin_read_line(&mut line) {
-                Ok(0) => {
-                    // End of file (Ctrl-D).
-                    if prompt {
+                match self.read_interactive_line(&prompt_str) {
+                    Ok(None) => {
                         println!();
+                        return;
                     }
-                    return;
+                    Ok(Some(line)) => {
+                        self.history.push(&line);
+                        self.run_line(&line);
+                    }
+                    Err(Errno::EINTR) => self.status = 130,
+                    Err(error) => {
+                        eprintln!("sh: reading input: {error}");
+                        return;
+                    }
                 }
-                Ok(_) => self.run_line(&line),
-                Err(Errno::EINTR) => self.status = 130,
-                Err(error) => {
-                    eprintln!("sh: reading input: {error}");
-                    return;
+            } else {
+                let mut line = String::new();
+                match io::stdin_read_line(&mut line) {
+                    Ok(0) => return,
+                    Ok(_) => self.run_line(&line),
+                    Err(Errno::EINTR) => self.status = 130,
+                    Err(error) => {
+                        eprintln!("sh: reading input: {error}");
+                        return;
+                    }
                 }
             }
             if self.exit.is_some() {
                 return;
+            }
+        }
+    }
+
+    fn reap_background_jobs(&mut self) {
+        while let Ok(Some((pid, status))) = process::wait_options(
+            -1,
+            process::WNOHANG | process::WUNTRACED | process::WCONTINUED,
+        ) {
+            if status.stopped().is_some() {
+                if let Some(job) = self.jobs.iter_mut().find(|j| j.pgid == pid) {
+                    job.stopped = true;
+                }
+            } else if status.continued() {
+                if let Some(job) = self.jobs.iter_mut().find(|j| j.pgid == pid) {
+                    job.stopped = false;
+                }
+            } else {
+                self.jobs.retain(|j| j.pgid != pid);
             }
         }
     }
@@ -218,6 +362,16 @@ impl Shell {
                 }
                 0
             }
+            "jobs" => {
+                self.reap_background_jobs();
+                for job in &self.jobs {
+                    let state = if job.stopped { "Stopped" } else { "Running" };
+                    println!("[{}]+ {:10} {}", job.id, state, job.command);
+                }
+                0
+            }
+            "fg" => self.resume_job(arguments.first().map(String::as_str), true),
+            "bg" => self.resume_job(arguments.first().map(String::as_str), false),
             "echo" | "pwd" | "help" => self.output_builtin(command),
             _ => self.run_program(command),
         }
@@ -300,7 +454,7 @@ impl Shell {
             .find(|candidate| is_program(candidate))
     }
 
-    fn run_program(&self, command: &Command) -> i32 {
+    fn run_program(&mut self, command: &Command) -> i32 {
         let name = &command.words[0];
         let Some(path) = self.find_program(name) else {
             eprintln!("sh: {name}: not found");
@@ -311,15 +465,17 @@ impl Shell {
             .iter()
             .map(|(name, value)| format!("{name}={value}"))
             .collect();
+        let display_cmd = command.words.join(" ");
         match process::fork() {
             Ok(Fork::Child) => {
-                if self.foreground.is_some()
-                    && let Err(error) = process::setpgid(0, 0)
-                        .and_then(|()| process::ignore_sigint(false))
+                if self.foreground.is_some() {
+                    ignore_job_signals(false);
+                    if let Err(error) = process::setpgid(0, 0)
                         .and_then(|()| tty::set_foreground_group(0, process::id() as i32))
-                {
-                    eprintln!("sh: {name}: preparing the foreground ({error})");
-                    process::exit(1);
+                    {
+                        eprintln!("sh: {name}: preparing the foreground ({error})");
+                        process::exit(1);
+                    }
                 }
                 if redirect_child(command).is_err() {
                     process::exit(1);
@@ -330,7 +486,7 @@ impl Shell {
                 eprintln!("sh: {name}: {error}");
                 process::exit(126)
             }
-            Ok(Fork::Parent(child)) => self.wait_for_program(name, child),
+            Ok(Fork::Parent(child)) => self.wait_for_program(name, &display_cmd, child),
             Err(error) => {
                 eprintln!("sh: fork: {error}");
                 1
@@ -338,8 +494,41 @@ impl Shell {
         }
     }
 
-    fn wait_for_program(&self, name: &str, child: u64) -> i32 {
-        let status = process::wait(Some(child));
+    fn resume_job(&mut self, spec: Option<&str>, foreground: bool) -> i32 {
+        self.reap_background_jobs();
+        let index = match spec {
+            None => self.jobs.len().checked_sub(1),
+            Some(s) => {
+                let num = s.strip_prefix('%').unwrap_or(s).parse::<usize>().ok();
+                num.and_then(|id| self.jobs.iter().position(|j| j.id == id))
+            }
+        };
+        let Some(index) = index else {
+            eprintln!("sh: no such job");
+            return 1;
+        };
+        let pgid = self.jobs[index].pgid;
+        let cmd = self.jobs[index].command.clone();
+        self.jobs[index].stopped = false;
+        if foreground {
+            if self.foreground.is_some() {
+                let _ = tty::set_foreground_group(0, pgid as i32);
+            }
+            println!("{cmd}");
+            let _ = process::kill(-(pgid as i64), SIGCONT);
+            self.jobs.remove(index);
+            let name = cmd.split_whitespace().next().unwrap_or(&cmd);
+            self.wait_for_program(name, &cmd, pgid)
+        } else {
+            let id = self.jobs[index].id;
+            println!("[{id}]+ {cmd} &");
+            let _ = process::kill(-(pgid as i64), SIGCONT);
+            0
+        }
+    }
+
+    fn wait_for_program(&mut self, name: &str, display_cmd: &str, child: u64) -> i32 {
+        let status = process::wait_options(child as i64, process::WUNTRACED);
         if let Some(group) = self.foreground
             && let Err(error) = tty::set_foreground_group(0, group)
         {
@@ -347,14 +536,29 @@ impl Shell {
             return 1;
         }
         match status {
-            Ok((_, status)) => match (status.code(), status.signal()) {
-                (Some(code), _) => code,
-                (None, Some(signal)) => {
-                    eprintln!("sh: {name}: killed by {}", signal_name(signal));
-                    128 + signal
+            Ok(Some((_, status))) => {
+                if let Some(sig) = status.stopped() {
+                    let id = self.next_job_id;
+                    self.next_job_id += 1;
+                    self.jobs.push(JobEntry {
+                        id,
+                        pgid: child,
+                        command: display_cmd.to_string(),
+                        stopped: true,
+                    });
+                    eprintln!("\n[{id}]+ Stopped                 {display_cmd}");
+                    return 128 + sig;
                 }
-                (None, None) => 1,
-            },
+                match (status.code(), status.signal()) {
+                    (Some(code), _) => code,
+                    (None, Some(signal)) => {
+                        eprintln!("sh: {name}: killed by {}", signal_name(signal));
+                        128 + signal
+                    }
+                    (None, None) => 1,
+                }
+            }
+            Ok(None) => 0,
             Err(error) => {
                 eprintln!("sh: wait: {error}");
                 1
