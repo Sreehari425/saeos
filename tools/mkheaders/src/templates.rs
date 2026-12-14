@@ -117,10 +117,17 @@ static inline int dladdr(const void *addr, Dl_info *info) { (void)addr; (void)in
             mid_macros: "",
             post_macros: "",
         },
+        "sys/vfs.h" => HeaderTemplate {
+            guard: Some("_SAEOS_SYS_VFS_H"),
+            includes: &["<stdint.h>"],
+            pre_decls: "",
+            mid_macros: "",
+            post_macros: "",
+        },
         "sys/resource.h" => HeaderTemplate {
             guard: Some("_SAEOS_SYS_RESOURCE_H"),
             includes: &["<sys/time.h>"],
-            pre_decls: "typedef unsigned long rlim_t;\nstruct rlimit { rlim_t rlim_cur; rlim_t rlim_max; };\n#define RLIM_INFINITY (~0UL)\n#define RLIMIT_STACK 3\n#define RLIMIT_NOFILE 7",
+            pre_decls: "typedef unsigned long rlim_t;\nstruct rlimit { rlim_t rlim_cur; rlim_t rlim_max; };\n#define RLIM_INFINITY (~0UL)\n#define RLIMIT_DATA 2\n#define RLIMIT_STACK 3\n#define RLIMIT_RSS 5\n#define RLIMIT_NOFILE 7\n#define RLIMIT_AS 9",
             mid_macros: "",
             post_macros: "",
         },
@@ -315,7 +322,7 @@ struct ar_hdr {
         "fcntl.h" => HeaderTemplate {
             guard: Some("_SAEOS_FCNTL_H"),
             includes: &["<sys/types.h>"],
-            pre_decls: "struct flock { short l_type; short l_whence; off_t l_start; off_t l_len; pid_t l_pid; };\n#define F_RDLCK 0\n#define F_WRLCK 1\n#define F_UNLCK 2\n#define F_GETLK 5\n#define F_SETLK 6\n#define F_SETLKW 7\n#define AT_FDCWD (-100)\n#define AT_SYMLINK_NOFOLLOW 0x100\n#define AT_REMOVEDIR 0x200\n#define AT_EACCESS 0x200\n#define O_NOFOLLOW 0400000",
+            pre_decls: "struct flock { short l_type; short l_whence; off_t l_start; off_t l_len; pid_t l_pid; };\n#define F_RDLCK 0\n#define F_WRLCK 1\n#define F_UNLCK 2\n#define F_GETLK 5\n#define F_SETLK 6\n#define F_SETLKW 7\n#define F_DUPFD_CLOEXEC 1030\n#define AT_FDCWD (-100)\n#define AT_SYMLINK_NOFOLLOW 0x100\n#define AT_REMOVEDIR 0x200\n#define AT_EACCESS 0x200\n#define AT_SYMLINK_FOLLOW 0x400\n#define AT_EMPTY_PATH 0x1000\n#define O_NOCTTY 0400\n#define O_DSYNC 010000\n#define O_NOFOLLOW 0400000\n#define O_SYNC 04010000",
             mid_macros: "",
             post_macros: "",
         },
@@ -407,6 +414,23 @@ struct ar_hdr {
             mid_macros: "",
             post_macros: "",
         },
+        "grp.h" => HeaderTemplate {
+            guard: Some("_SAEOS_GRP_H"),
+            includes: &["<sys/types.h>"],
+            pre_decls: "",
+            mid_macros: "",
+            post_macros: "",
+        },
+        "sys/sysmacros.h" => HeaderTemplate {
+            guard: Some("_SAEOS_SYS_SYSMACROS_H"),
+            includes: &["<sys/types.h>"],
+            pre_decls: "",
+            mid_macros: "\
+#define major(dev) ((unsigned int)(((dev) >> 8) & 0xfff))
+#define minor(dev) ((unsigned int)(((dev) & 0xff) | (((dev) >> 12) & 0xfff00)))
+#define makedev(maj, min) ((dev_t)((((unsigned long)(min)) & 0xff) | ((((unsigned long)(maj)) & 0xfff) << 8) | ((((unsigned long)(min)) & ~0xffUL) << 12)))",
+            post_macros: "",
+        },
         "saeos/abi.h" => HeaderTemplate {
             guard: Some("SAEOS_ABI_H"),
             includes: &[],
@@ -480,6 +504,8 @@ int memcmp(const void *, const void *, size_t);",
             includes: &["<time.h>"],
             pre_decls: "",
             mid_macros: "\
+#define UTIME_NOW ((1L << 30) - 1L)
+#define UTIME_OMIT ((1L << 30) - 2L)
 #define st_atime st_atim.tv_sec
 #define st_mtime st_mtim.tv_sec
 #define st_ctime st_ctim.tv_sec
@@ -523,7 +549,7 @@ int memcmp(const void *, const void *, size_t);",
         },
         "termios.h" => HeaderTemplate {
             guard: Some("_SAEOS_TERMIOS_H"),
-            includes: &["<sys/types.h>"],
+            includes: &["<stdint.h>", "<sys/types.h>"],
             pre_decls: "",
             mid_macros: "\
 #define TCSANOW 0
@@ -549,6 +575,13 @@ int memcmp(const void *, const void *, size_t);",
         },
         "time.h" => HeaderTemplate {
             guard: Some("_SAEOS_TIME_H"),
+            includes: &["<sys/types.h>"],
+            pre_decls: "",
+            mid_macros: "",
+            post_macros: "",
+        },
+        "utime.h" => HeaderTemplate {
+            guard: Some("_SAEOS_UTIME_H"),
             includes: &["<sys/types.h>"],
             pre_decls: "",
             mid_macros: "",

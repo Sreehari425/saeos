@@ -16,6 +16,7 @@
 #include <inttypes.h>
 #include <locale.h>
 #include <pwd.h>
+#include <grp.h>
 #include <saeos/abi.h>
 #include <signal.h>
 #include <stddef.h>
@@ -26,6 +27,7 @@
 #include <strings.h>
 #include <sys/select.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <sys/time.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -58,3 +60,9 @@ _Static_assert(ABI_VERSION == 1 && FORMAT_BGRX8888 == 1 && FORMAT_RGBX8888 == 2,
 
 _Static_assert(sizeof(struct sockaddr_in)==16, "IPv4 socket ABI");
 _Static_assert(sizeof(struct pollfd)==8, "poll ABI");
+_Static_assert(sizeof(struct group) == 32 && offsetof(struct group, gr_gid) == 16,
+               "x86-64 group ABI");
+_Static_assert(UTIME_NOW == ((1L << 30) - 1L) && UTIME_OMIT == ((1L << 30) - 2L),
+               "utimensat constants");
+_Static_assert(AT_EMPTY_PATH == 0x1000 && AT_SYMLINK_FOLLOW == 0x400,
+               "at-flag constants");

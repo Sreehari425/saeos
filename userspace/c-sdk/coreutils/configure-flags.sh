@@ -1,0 +1,10 @@
+coreutils_configure_flags=(
+    --disable-nls
+    --disable-acl
+    --disable-xattr
+    --disable-threads
+    --without-selinux
+    --without-libgmp
+    --without-openssl
+    --enable-no-install-program=chcon,chroot,df,hostid,mkfifo,mknod,nice,pinky,runcon,stty,tty,uptime,users,who
+)

@@ -753,3 +753,48 @@ initial stack frames. Demand paging reduced that to 44.2 MB with about
 install translations, and a compile still needs private working memory.
 The fork-only measurement does not justify another process creation API
 for this workload.
+
+## Self-hosted dynamic GNU Coreutils
+
+The development image bundles a prepared GNU Coreutils 9.7 source archive
+under `/usr/share/saeos-dev/coreutils/` and an in-guest bootstrap script at
+`/usr/share/saeos-dev/bootstrap-coreutils.sh`. Every utility is configured and
+compiled natively inside SaeOS with guest `cc` as a dynamically linked PIE
+executable against `/lib/libc.so.1` and `/lib/ld-saeos-x86_64.so.1`.
+
+Boot the development image (`make run-dev`), then run:
+
+```sh
+cd /usr/share/saeos-dev
+./bootstrap-coreutils.sh
+```
+
+Or build persistently on the VirtIO EXT2 disk so the compiled utilities survive
+reboots:
+
+```sh
+cd /mnt/virtio
+/usr/share/saeos-dev/bootstrap-coreutils.sh --install /mnt/virtio/usr/local
+```
+
+Supported flags:
+
+- `--dir DIR` selects the build workspace (defaults to `./coreutils-native`, or
+  `/tmp/coreutils-native` when invoked from read-only `/usr/share/saeos-dev`).
+- `--jobs N` overrides build parallelism (default `2`).
+- `--single-binary` builds a single dynamic `coreutils` PIE with symlinks
+  (`--enable-single-binary=symlinks`).
+- `--lazy` links utilities with deferred PLT binding (`-Wl,-z,lazy`).
+- `--install [PREFIX]` installs the compiled utilities into `PREFIX`.
+
+After the build completes, inspect and run the freshly self-hosted utilities:
+
+```sh
+cd /tmp/coreutils-native/build
+ldd ./src/ls
+LD_DEBUG=statistics ./src/ls -la src/
+./src/sha256sum ./src/ls
+```
+
+On the host, `make native-coreutils-test` runs the full in-guest dynamic build
+and smoke suite inside QEMU.

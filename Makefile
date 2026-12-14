@@ -918,7 +918,7 @@ dev-tools:
 	CARGO_TARGET_DIR=target/dev-tools $(USER_BUILD) -p coreutils --features native-dev --bin cc --bin tar --bin sha256sum
 	@for tool in cc tar sha256sum; do ./scripts/check-user-elf.sh target/dev-tools/x86_64-saeos/release/$$tool || exit; done
 
-initramfs-dev: userspace dynamic-sdk native-toolchain dev-tools make-port openssl-userspace openssl-ca bash-port bash-build-tools
+initramfs-dev: userspace dynamic-sdk native-toolchain dev-tools make-port openssl-userspace openssl-ca bash-port bash-build-tools coreutils-source
 	python3 scripts/openssl-image.py --dev
 	$(MKINITRAMFS) build target/dev-image.toml -o $(DEV_INITRAMFS_IMAGE)
 
@@ -982,7 +982,7 @@ nasm-port make-port: %-port: c-sdk
 	SAEOS_CLANG=$(SAEOS_CLANG) SAEOS_AR=$(SAEOS_AR) bash $(C_SDK_SRC)/build-port.sh $* $(C_SDK) $(C_PORTS)
 	./scripts/check-user-elf.sh $(C_PORTS)/bin/$*
 
-.PHONY: bash-port bash-build-tools native-bash-test
+.PHONY: bash-port bash-build-tools native-bash-test coreutils-source native-coreutils-test
 bash-port: c-sdk
 	SAEOS_CLANG=$(SAEOS_CLANG) SAEOS_AR=$(SAEOS_AR) bash $(C_SDK_SRC)/bash/build.sh $(C_SDK) $(C_PORTS)
 	./scripts/check-user-elf.sh $(C_PORTS)/bin/bash
@@ -991,12 +991,22 @@ bash-build-tools: c-sdk
 	SAEOS_CLANG=$(SAEOS_CLANG) SAEOS_AR=$(SAEOS_AR) bash $(C_SDK_SRC)/bash/build-tools.sh $(C_SDK) $(C_PORTS)
 	@for tool in awk chmod cmp cp expr grep od rmdir sed sort test tr; do ./scripts/check-user-elf.sh $(C_PORTS)/bash-tools/$$tool || exit; done
 
+coreutils-source:
+	bash $(C_SDK_SRC)/coreutils/prepare.sh $(C_PORTS)
+
 native-bash-test: initramfs-dev
 	$(MKINITRAMFS) build target/dev-image.toml --add-manifest $(C_SDK_SRC)/bash/test-initramfs.toml -o $(C_PORTS)/native-bash-test.cpio
 	cargo build --release -p $(KERNEL) --target $(BIOS_TARGET) --features $(BIOS_TEST_FEATURES),user-test
 	INITRAMFS=$(C_PORTS)/native-bash-test.cpio CMDLINE='loglevel=warn init=/bin/bash -- --noprofile --norc /test/bash-native-test.sh' \
 		QEMU_TEST_TIMEOUT=$${QEMU_TEST_TIMEOUT:-3600} QEMU_TEST_EXPECT="$$(printf 'SaeOS cross-built Bash: PASS\nSaeOS guest-built Bash: PASS')" \
 		./scripts/run-qemu-test.sh ./scripts/runner-bios-x86_64.sh target/$(BIOS_TARGET)/release/$(KERNEL) -m $(DEV_RUN_MEM) -smp 2 $(ACCEL_ARGS)
+
+native-coreutils-test: initramfs-dev
+	$(MKINITRAMFS) build target/dev-image.toml --add-manifest $(C_SDK_SRC)/coreutils/test-initramfs.toml -o $(C_PORTS)/native-coreutils-test.cpio
+	cargo build --release -p $(KERNEL) --target $(BIOS_TARGET) --features $(BIOS_TEST_FEATURES),rtc,virtio-rng,user-test
+	INITRAMFS=$(C_PORTS)/native-coreutils-test.cpio CMDLINE='loglevel=warn init=/bin/bash -- --noprofile --norc /test/coreutils-native-test.sh' \
+		QEMU_TEST_TIMEOUT=$${QEMU_TEST_TIMEOUT:-3600} QEMU_TEST_EXPECT="$$(printf 'GNU Coreutils dynamic smoke suite: PASS\nSaeOS guest-built dynamic Coreutils: PASS')" \
+		./scripts/run-qemu-test.sh ./scripts/runner-bios-x86_64.sh target/$(BIOS_TARGET)/release/$(KERNEL) -m $(DEV_RUN_MEM) -smp 1 $(ACCEL_ARGS) $(DEV_RNG)
 
 c-port-fixture: c-sdk
 	mkdir -p $(C_SDK)/tests
@@ -1053,7 +1063,7 @@ help:
 	    '    make run-debug RUN_MEM=2G QEMU_ARGS="-smp 4 -cpu max -machine q35,kernel-irqchip=split -device intel-iommu,intremap=on,eim=on"'
 	@echo "  userspace initramfs initramfs-test (from initramfs.toml)"
 	@echo "  c-sdk c-sdk-test headers_check nasm-port-test make-port-test"
-	@echo "  bash-port native-bash-test"
+	@echo "  bash-port native-bash-test coreutils-source native-coreutils-test"
 	@echo "  initramfs-dev run-dev (developer image with the C SDK installed in /usr)"
 	@echo "  process-bench (PROCESS_BENCH_MODE=quick reduces counts and skips Bash configure, DEV_KERNEL_PROFILE=dev for debug)"
 	@echo "  badapple-data (convert Bad Apple video into initramfs/badapple/ for /bin/badapple)"

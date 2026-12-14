@@ -902,3 +902,48 @@ pub unsafe extern "C" fn __fwriting(stream: *mut File) -> c_int {
 pub unsafe extern "C" fn __fseterr(stream: *mut File) {
     unsafe { &*stream }.lock().error = true;
 }
+
+#[c_api(header = "stdio_ext.h")]
+pub unsafe extern "C" fn __fpurge(stream: *mut File) {
+    let mut buffer = unsafe { &*stream }.lock();
+    buffer.start = 0;
+    buffer.end = 0;
+    buffer.pushed = None;
+    buffer.direction = Direction::Idle;
+}
+
+#[c_api(header = "stdio_ext.h")]
+pub unsafe extern "C" fn __freadahead(stream: *mut File) -> usize {
+    let buffer = unsafe { &*stream }.lock();
+    let buffered = if buffer.direction == Direction::Read {
+        buffer.end - buffer.start
+    } else {
+        0
+    };
+    buffered + usize::from(buffer.pushed.is_some())
+}
+
+#[c_api(header = "stdio_ext.h")]
+pub unsafe extern "C" fn __freadptr(stream: *mut File, sizep: *mut usize) -> *const c_char {
+    let mut buffer = unsafe { &*stream }.lock();
+    if buffer.pushed.is_some() || buffer.direction != Direction::Read || buffer.start >= buffer.end
+    {
+        return ptr::null();
+    }
+    let avail = buffer.end - buffer.start;
+    let start = buffer.start;
+    unsafe { sizep.write(avail) };
+    unsafe { buffer.data().as_ptr().add(start).cast::<c_char>() }
+}
+
+#[c_api(header = "stdio_ext.h")]
+pub unsafe extern "C" fn __freadptrinc(stream: *mut File, increment: usize) {
+    let mut buffer = unsafe { &*stream }.lock();
+    if buffer.direction == Direction::Read {
+        buffer.start = buffer.start.saturating_add(increment).min(buffer.end);
+        if buffer.start == buffer.end {
+            buffer.start = 0;
+            buffer.end = 0;
+        }
+    }
+}

@@ -15,7 +15,7 @@ pub struct Account {
 pub struct Group {
     pub name: String,
     pub gid: u32,
-    members: Vec<String>,
+    pub members: Vec<String>,
 }
 
 pub struct Accounts {
@@ -126,6 +126,10 @@ impl Accounts {
 
     pub fn group_by_id(&self, gid: u32) -> Option<&Group> {
         self.groups.iter().find(|group| group.gid == gid)
+    }
+
+    pub fn group_at(&self, index: usize) -> Option<&Group> {
+        self.groups.get(index)
     }
 
     pub fn supplementary_groups(&self, account: &Account) -> Vec<u32> {

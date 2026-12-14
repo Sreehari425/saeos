@@ -546,10 +546,42 @@ impl Vfs {
         gid: Option<u32>,
         credentials: &Credentials,
     ) -> FsResult<()> {
+        let (inode, _) = self.walk(path, credentials)?;
+        Self::chown_inode(&*inode, uid, gid, credentials)
+    }
+
+    pub fn lchown(
+        &self,
+        path: &str,
+        uid: Option<u32>,
+        gid: Option<u32>,
+        credentials: &Credentials,
+    ) -> FsResult<()> {
+        let (inode, _) = self.walk_nofollow(path, credentials)?;
+        Self::chown_inode(&*inode, uid, gid, credentials)
+    }
+
+    pub fn fchown(
+        &self,
+        files: &FileTable,
+        fd: Fd,
+        uid: Option<u32>,
+        gid: Option<u32>,
+        credentials: &Credentials,
+    ) -> FsResult<()> {
+        let file = files.get(fd)?;
+        Self::chown_inode(&*file.inode, uid, gid, credentials)
+    }
+
+    fn chown_inode(
+        inode: &dyn Inode,
+        uid: Option<u32>,
+        gid: Option<u32>,
+        credentials: &Credentials,
+    ) -> FsResult<()> {
         if credentials.uid != 0 {
             return Err(Errno::EPERM);
         }
-        let (inode, _) = self.walk(path, credentials)?;
         inode.update_permissions(&|permissions| {
             if let Some(uid) = uid {
                 permissions.uid = uid;

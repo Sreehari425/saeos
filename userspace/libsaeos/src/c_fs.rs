@@ -23,6 +23,9 @@ pub extern "C" fn clock() -> crate::c_types::clock_t {
 }
 
 #[c_api(header = "time.h")]
+pub extern "C" fn tzset() {}
+
+#[c_api(header = "time.h")]
 pub unsafe extern "C" fn mktime(input: *mut CalendarTime) -> time_t {
     unsafe { timegm(input) }
 }
@@ -240,15 +243,42 @@ pub struct Directory {
     entry: Dirent,
 }
 
-#[c_api(header = "dirent.h")]
-pub unsafe extern "C" fn opendir(path: *const c_char) -> *mut Directory {
-    let fd = unsafe { open_mode(path, O_DIRECTORY | O_CLOEXEC, 0) };
-    if fd < 0 {
+pub(crate) fn directory_from_fd(fd: c_int) -> *mut Directory {
+    let mut info = Stat {
+        st_dev: 0,
+        st_ino: 0,
+        st_nlink: 0,
+        st_mode: 0,
+        st_uid: 0,
+        st_gid: 0,
+        __pad: 0,
+        st_rdev: 0,
+        st_size: 0,
+        st_blksize: 0,
+        st_blocks: 0,
+        st_atim: Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        },
+        st_mtim: Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        },
+        st_ctim: Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        },
+        __reserved: [0; 3],
+    };
+    if unsafe { fstat(fd, &mut info) } != 0 {
+        return core::ptr::null_mut();
+    }
+    if (info.st_mode & crate::c_types::S_IFMT) != crate::c_types::S_IFDIR {
+        set_errno(Errno::ENOTDIR);
         return core::ptr::null_mut();
     }
     let directory = malloc(size_of::<Directory>()).cast::<Directory>();
     if directory.is_null() {
-        close(fd);
         return directory;
     }
     unsafe {
@@ -265,6 +295,19 @@ pub unsafe extern "C" fn opendir(path: *const c_char) -> *mut Directory {
                 d_name: [0; 256],
             },
         });
+    }
+    directory
+}
+
+#[c_api(header = "dirent.h")]
+pub unsafe extern "C" fn opendir(path: *const c_char) -> *mut Directory {
+    let fd = unsafe { open_mode(path, O_DIRECTORY | O_CLOEXEC, 0) };
+    if fd < 0 {
+        return core::ptr::null_mut();
+    }
+    let directory = directory_from_fd(fd);
+    if directory.is_null() {
+        close(fd);
     }
     directory
 }

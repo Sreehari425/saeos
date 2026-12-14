@@ -11,7 +11,7 @@ use libsaeos::{Args, entry, fs, io::File};
 
 entry!(main);
 
-const LIMIT: usize = 64 * 1024 * 1024;
+const LIMIT: usize = 128 * 1024 * 1024;
 const BLOCK: usize = 512;
 type Result<T> = core::result::Result<T, &'static str>;
 

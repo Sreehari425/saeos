@@ -144,12 +144,108 @@ pub extern "C" fn usleep(microseconds: core::ffi::c_uint) -> c_int {
 
 #[c_api(header = "unistd.h")]
 pub extern "C" fn fchown(
-    _fd: c_int,
-    _owner: crate::c_types::uid_t,
-    _group: crate::c_types::gid_t,
+    fd: c_int,
+    owner: crate::c_types::uid_t,
+    group: crate::c_types::gid_t,
 ) -> c_int {
-    // Ownership changes are accepted but ignored on descriptors.
-    0
+    let r = unsafe {
+        crate::raw::syscall3(
+            crate::raw::nr::FCHOWN,
+            fd as i64 as u64,
+            u64::from(owner),
+            u64::from(group),
+        )
+    };
+    if r < 0 {
+        crate::errno::set_errno(crate::errno::Errno((-r) as i32));
+        -1
+    } else {
+        0
+    }
+}
+
+#[c_api(header = "unistd.h")]
+pub unsafe extern "C" fn chown(
+    path: *const c_char,
+    owner: crate::c_types::uid_t,
+    group: crate::c_types::gid_t,
+) -> c_int {
+    let r = unsafe {
+        crate::raw::syscall3(
+            crate::raw::nr::CHOWN,
+            path as u64,
+            u64::from(owner),
+            u64::from(group),
+        )
+    };
+    if r < 0 {
+        crate::errno::set_errno(crate::errno::Errno((-r) as i32));
+        -1
+    } else {
+        0
+    }
+}
+
+#[c_api(header = "unistd.h")]
+pub unsafe extern "C" fn lchown(
+    path: *const c_char,
+    owner: crate::c_types::uid_t,
+    group: crate::c_types::gid_t,
+) -> c_int {
+    let r = unsafe {
+        crate::raw::syscall3(
+            crate::raw::nr::LCHOWN,
+            path as u64,
+            u64::from(owner),
+            u64::from(group),
+        )
+    };
+    if r < 0 {
+        crate::errno::set_errno(crate::errno::Errno((-r) as i32));
+        -1
+    } else {
+        0
+    }
+}
+
+#[c_api(header = "unistd.h")]
+pub unsafe extern "C" fn fchownat(
+    dirfd: c_int,
+    path: *const c_char,
+    owner: crate::c_types::uid_t,
+    group: crate::c_types::gid_t,
+    flags: c_int,
+) -> c_int {
+    let r = unsafe {
+        crate::raw::syscall6(
+            crate::raw::nr::FCHOWNAT,
+            [
+                dirfd as i64 as u64,
+                path as u64,
+                u64::from(owner),
+                u64::from(group),
+                flags as u64,
+                0,
+            ],
+        )
+    };
+    if r < 0 {
+        crate::errno::set_errno(crate::errno::Errno((-r) as i32));
+        -1
+    } else {
+        0
+    }
+}
+
+#[c_api(header = "unistd.h")]
+pub extern "C" fn fchdir(fd: c_int) -> c_int {
+    let r = unsafe { crate::raw::syscall3(crate::raw::nr::FCHDIR, fd as i64 as u64, 0, 0) };
+    if r < 0 {
+        crate::errno::set_errno(crate::errno::Errno((-r) as i32));
+        -1
+    } else {
+        0
+    }
 }
 
 #[c_api(header = "pwd.h")]
@@ -227,12 +323,6 @@ unsafe extern "C" fn __cxa_thread_atexit(
     unsafe { __cxa_atexit(handler, argument, dso) }
 }
 
-const AT_FDCWD: c_int = -100;
-
-fn is_abs_path(path: *const c_char) -> bool {
-    !path.is_null() && unsafe { *path as u8 } == b'/'
-}
-
 #[c_api(header = "fcntl.h")]
 pub unsafe extern "C" fn openat(
     dirfd: c_int,
@@ -289,13 +379,212 @@ pub unsafe extern "C" fn fchmodat(
     dirfd: c_int,
     path: *const c_char,
     mode: crate::c_types::mode_t,
-    _flags: c_int,
+    flags: c_int,
 ) -> c_int {
-    if dirfd == AT_FDCWD || is_abs_path(path) {
-        return unsafe { crate::c_fs::chmod(path, mode) };
+    let r = unsafe {
+        crate::raw::syscall6(
+            crate::raw::nr::FCHMODAT,
+            [
+                dirfd as i64 as u64,
+                path as u64,
+                u64::from(mode),
+                flags as u64,
+                0,
+                0,
+            ],
+        )
+    };
+    if r < 0 {
+        crate::errno::set_errno(crate::errno::Errno((-r) as i32));
+        -1
+    } else {
+        0
     }
-    crate::errno::set_errno(crate::errno::Errno::ENOSYS);
-    -1
+}
+
+#[c_api(header = "sys/stat.h")]
+pub unsafe extern "C" fn fstatat(
+    dirfd: c_int,
+    path: *const c_char,
+    output: *mut crate::c_types::Stat,
+    flags: c_int,
+) -> c_int {
+    let r = unsafe {
+        crate::raw::syscall6(
+            crate::raw::nr::NEWFSTATAT,
+            [
+                dirfd as i64 as u64,
+                path as u64,
+                output as u64,
+                flags as u64,
+                0,
+                0,
+            ],
+        )
+    };
+    if r < 0 {
+        crate::errno::set_errno(crate::errno::Errno((-r) as i32));
+        -1
+    } else {
+        0
+    }
+}
+
+#[c_api(header = "sys/stat.h")]
+pub unsafe extern "C" fn mkdirat(
+    dirfd: c_int,
+    path: *const c_char,
+    mode: crate::c_types::mode_t,
+) -> c_int {
+    let r = unsafe {
+        crate::raw::syscall3(
+            crate::raw::nr::MKDIRAT,
+            dirfd as i64 as u64,
+            path as u64,
+            u64::from(mode),
+        )
+    };
+    if r < 0 {
+        crate::errno::set_errno(crate::errno::Errno((-r) as i32));
+        -1
+    } else {
+        0
+    }
+}
+
+#[c_api(header = "stdio.h")]
+pub unsafe extern "C" fn renameat(
+    olddirfd: c_int,
+    oldpath: *const c_char,
+    newdirfd: c_int,
+    newpath: *const c_char,
+) -> c_int {
+    let r = unsafe {
+        crate::raw::syscall6(
+            crate::raw::nr::RENAMEAT,
+            [
+                olddirfd as i64 as u64,
+                oldpath as u64,
+                newdirfd as i64 as u64,
+                newpath as u64,
+                0,
+                0,
+            ],
+        )
+    };
+    if r < 0 {
+        crate::errno::set_errno(crate::errno::Errno((-r) as i32));
+        -1
+    } else {
+        0
+    }
+}
+
+#[c_api(header = "unistd.h")]
+pub unsafe extern "C" fn linkat(
+    olddirfd: c_int,
+    oldpath: *const c_char,
+    newdirfd: c_int,
+    newpath: *const c_char,
+    flags: c_int,
+) -> c_int {
+    let r = unsafe {
+        crate::raw::syscall6(
+            crate::raw::nr::LINKAT,
+            [
+                olddirfd as i64 as u64,
+                oldpath as u64,
+                newdirfd as i64 as u64,
+                newpath as u64,
+                flags as u64,
+                0,
+            ],
+        )
+    };
+    if r < 0 {
+        crate::errno::set_errno(crate::errno::Errno((-r) as i32));
+        -1
+    } else {
+        0
+    }
+}
+
+#[c_api(header = "unistd.h")]
+pub unsafe extern "C" fn symlinkat(
+    target: *const c_char,
+    newdirfd: c_int,
+    linkpath: *const c_char,
+) -> c_int {
+    let r = unsafe {
+        crate::raw::syscall3(
+            crate::raw::nr::SYMLINKAT,
+            target as u64,
+            newdirfd as i64 as u64,
+            linkpath as u64,
+        )
+    };
+    if r < 0 {
+        crate::errno::set_errno(crate::errno::Errno((-r) as i32));
+        -1
+    } else {
+        0
+    }
+}
+
+#[c_api(header = "unistd.h")]
+pub unsafe extern "C" fn readlinkat(
+    dirfd: c_int,
+    path: *const c_char,
+    buffer: *mut c_char,
+    size: usize,
+) -> crate::c_types::ssize_t {
+    let r = unsafe {
+        crate::raw::syscall6(
+            crate::raw::nr::READLINKAT,
+            [
+                dirfd as i64 as u64,
+                path as u64,
+                buffer as u64,
+                size as u64,
+                0,
+                0,
+            ],
+        )
+    };
+    if r < 0 {
+        crate::errno::set_errno(crate::errno::Errno((-r) as i32));
+        -1
+    } else {
+        r as crate::c_types::ssize_t
+    }
+}
+
+#[c_api(header = "unistd.h")]
+pub unsafe extern "C" fn faccessat(
+    dirfd: c_int,
+    path: *const c_char,
+    mode: c_int,
+    flags: c_int,
+) -> c_int {
+    let r = unsafe {
+        crate::raw::syscall6(
+            crate::raw::nr::FACCESSAT,
+            [
+                dirfd as i64 as u64,
+                path as u64,
+                mode as u64,
+                flags as u64,
+                0,
+                0,
+            ],
+        )
+    };
+    if r < 0 {
+        crate::errno::set_errno(crate::errno::Errno((-r) as i32));
+        -1
+    } else {
+        0
+    }
 }
 
 #[c_api(header = "unistd.h")]
@@ -332,6 +621,77 @@ pub unsafe extern "C" fn pathconf(_path: *const c_char, name: c_int) -> core::ff
             crate::errno::set_errno(crate::errno::Errno::EINVAL);
             -1
         }
+    }
+}
+
+#[c_api(header = "unistd.h")]
+pub extern "C" fn fpathconf(_fd: c_int, name: c_int) -> core::ffi::c_long {
+    unsafe { pathconf(ptr::null(), name) }
+}
+
+#[c_api(header = "utime.h", name = "utimbuf")]
+#[repr(C)]
+pub struct Utimbuf {
+    pub actime: crate::c_types::time_t,
+    pub modtime: crate::c_types::time_t,
+}
+
+#[c_api(header = "utime.h")]
+pub unsafe extern "C" fn utime(path: *const c_char, times: *const Utimbuf) -> c_int {
+    if times.is_null() {
+        return unsafe { utimensat(-100, path, ptr::null(), 0) };
+    }
+    let input = unsafe { &*times };
+    let pair = [
+        crate::c_types::Timespec {
+            tv_sec: input.actime,
+            tv_nsec: 0,
+        },
+        crate::c_types::Timespec {
+            tv_sec: input.modtime,
+            tv_nsec: 0,
+        },
+    ];
+    unsafe { utimensat(-100, path, pair.as_ptr(), 0) }
+}
+
+#[c_api(header = "sys/vfs.h", name = "statfs")]
+#[repr(C)]
+pub struct Statfs {
+    pub f_type: core::ffi::c_long,
+    pub f_bsize: core::ffi::c_long,
+    pub f_blocks: u64,
+    pub f_bfree: u64,
+    pub f_bavail: u64,
+    pub f_files: u64,
+    pub f_ffree: u64,
+    pub f_fsid: [c_int; 2],
+    pub f_namelen: core::ffi::c_long,
+    pub f_frsize: core::ffi::c_long,
+    pub f_flags: core::ffi::c_long,
+    pub f_spare: [core::ffi::c_long; 4],
+}
+
+#[c_api(header = "sys/vfs.h")]
+pub unsafe extern "C" fn statfs(path: *const c_char, buf: *mut Statfs) -> c_int {
+    let r = unsafe { crate::raw::syscall3(crate::raw::nr::STATFS, path as u64, buf as u64, 0) };
+    if r < 0 {
+        crate::errno::set_errno(crate::errno::Errno((-r) as i32));
+        -1
+    } else {
+        0
+    }
+}
+
+#[c_api(header = "sys/vfs.h")]
+pub unsafe extern "C" fn fstatfs(fd: c_int, buf: *mut Statfs) -> c_int {
+    let r =
+        unsafe { crate::raw::syscall3(crate::raw::nr::FSTATFS, fd as i64 as u64, buf as u64, 0) };
+    if r < 0 {
+        crate::errno::set_errno(crate::errno::Errno((-r) as i32));
+        -1
+    } else {
+        0
     }
 }
 
@@ -428,9 +788,8 @@ pub unsafe extern "C" fn futimens(fd: c_int, times: *const crate::c_types::Times
 }
 
 #[c_api(header = "dirent.h")]
-pub extern "C" fn fdopendir(_fd: c_int) -> *mut crate::c_fs::Directory {
-    crate::errno::set_errno(crate::errno::Errno::ENOSYS);
-    ptr::null_mut()
+pub extern "C" fn fdopendir(fd: c_int) -> *mut crate::c_fs::Directory {
+    crate::c_fs::directory_from_fd(fd)
 }
 
 #[c_api(header = "unistd.h")]

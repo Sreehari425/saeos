@@ -16,7 +16,7 @@ use core::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-const CAPACITY: usize = 16 * 1024;
+const CAPACITY: usize = 64 * 1024;
 const ATOMIC_WRITE: usize = 4096;
 static NEXT_INODE: AtomicU64 = AtomicU64::new(1);
 

@@ -341,6 +341,7 @@ pub fn dispatch<M: UserMemory>(context: &Context<M>, number: u64, args: [u64; 6]
         EXECVE => execve(context, a0, a1, a2),
         GETCWD => getcwd(context, a0, a1),
         CHDIR => chdir(context, a0),
+        FCHDIR => fchdir(context, a0),
         UMASK => Ok(context
             .process
             .file_creation_mask(Some(a0 as u16 & 0o777))
@@ -414,12 +415,15 @@ pub fn dispatch<M: UserMemory>(context: &Context<M>, number: u64, args: [u64; 6]
         UTIMES => utimes_syscall(context, a0, a1),
         OPENAT => openat_syscall(context, a0, a1, a2, a3),
         MKDIRAT => mkdirat_syscall(context, a0, a1, a2),
+        FCHOWNAT => fchownat_syscall(context, a0, a1, a2, a3, a4),
         NEWFSTATAT => newfstatat_syscall(context, a0, a1, a2, a3),
         UNLINKAT => unlinkat_syscall(context, a0, a1, a2),
         RENAMEAT => renameat_syscall(context, a0, a1, a2, a3),
         LINKAT => linkat_syscall(context, a0, a1, a2, a3, a4),
         SYMLINKAT => symlinkat_syscall(context, a0, a1, a2),
         READLINKAT => readlinkat_syscall(context, a0, a1, a2, a3),
+        FCHMODAT => fchmodat_syscall(context, a0, a1, a2, a3),
+        FACCESSAT => faccessat_syscall(context, a0, a1, a2, a3),
         UTIMENSAT => utimensat_syscall(context, a0, a1, a2, a3),
         MOUNT => mount_syscall(context, a0, a1, a2, a3),
         UMOUNT2 => umount_syscall(context, a0),
@@ -440,6 +444,26 @@ pub fn dispatch<M: UserMemory>(context: &Context<M>, number: u64, args: [u64; 6]
             context
                 .vfs
                 .chown(&path, id(a1), id(a2), &context.process.credentials())
+                .map(|()| 0)
+        }),
+        FCHOWN => fd(a0).and_then(|fd| {
+            let id = |raw: u64| (raw as u32 != u32::MAX).then_some(raw as u32);
+            context
+                .vfs
+                .fchown(
+                    context.files,
+                    fd,
+                    id(a1),
+                    id(a2),
+                    &context.process.credentials(),
+                )
+                .map(|()| 0)
+        }),
+        LCHOWN => path(context, a0).and_then(|path| {
+            let id = |raw: u64| (raw as u32 != u32::MAX).then_some(raw as u32);
+            context
+                .vfs
+                .lchown(&path, id(a1), id(a2), &context.process.credentials())
                 .map(|()| 0)
         }),
         GETDENTS64 => getdents64(context, a0, a1, a2),
@@ -716,6 +740,82 @@ fn mkdirat_syscall<M: UserMemory>(
     context
         .vfs
         .mkdir_as(&resolved, mode, &context.process.credentials())
+        .map(|()| 0)
+}
+
+fn fchownat_syscall<M: UserMemory>(
+    context: &Context<M>,
+    dirfd_raw: u64,
+    path_ptr: u64,
+    uid_raw: u64,
+    gid_raw: u64,
+    flags: u64,
+) -> Result<u64, Errno> {
+    let id = |raw: u64| (raw as u32 != u32::MAX).then_some(raw as u32);
+    let uid = id(uid_raw);
+    let gid = id(gid_raw);
+    if flags & AT_EMPTY_PATH != 0
+        && context
+            .memory
+            .read_cstr(path_ptr, 1)
+            .is_ok_and(|s| s.is_empty())
+    {
+        return context
+            .vfs
+            .fchown(
+                context.files,
+                fd(dirfd_raw)?,
+                uid,
+                gid,
+                &context.process.credentials(),
+            )
+            .map(|()| 0);
+    }
+    let resolved = path_at(context, dirfd_raw, path_ptr)?;
+    if flags & AT_SYMLINK_NOFOLLOW != 0 {
+        context
+            .vfs
+            .lchown(&resolved, uid, gid, &context.process.credentials())
+            .map(|()| 0)
+    } else {
+        context
+            .vfs
+            .chown(&resolved, uid, gid, &context.process.credentials())
+            .map(|()| 0)
+    }
+}
+
+fn fchmodat_syscall<M: UserMemory>(
+    context: &Context<M>,
+    dirfd_raw: u64,
+    path_ptr: u64,
+    mode_raw: u64,
+    flags: u64,
+) -> Result<u64, Errno> {
+    if flags & AT_SYMLINK_NOFOLLOW != 0 {
+        return Err(Errno::EOPNOTSUPP);
+    }
+    let resolved = path_at(context, dirfd_raw, path_ptr)?;
+    context
+        .vfs
+        .chmod(&resolved, mode_raw as u16, &context.process.credentials())
+        .map(|()| 0)
+}
+
+fn faccessat_syscall<M: UserMemory>(
+    context: &Context<M>,
+    dirfd_raw: u64,
+    path_ptr: u64,
+    mode_raw: u64,
+    _flags: u64,
+) -> Result<u64, Errno> {
+    if mode_raw > 7 {
+        return Err(Errno::EINVAL);
+    }
+    let resolved = path_at(context, dirfd_raw, path_ptr)?;
+    context
+        .vfs
+        .access(&resolved, mode_raw as u16, &context.process.credentials())
         .map(|()| 0)
 }
 
@@ -1213,6 +1313,17 @@ fn chdir<M: UserMemory>(context: &Context<M>, path_address: u64) -> Result<u64, 
     Ok(0)
 }
 
+fn fchdir<M: UserMemory>(context: &Context<M>, dirfd_raw: u64) -> Result<u64, Errno> {
+    let dir_file = context.files.get(fd(dirfd_raw)?)?;
+    if dir_file.inode.kind() != crate::fs::InodeKind::Directory {
+        return Err(Errno::ENOTDIR);
+    }
+    let base = dir_file.path.as_deref().ok_or(Errno::ENOENT)?;
+    let directory = context.vfs.chdir(base, &context.process.credentials())?;
+    context.process.set_cwd(directory);
+    Ok(0)
+}
+
 fn read<M: UserMemory>(
     context: &Context<M>,
     fd_value: u64,
@@ -1224,30 +1335,52 @@ fn read<M: UserMemory>(
         return crypto::read(context, fd_value, buffer, count);
     }
     let fd = fd(fd_value)?;
-    let count = usize::try_from(count)
-        .unwrap_or(usize::MAX)
-        .min(MAX_TRANSFER);
+    let requested = usize::try_from(count).unwrap_or(usize::MAX);
+    let is_regular = context
+        .files
+        .get(fd)
+        .is_ok_and(|file| file.inode.kind() == crate::fs::InodeKind::File);
+    let limit = if is_regular {
+        requested.min(16 * 1024 * 1024)
+    } else {
+        requested.min(MAX_TRANSFER)
+    };
     // Check the destination first, so a bad pointer does not consume data.
-    check_range(buffer, count)?;
+    check_range(buffer, limit)?;
     #[cfg(all(feature = "net", not(host_model)))]
-    if let Some(read) = net::read_stream(context, fd, buffer, count)? {
+    if let Some(read) = net::read_stream(context, fd, buffer, limit)? {
         return Ok(read);
     }
-    let mut data = alloc::vec![0u8; count];
-    let read = context.vfs.read(context.files, fd, &mut data)?;
-    if let Err(error) = context.memory.write(buffer, &data[..read]) {
-        // Nothing reached the caller, so give the data back: the position
-        // only advances by what was copied, as on Linux. (Devices have no
-        // position; their data is gone either way.)
-        let _ = context.vfs.lseek(
-            context.files,
-            fd,
-            -(read as i64),
-            crate::fs::Whence::Current,
-        );
-        return Err(error);
+    let mut data = alloc::vec![0u8; limit.min(MAX_TRANSFER)];
+    let mut total = 0usize;
+    while total < limit {
+        let step = (limit - total).min(MAX_TRANSFER);
+        let slice = &mut data[..step];
+        let read = match context.vfs.read(context.files, fd, slice) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(_) if total > 0 => break,
+            Err(error) => return Err(error),
+        };
+        if let Err(error) = context.memory.write(buffer + total as u64, &slice[..read]) {
+            // Nothing from this chunk reached the caller, so rewind it.
+            let _ = context.vfs.lseek(
+                context.files,
+                fd,
+                -(read as i64),
+                crate::fs::Whence::Current,
+            );
+            if total > 0 {
+                break;
+            }
+            return Err(error);
+        }
+        total += read;
+        if !is_regular || read < step {
+            break;
+        }
     }
-    Ok(read as u64)
+    Ok(total as u64)
 }
 
 fn write<M: UserMemory>(
@@ -1261,19 +1394,44 @@ fn write<M: UserMemory>(
         return crypto::write(context, fd_value, buffer, count);
     }
     let fd = fd(fd_value)?;
-    let count = usize::try_from(count)
-        .unwrap_or(usize::MAX)
-        .min(MAX_TRANSFER);
-    check_range(buffer, count)?;
-    let mut data = alloc::vec![0u8; count];
-    context.memory.read(buffer, &mut data)?;
-    #[cfg(all(feature = "net", not(host_model)))]
-    if let Some(written) = net::write_stream(context, fd, &data)? {
-        return Ok(written);
+    let requested = usize::try_from(count).unwrap_or(usize::MAX);
+    let is_regular = context
+        .files
+        .get(fd)
+        .is_ok_and(|file| file.inode.kind() == crate::fs::InodeKind::File);
+    let limit = if is_regular {
+        requested.min(16 * 1024 * 1024)
+    } else {
+        requested.min(MAX_TRANSFER)
+    };
+    check_range(buffer, limit)?;
+    let mut data = alloc::vec![0u8; limit.min(MAX_TRANSFER)];
+    let mut total = 0usize;
+    while total < limit {
+        let step = (limit - total).min(MAX_TRANSFER);
+        let slice = &mut data[..step];
+        context.memory.read(buffer + total as u64, slice)?;
+        #[cfg(all(feature = "net", not(host_model)))]
+        if total == 0
+            && let Some(written) = net::write_stream(context, fd, slice)?
+        {
+            return Ok(written);
+        }
+        let written =
+            match context
+                .vfs
+                .write_as(context.files, fd, slice, &context.process.credentials())
+            {
+                Ok(n) => n,
+                Err(_) if total > 0 => break,
+                Err(error) => return Err(error),
+            };
+        total += written;
+        if !is_regular || written < step {
+            break;
+        }
     }
-    Ok(context
-        .vfs
-        .write_as(context.files, fd, &data, &context.process.credentials())? as u64)
+    Ok(total as u64)
 }
 
 fn positioned_io<M: UserMemory>(

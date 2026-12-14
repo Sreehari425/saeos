@@ -49,6 +49,38 @@ pub unsafe extern "C" fn execv(path: *const c_char, argv: *const *mut c_char) ->
 }
 
 #[c_api(header = "unistd.h")]
+pub unsafe extern "C" fn execl(path: *const c_char, arg0: *const c_char, mut rest: ...) -> c_int {
+    let mut argv = Vec::new();
+    argv.push(arg0.cast_mut());
+    if !arg0.is_null() {
+        loop {
+            let next = unsafe { rest.next_arg::<*const c_char>() };
+            argv.push(next.cast_mut());
+            if next.is_null() {
+                break;
+            }
+        }
+    }
+    unsafe { execv(path, argv.as_ptr()) }
+}
+
+#[c_api(header = "unistd.h")]
+pub unsafe extern "C" fn execlp(file: *const c_char, arg0: *const c_char, mut rest: ...) -> c_int {
+    let mut argv = Vec::new();
+    argv.push(arg0.cast_mut());
+    if !arg0.is_null() {
+        loop {
+            let next = unsafe { rest.next_arg::<*const c_char>() };
+            argv.push(next.cast_mut());
+            if next.is_null() {
+                break;
+            }
+        }
+    }
+    unsafe { execvp(file, argv.as_ptr()) }
+}
+
+#[c_api(header = "unistd.h")]
 pub unsafe extern "C" fn execvp(name: *const c_char, argv: *const *mut c_char) -> c_int {
     let name_bytes = unsafe { c_bytes(name) };
     if name_bytes.contains(&b'/') {
@@ -273,6 +305,21 @@ pub unsafe extern "C" fn sigprocmask(
 }
 
 #[c_api(header = "signal.h")]
+pub unsafe extern "C" fn pthread_sigmask(
+    how: c_int,
+    desired: *const sigset_t,
+    previous: *mut sigset_t,
+) -> c_int {
+    let r = unsafe {
+        raw::syscall6(
+            nr::RT_SIGPROCMASK,
+            [how as u64, desired as u64, previous as u64, 8, 0, 0],
+        )
+    };
+    if r < 0 { (-r) as c_int } else { 0 }
+}
+
+#[c_api(header = "signal.h")]
 pub unsafe extern "C" fn sigemptyset(set: *mut sigset_t) -> c_int {
     unsafe { set.write(0) };
     0
@@ -487,6 +534,184 @@ pub extern "C" fn getpwuid(uid: uid_t) -> *mut Passwd {
     passwd(|accounts| accounts.user_by_id(uid))
 }
 
+#[c_api(header = "grp.h", name = "group")]
+#[repr(C)]
+pub struct Group {
+    pub gr_name: *mut c_char,
+    pub gr_passwd: *mut c_char,
+    pub gr_gid: gid_t,
+    pub gr_mem: *mut *mut c_char,
+}
+
+struct GroupBuffer {
+    record: Group,
+    strings: Vec<u8>,
+    members: Vec<*mut c_char>,
+}
+
+#[thread_local]
+static mut GROUP_RECORD: Option<GroupBuffer> = None;
+
+#[thread_local]
+static mut GROUP_ITER_INDEX: usize = 0;
+
+fn store_group_entry(entry: &crate::accounts::Group) -> *mut Group {
+    let total_bytes =
+        entry.name.len() + 1 + 2 + entry.members.iter().map(|m| m.len() + 1).sum::<usize>();
+    let mut strings = Vec::<u8>::new();
+    if strings.try_reserve_exact(total_bytes).is_err() {
+        set_errno(Errno::ENOMEM);
+        return ptr::null_mut();
+    }
+    let mut members = Vec::<*mut c_char>::new();
+    if members.try_reserve_exact(entry.members.len() + 1).is_err() {
+        set_errno(Errno::ENOMEM);
+        return ptr::null_mut();
+    }
+    let gr_name = unsafe { strings.as_mut_ptr().add(strings.len()).cast::<c_char>() };
+    strings.extend_from_slice(entry.name.as_bytes());
+    strings.push(0);
+    let gr_passwd = unsafe { strings.as_mut_ptr().add(strings.len()).cast::<c_char>() };
+    strings.extend_from_slice(b"x\0");
+    for member in &entry.members {
+        let ptr = unsafe { strings.as_mut_ptr().add(strings.len()).cast::<c_char>() };
+        strings.extend_from_slice(member.as_bytes());
+        strings.push(0);
+        members.push(ptr);
+    }
+    members.push(ptr::null_mut());
+    let gr_mem = members.as_mut_ptr();
+    let slot = &raw mut GROUP_RECORD;
+    unsafe {
+        *slot = Some(GroupBuffer {
+            record: Group {
+                gr_name,
+                gr_passwd,
+                gr_gid: entry.gid,
+                gr_mem,
+            },
+            strings,
+            members,
+        });
+        let storage = (*slot).as_mut().unwrap();
+        debug_assert!(!storage.strings.is_empty());
+        debug_assert!(!storage.members.is_empty());
+        &mut storage.record
+    }
+}
+
+fn group_lookup(
+    find: impl for<'a> FnOnce(&'a crate::accounts::Accounts) -> Option<&'a crate::accounts::Group>,
+) -> *mut Group {
+    let result = crate::fs::read_to_string("/etc/group")
+        .and_then(|text| crate::accounts::Accounts::parse("", &text));
+    let accounts = match result {
+        Ok(accounts) => accounts,
+        Err(error) => {
+            set_errno(error);
+            return ptr::null_mut();
+        }
+    };
+    let Some(entry) = find(&accounts) else {
+        return ptr::null_mut();
+    };
+    store_group_entry(entry)
+}
+
+#[c_api(header = "grp.h")]
+pub extern "C" fn setgrent() {
+    unsafe { GROUP_ITER_INDEX = 0 };
+}
+
+#[c_api(header = "grp.h")]
+pub extern "C" fn endgrent() {
+    unsafe { GROUP_ITER_INDEX = 0 };
+}
+
+#[c_api(header = "grp.h")]
+pub extern "C" fn getgrent() -> *mut Group {
+    let result = crate::fs::read_to_string("/etc/group")
+        .and_then(|text| crate::accounts::Accounts::parse("", &text));
+    let Ok(accounts) = result else {
+        return ptr::null_mut();
+    };
+    let idx = unsafe { GROUP_ITER_INDEX };
+    let Some(entry) = accounts.group_at(idx) else {
+        return ptr::null_mut();
+    };
+    unsafe { GROUP_ITER_INDEX = idx + 1 };
+    store_group_entry(entry)
+}
+
+#[c_api(header = "grp.h")]
+pub unsafe extern "C" fn getgrnam(name: *const c_char) -> *mut Group {
+    let Ok(name) = core::str::from_utf8(unsafe { c_bytes(name) }) else {
+        return ptr::null_mut();
+    };
+    group_lookup(|accounts| accounts.group(name))
+}
+
+#[c_api(header = "grp.h")]
+pub extern "C" fn getgrgid(gid: gid_t) -> *mut Group {
+    group_lookup(|accounts| accounts.group_by_id(gid))
+}
+
+#[c_api(header = "grp.h")]
+pub unsafe extern "C" fn getgrnam_r(
+    name: *const c_char,
+    record: *mut Group,
+    _buffer: *mut c_char,
+    _size: usize,
+    result: *mut *mut Group,
+) -> c_int {
+    let found = unsafe { getgrnam(name) };
+    if found.is_null() {
+        unsafe { *result = ptr::null_mut() };
+        return 0;
+    }
+    unsafe {
+        record.write(found.read());
+        *result = record;
+    }
+    0
+}
+
+#[c_api(header = "grp.h")]
+pub unsafe extern "C" fn getgrgid_r(
+    gid: gid_t,
+    record: *mut Group,
+    _buffer: *mut c_char,
+    _size: usize,
+    result: *mut *mut Group,
+) -> c_int {
+    let found = getgrgid(gid);
+    if found.is_null() {
+        unsafe { *result = ptr::null_mut() };
+        return 0;
+    }
+    unsafe {
+        record.write(found.read());
+        *result = record;
+    }
+    0
+}
+
+#[c_api(header = "unistd.h")]
+pub unsafe extern "C" fn getgroups(size: c_int, list: *mut gid_t) -> c_int {
+    c_result(unsafe { raw::syscall3(nr::GETGROUPS, size as i64 as u64, list as u64, 0) }) as c_int
+}
+
+#[c_api(header = "unistd.h")]
+pub extern "C" fn getpgid(pid: pid_t) -> pid_t {
+    c_result(unsafe { raw::syscall3(nr::GETPGID, pid as i64 as u64, 0, 0) }) as pid_t
+}
+
+#[c_api(header = "unistd.h")]
+pub extern "C" fn setpgid(pid: pid_t, pgid: pid_t) -> c_int {
+    c_result(unsafe { raw::syscall3(nr::SETPGID, pid as i64 as u64, pgid as i64 as u64, 0) })
+        as c_int
+}
+
 #[c_api(header = "unistd.h")]
 pub extern "C" fn getlogin() -> *mut c_char {
     let account = getpwuid(getuid());
@@ -534,20 +759,34 @@ pub unsafe extern "C" fn system(command: *const c_char) -> c_int {
 }
 
 #[c_api(header = "unistd.h")]
+pub const _SC_ARG_MAX: c_int = 0;
+#[c_api(header = "unistd.h")]
+pub const _SC_CLK_TCK: c_int = 2;
+#[c_api(header = "unistd.h")]
+pub const _SC_NGROUPS_MAX: c_int = 3;
+#[c_api(header = "unistd.h")]
+pub const _SC_OPEN_MAX: c_int = 4;
+#[c_api(header = "unistd.h")]
 pub const _SC_PAGESIZE: c_int = 30;
 #[c_api(header = "unistd.h")]
 pub const _SC_PAGE_SIZE: c_int = _SC_PAGESIZE;
 #[c_api(header = "unistd.h")]
-pub const _SC_ARG_MAX: c_int = 0;
+pub const _SC_GETGR_R_SIZE_MAX: c_int = 69;
 #[c_api(header = "unistd.h")]
 pub const _SC_GETPW_R_SIZE_MAX: c_int = 70;
+#[c_api(header = "unistd.h")]
+pub const _SC_NPROCESSORS_ONLN: c_int = 84;
 
 #[c_api(header = "unistd.h")]
 pub extern "C" fn sysconf(query: c_int) -> core::ffi::c_long {
     match query {
         _SC_PAGESIZE => 4096,
-        _SC_ARG_MAX => 32768,
-        _SC_GETPW_R_SIZE_MAX => 4096,
+        _SC_ARG_MAX => 131_072,
+        _SC_CLK_TCK => 100,
+        _SC_NGROUPS_MAX => 64,
+        _SC_OPEN_MAX => core::ffi::c_long::from(getdtablesize()),
+        _SC_GETGR_R_SIZE_MAX | _SC_GETPW_R_SIZE_MAX => 4096,
+        _SC_NPROCESSORS_ONLN => 1,
         _ => {
             set_errno(Errno::EINVAL);
             -1

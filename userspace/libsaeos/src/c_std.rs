@@ -848,6 +848,75 @@ pub unsafe extern "C" fn putenv(entry: *mut c_char) -> c_int {
 }
 
 #[c_api(header = "stdlib.h")]
+#[cfg_attr(feature = "c-sdk", linkage = "weak")]
+pub unsafe extern "C" fn setenv(
+    name: *const c_char,
+    value: *const c_char,
+    overwrite: c_int,
+) -> c_int {
+    if name.is_null() || value.is_null() {
+        set_errno(Errno::EINVAL);
+        return -1;
+    }
+    let name_bytes = unsafe { c_bytes(name) };
+    if name_bytes.is_empty() || name_bytes.contains(&b'=') {
+        set_errno(Errno::EINVAL);
+        return -1;
+    }
+    if overwrite == 0 && !unsafe { crate::c::getenv(name) }.is_null() {
+        return 0;
+    }
+    let value_bytes = unsafe { c_bytes(value) };
+    let total = match name_bytes
+        .len()
+        .checked_add(1)
+        .and_then(|n| n.checked_add(value_bytes.len()))
+        .and_then(|n| n.checked_add(1))
+    {
+        Some(n) => n,
+        None => {
+            set_errno(Errno::ENOMEM);
+            return -1;
+        }
+    };
+    let entry = crate::c::malloc(total).cast::<u8>();
+    if entry.is_null() {
+        set_errno(Errno::ENOMEM);
+        return -1;
+    }
+    unsafe {
+        ptr::copy_nonoverlapping(name_bytes.as_ptr(), entry, name_bytes.len());
+        entry.add(name_bytes.len()).write(b'=');
+        ptr::copy_nonoverlapping(
+            value_bytes.as_ptr(),
+            entry.add(name_bytes.len() + 1),
+            value_bytes.len(),
+        );
+        entry.add(name_bytes.len() + 1 + value_bytes.len()).write(0);
+    }
+    if unsafe { putenv(entry.cast()) } != 0 {
+        unsafe { crate::c::free(entry.cast()) };
+        return -1;
+    }
+    0
+}
+
+#[c_api(header = "stdlib.h")]
+#[cfg_attr(feature = "c-sdk", linkage = "weak")]
+pub unsafe extern "C" fn unsetenv(name: *const c_char) -> c_int {
+    if name.is_null() {
+        set_errno(Errno::EINVAL);
+        return -1;
+    }
+    let name_bytes = unsafe { c_bytes(name) };
+    if name_bytes.is_empty() || name_bytes.contains(&b'=') {
+        set_errno(Errno::EINVAL);
+        return -1;
+    }
+    unsafe { putenv(name.cast_mut()) }
+}
+
+#[c_api(header = "stdlib.h")]
 pub unsafe extern "C" fn mkstemp(template: *mut c_char) -> c_int {
     use crate::c::{close, open_mode, read};
     const LETTERS: &[u8; 64] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-";

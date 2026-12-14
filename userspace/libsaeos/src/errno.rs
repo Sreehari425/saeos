@@ -33,10 +33,13 @@ impl Errno {
     pub const ENOTDIR: Self = Self(20);
     pub const EISDIR: Self = Self(21);
     pub const EINVAL: Self = Self(22);
+    pub const ENFILE: Self = Self(23);
     pub const EMFILE: Self = Self(24);
     pub const ENOTTY: Self = Self(25);
+    pub const ETXTBSY: Self = Self(26);
     pub const ENOSPC: Self = Self(28);
     pub const ESPIPE: Self = Self(29);
+    pub const EROFS: Self = Self(30);
     pub const EDEADLK: Self = Self(35);
     pub const EMLINK: Self = Self(31);
     pub const EPIPE: Self = Self(32);
@@ -65,6 +68,7 @@ impl Errno {
     pub const ECONNREFUSED: Self = Self(111);
     pub const EALREADY: Self = Self(114);
     pub const EINPROGRESS: Self = Self(115);
+    pub const EDQUOT: Self = Self(122);
 
     pub const fn name(self) -> &'static str {
         match self.0 {

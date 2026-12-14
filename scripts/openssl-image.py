@@ -78,6 +78,11 @@ def main():
             file(f"target/saeos-ports/bash/{name}", f"/usr/share/saeos-dev/bash/{name}")
         for name in ["configure-flags.sh", "native-build.sh"]:
             file(f"userspace/c-sdk/bash/{name}", f"/usr/share/saeos-dev/bash/{name}")
+        file("userspace/c-sdk/coreutils/bootstrap-coreutils.sh", "/usr/share/saeos-dev/bootstrap-coreutils.sh", 0o755)
+        file("userspace/c-sdk/coreutils/configure-flags.sh", "/usr/share/saeos-dev/coreutils/configure-flags.sh")
+        for name in ["coreutils-source.tar.gz", "coreutils-source.sha256"]:
+            file(f"target/saeos-ports/coreutils/{name}", f"/usr/share/saeos-dev/coreutils/{name}")
+        file("target/saeos-ports/coreutils/COPYING", "/usr/share/licenses/coreutils/COPYING")
         file("target/saeos-sdk/lib/libm.a", "/usr/lib/libm.a")
         file(f"{stage}/lib/saeos/libclang_rt.builtins.a", "/usr/lib/saeos/libclang_rt.builtins.a")
         tree(f"{stage}/lib/clang", "/usr/lib/clang")
