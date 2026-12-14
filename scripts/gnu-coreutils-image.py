@@ -98,6 +98,17 @@ def main():
     if copying.is_file():
         add_file(copying, "/usr/share/licenses/coreutils/COPYING", 0o644)
 
+    # Inject dynamically linked OpenDoas (setuid root) and default /etc/doas.conf.
+    doas_root = ROOT / "target/saeos-ports/opendoas"
+    doas_bin = doas_root / "bin/doas"
+    if not doas_bin.is_file():
+        raise SystemExit(f"missing {doas_bin} (run make doas-port first)")
+    add_file(doas_bin, "/bin/doas", 0o4755)
+    add_file(ROOT / "configs/doas.conf", "/etc/doas.conf", 0o600)
+    doas_license = doas_root / "LICENSE"
+    if doas_license.is_file():
+        add_file(doas_license, "/usr/share/licenses/opendoas/LICENSE", 0o644)
+
     lines = []
     for kind, items in image.items():
         for item in items:

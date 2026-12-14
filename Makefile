@@ -102,7 +102,7 @@ all: bios
 # whose entry point is in its executable segment.
 USER_PROGRAMS := hello usertest init getty login sh sshd coreutils
 # The executables they produce (checked, and installed by initramfs.toml).
-USER_BINARIES := sysctl hello usertest init getty login sh sshd ls cat echo mkdir rm mv ln mount umount sync stat id true false clear chvt chsh lspci sleep play fbinfo fbtest modetest badapple ping ip curl
+USER_BINARIES := sysctl hello usertest init getty login sh sshd ls cat echo mkdir rm mv ln mount umount sync stat id true false clear chvt chsh su lspci sleep play fbinfo fbtest modetest badapple ping ip curl
 USER_TARGET := userspace/x86_64-saeos.json
 USER_BUILD = cargo build --release -Zjson-target-spec \
 	-Zbuild-std=core,alloc -Zbuild-std-features=compiler-builtins-mem \
@@ -942,13 +942,13 @@ initramfs-dev: userspace dynamic-sdk native-toolchain dev-tools make-port openss
 	python3 scripts/openssl-image.py --dev
 	$(MKINITRAMFS) build target/dev-image.toml -o $(DEV_INITRAMFS_BASE_IMAGE)
 
-initramfs-gnu: userspace dynamic-sdk coreutils-port
+initramfs-gnu: userspace dynamic-sdk coreutils-port doas-port
 	python3 scripts/gnu-coreutils-image.py -o target/initramfs-gnu.toml
 	$(MKINITRAMFS) build target/initramfs-gnu.toml -o $(INITRAMFS_GNU_IMAGE)
 	@if $(MKINITRAMFS) list $(INITRAMFS_GNU_IMAGE) | grep -q ' /test/'; then \
 		echo "initramfs: $(INITRAMFS_GNU_IMAGE) contains /test" >&2; exit 1; fi
 
-initramfs-dev-gnu: initramfs-dev coreutils-port
+initramfs-dev-gnu: initramfs-dev coreutils-port doas-port
 	python3 scripts/gnu-coreutils-image.py --dev -o target/dev-gnu-image.toml
 	$(MKINITRAMFS) build target/dev-gnu-image.toml -o $(DEV_INITRAMFS_GNU_IMAGE)
 
@@ -1012,11 +1012,12 @@ nasm-port make-port: %-port: c-sdk
 	SAEOS_CLANG=$(SAEOS_CLANG) SAEOS_AR=$(SAEOS_AR) bash $(C_SDK_SRC)/build-port.sh $* $(C_SDK) $(C_PORTS)
 	./scripts/check-user-elf.sh $(C_PORTS)/bin/$*
 
-.PHONY: bash-port bash-build-tools native-bash-test coreutils-source coreutils-port initramfs-gnu initramfs-dev-gnu native-coreutils-test gnu-coreutils-test
+.PHONY: bash-port bash-build-tools native-bash-test coreutils-source coreutils-port doas-port initramfs-gnu initramfs-dev-gnu native-coreutils-test gnu-coreutils-test
 bash-port: dynamic-sdk
 	SAEOS_CLANG=$(SAEOS_CLANG) SAEOS_AR=$(SAEOS_AR) bash $(C_SDK_SRC)/bash/build.sh $(C_SDK) $(C_PORTS)
 	@readelf -l $(C_PORTS)/bin/bash | grep -q '/lib/ld-saeos-x86_64.so.1'
 	@readelf -d $(C_PORTS)/bin/bash | grep -q 'libc.so.1'
+	@test "$$(readelf -d $(C_PORTS)/bin/bash | grep -c '(NEEDED)')" = 1
 
 bash-build-tools: c-sdk
 	SAEOS_CLANG=$(SAEOS_CLANG) SAEOS_AR=$(SAEOS_AR) bash $(C_SDK_SRC)/bash/build-tools.sh $(C_SDK) $(C_PORTS)
@@ -1028,11 +1029,17 @@ coreutils-source:
 coreutils-port: dynamic-sdk coreutils-source
 	SAEOS_CLANG=$(SAEOS_CLANG) SAEOS_AR=$(SAEOS_AR) bash $(C_SDK_SRC)/coreutils/build.sh $(C_SDK) $(C_PORTS)
 
+doas-port: dynamic-sdk
+	SAEOS_CLANG=$(SAEOS_CLANG) SAEOS_AR=$(SAEOS_AR) bash $(C_SDK_SRC)/opendoas/build.sh $(C_SDK) $(C_PORTS)
+	@readelf -l $(C_PORTS)/opendoas/bin/doas | grep -q '/lib/ld-saeos-x86_64.so.1'
+	@readelf -d $(C_PORTS)/opendoas/bin/doas | grep -q 'libc.so.1'
+	@test "$$(readelf -d $(C_PORTS)/opendoas/bin/doas | grep -c '(NEEDED)')" = 1
+
 gnu-coreutils-test: initramfs-gnu
 	$(MKINITRAMFS) build target/initramfs-gnu.toml --add-manifest $(C_SDK_SRC)/coreutils/gnu-switch-test.toml -o $(C_PORTS)/gnu-coreutils-test.cpio
 	cargo build -p $(KERNEL) --target $(BIOS_TARGET) --features $(BIOS_TEST_FEATURES),rtc,virtio-rng,user-test
 	INITRAMFS=$(C_PORTS)/gnu-coreutils-test.cpio CMDLINE='loglevel=warn init=/bin/sh -- /test/gnu-switch-test.sh' \
-		QEMU_TEST_EXPECT="$$(printf 'GNU coreutils.*9\.7\nlibc\.so\.1 => /lib/libc\.so\.1\n/dev/tty\ntty-silent-status-0\nnot a tty\nnotty-status-1\nstty-a-status-0\n25 80\nstty-noecho-status-0\nstty-sane-status-0\nstdbuf-auto-ok\n2 /tmp/gnu-work/uniq\.txt\nsha256-status-0\nsysctl-status-0\nmount-status-0\nlspci-status-0\nGNU_CORE_UTILS=y image test: PASS')" \
+		QEMU_TEST_EXPECT="$$(printf 'GNU coreutils.*9\.7\nlibc\.so\.1 => /lib/libc\.so\.1\n/dev/tty\ntty-silent-status-0\nnot a tty\nnotty-status-1\nstty-a-status-0\n25 80\nstty-noecho-status-0\nstty-sane-status-0\nstdbuf-auto-ok\n2 /tmp/gnu-work/uniq\.txt\nsha256-status-0\nsysctl-status-0\nmount-status-0\nlspci-status-0\n4755\ndoas-conf-status-0\nGNU_CORE_UTILS=y image test: PASS')" \
 		./scripts/run-qemu-test.sh $(BIOS_TEST_IMAGE) -m 1G $(DEV_RNG)
 
 native-bash-test: initramfs-dev

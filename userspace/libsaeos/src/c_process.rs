@@ -81,10 +81,14 @@ pub unsafe extern "C" fn execlp(file: *const c_char, arg0: *const c_char, mut re
 }
 
 #[c_api(header = "unistd.h")]
-pub unsafe extern "C" fn execvp(name: *const c_char, argv: *const *mut c_char) -> c_int {
+pub unsafe extern "C" fn execvpe(
+    name: *const c_char,
+    argv: *const *mut c_char,
+    envp: *const *mut c_char,
+) -> c_int {
     let name_bytes = unsafe { c_bytes(name) };
     if name_bytes.contains(&b'/') {
-        return unsafe { execv(name, argv) };
+        return unsafe { execve(name, argv, envp) };
     }
     if name_bytes.is_empty() {
         set_errno(Errno::ENOENT);
@@ -109,7 +113,7 @@ pub unsafe extern "C" fn execvp(name: *const c_char, argv: *const *mut c_char) -
         }
         path.extend_from_slice(name_bytes);
         path.push(0);
-        unsafe { execv(path.as_ptr().cast(), argv) };
+        unsafe { execve(path.as_ptr().cast(), argv, envp) };
         match errno() {
             Errno::EACCES => permission_denied = true,
             Errno::ENOENT | Errno::ENOTDIR => {}
@@ -122,6 +126,11 @@ pub unsafe extern "C" fn execvp(name: *const c_char, argv: *const *mut c_char) -
         Errno::ENOENT
     });
     -1
+}
+
+#[c_api(header = "unistd.h")]
+pub unsafe extern "C" fn execvp(name: *const c_char, argv: *const *mut c_char) -> c_int {
+    unsafe { execvpe(name, argv, environ) }
 }
 
 #[c_api(header = "unistd.h")]
@@ -1151,4 +1160,198 @@ pub unsafe extern "C" fn getopt(
             c_int::from(b'?')
         }
     }
+}
+
+// --- SAEOS_1.8: privilege management, shadow auth, syslog, and BSD err(3) ---
+
+#[c_api(header = "grp.h")]
+pub unsafe extern "C" fn setgroups(size: usize, list: *const gid_t) -> c_int {
+    c_result(unsafe { raw::syscall3(nr::SETGROUPS, size as u64, list as u64, 0) }) as c_int
+}
+
+#[c_api(header = "grp.h")]
+pub unsafe extern "C" fn initgroups(user: *const c_char, group: gid_t) -> c_int {
+    if user.is_null() {
+        set_errno(Errno::EINVAL);
+        return -1;
+    }
+    let Ok(username) = core::str::from_utf8(unsafe { c_bytes(user) }) else {
+        set_errno(Errno::EINVAL);
+        return -1;
+    };
+    let mut gids = Vec::new();
+    gids.push(group);
+    if let Ok(accounts) = crate::accounts::Accounts::load() {
+        if let Some(account) = accounts.user(username) {
+            for gid in accounts.supplementary_groups(account) {
+                if !gids.contains(&gid) {
+                    gids.push(gid);
+                }
+            }
+        }
+    }
+    unsafe { setgroups(gids.len(), gids.as_ptr()) }
+}
+
+#[c_api(header = "unistd.h")]
+pub extern "C" fn setresuid(ruid: uid_t, euid: uid_t, suid: uid_t) -> c_int {
+    let unchanged = uid_t::MAX;
+    let cur_r = getuid();
+    let cur_e = geteuid();
+    let target_r = if ruid == unchanged { cur_r } else { ruid };
+    let target_e = if euid == unchanged { cur_e } else { euid };
+    let target_s = if suid == unchanged { target_e } else { suid };
+    if target_r == target_e && target_e == target_s {
+        return setuid(target_e);
+    }
+    if target_r == cur_r && target_s == target_e {
+        return setuid(target_e);
+    }
+    set_errno(Errno::ENOSYS);
+    -1
+}
+
+#[c_api(header = "unistd.h")]
+pub extern "C" fn setresgid(rgid: gid_t, egid: gid_t, sgid: gid_t) -> c_int {
+    let unchanged = gid_t::MAX;
+    let cur_r = getgid();
+    let cur_e = getegid();
+    let target_r = if rgid == unchanged { cur_r } else { rgid };
+    let target_e = if egid == unchanged { cur_e } else { egid };
+    let target_s = if sgid == unchanged { target_e } else { sgid };
+    if target_r == target_e && target_e == target_s {
+        return setgid(target_e);
+    }
+    if target_r == cur_r && target_s == target_e {
+        return setgid(target_e);
+    }
+    set_errno(Errno::ENOSYS);
+    -1
+}
+
+/// Verify `user` and `password` against `/etc/shadow` using SaeOS's Argon2id verifier.
+/// Returns 0 on authentication success, -1 on failure.
+#[c_api(header = "unistd.h")]
+pub unsafe extern "C" fn saeos_verify_shadow(
+    user: *const c_char,
+    password_ptr: *const c_char,
+) -> c_int {
+    if user.is_null() || password_ptr.is_null() {
+        set_errno(Errno::EINVAL);
+        return -1;
+    }
+    let Ok(username) = core::str::from_utf8(unsafe { c_bytes(user) }) else {
+        set_errno(Errno::EINVAL);
+        return -1;
+    };
+    let secret = unsafe { c_bytes(password_ptr) };
+
+    let Ok(mut file) = crate::io::File::open("/etc/shadow") else {
+        set_errno(Errno::EACCES);
+        return -1;
+    };
+    let Ok(meta) = crate::fs::metadata_fd(file.fd()) else {
+        set_errno(Errno::EACCES);
+        return -1;
+    };
+    if meta.file_type != crate::fs::FileType::File
+        || meta.uid != 0
+        || meta.gid != 0
+        || meta.mode != 0o600
+    {
+        set_errno(Errno::EPERM);
+        return -1;
+    }
+    let mut raw_records = Vec::new();
+    if file.read_to_end(&mut raw_records).is_err() {
+        set_errno(Errno::EIO);
+        return -1;
+    }
+    let Ok(shadow) = alloc::string::String::from_utf8(raw_records) else {
+        set_errno(Errno::EINVAL);
+        return -1;
+    };
+    let record = crate::password::shadow_record(&shadow, username);
+    if crate::password::verify(record, secret) {
+        0
+    } else {
+        set_errno(Errno::EACCES);
+        -1
+    }
+}
+
+#[c_api(header = "syslog.h")]
+pub unsafe extern "C" fn openlog(_ident: *const c_char, _option: c_int, _facility: c_int) {}
+
+#[c_api(header = "syslog.h")]
+pub unsafe extern "C" fn syslog(_priority: c_int, _format: *const c_char, _args: ...) {}
+
+#[c_api(header = "syslog.h")]
+pub extern "C" fn closelog() {}
+
+unsafe fn print_err_prefix(fmt: *const c_char, args: core::ffi::VaList<'_>, with_errno: bool) {
+    let saved_errno = errno();
+    let prog = crate::env::args().next().unwrap_or("saeos");
+    let prog_base = prog.rsplit('/').next().unwrap_or(prog);
+    let stderr = unsafe { crate::c_stdio::stderr };
+    let mut name_buf = Vec::with_capacity(prog_base.len() + 1);
+    name_buf.extend_from_slice(prog_base.as_bytes());
+    name_buf.push(0);
+    unsafe {
+        crate::c_printf::fprintf(stderr, c"%s: ".as_ptr(), name_buf.as_ptr());
+        if !fmt.is_null() {
+            crate::c_printf::vfprintf(stderr, fmt, args);
+            if with_errno {
+                crate::c_printf::fprintf(stderr, c": ".as_ptr());
+            }
+        }
+        if with_errno {
+            let msg = crate::c_std::strerror(saved_errno.0);
+            crate::c_printf::fprintf(stderr, c"%s".as_ptr(), msg);
+        }
+        crate::c_printf::fprintf(stderr, c"\n".as_ptr());
+        crate::c_stdio::fflush(stderr);
+    }
+}
+
+#[c_api(header = "err.h")]
+pub unsafe extern "C" fn vwarn(fmt: *const c_char, args: core::ffi::VaList<'_>) {
+    unsafe { print_err_prefix(fmt, args, true) };
+}
+
+#[c_api(header = "err.h")]
+pub unsafe extern "C" fn vwarnx(fmt: *const c_char, args: core::ffi::VaList<'_>) {
+    unsafe { print_err_prefix(fmt, args, false) };
+}
+
+#[c_api(header = "err.h")]
+pub unsafe extern "C" fn warn(fmt: *const c_char, args: ...) {
+    unsafe { vwarn(fmt, args) };
+}
+
+#[c_api(header = "err.h")]
+pub unsafe extern "C" fn warnx(fmt: *const c_char, args: ...) {
+    unsafe { vwarnx(fmt, args) };
+}
+
+#[c_api(header = "err.h")]
+pub unsafe extern "C" fn verr(eval: c_int, fmt: *const c_char, args: core::ffi::VaList<'_>) -> ! {
+    unsafe { vwarn(fmt, args) };
+    crate::process::exit(eval);
+}
+
+#[c_api(header = "err.h")]
+pub unsafe extern "C" fn verrx(eval: c_int, fmt: *const c_char, args: core::ffi::VaList<'_>) -> ! {
+    unsafe { vwarnx(fmt, args) };
+    crate::process::exit(eval);
+}
+
+#[c_api(header = "err.h")]
+pub unsafe extern "C" fn err(eval: c_int, fmt: *const c_char, args: ...) -> ! {
+    unsafe { verr(eval, fmt, args) }
+}
+
+#[c_api(header = "err.h")]
+pub unsafe extern "C" fn errx(eval: c_int, fmt: *const c_char, args: ...) -> ! {
+    unsafe { verrx(eval, fmt, args) }
 }

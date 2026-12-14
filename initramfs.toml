@@ -126,6 +126,11 @@ source = "target/x86_64-saeos/release/chsh"
 target = "/bin/chsh"
 mode = 0o4755
 
+[[file]]
+source = "target/x86_64-saeos/release/su"
+target = "/bin/su"
+mode = 0o4755
+
 # Test image only: the shell test script and its expected output.
 [[file]]
 source = "userspace/tests/script.sh"

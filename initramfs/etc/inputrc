@@ -1,0 +1,13 @@
+# System-wide GNU Readline configuration for SaeOS.
+set bell-style none
+set enable-bracketed-paste off
+
+# Standard navigation keys across linux VT, vt100, and xterm.
+"\e[1~": beginning-of-line
+"\e[4~": end-of-line
+"\e[H": beginning-of-line
+"\e[F": end-of-line
+"\e[3~": delete-char
+"\e[2~": quoted-insert
+"\e[1;5C": forward-word
+"\e[1;5D": backward-word

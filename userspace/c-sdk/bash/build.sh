@@ -63,6 +63,10 @@ sed -i '/^#include <stdio.h>/a #include <strings.h>' "$work/$name/lib/readline/h
 # The glob matcher still consults the UTF-8 flag in its single-byte build.
 sed -i '/^#include "shmbutil.h"/a #if !defined (HANDLE_MULTIBYTE)\n# define locale_utf8locale 0\n#endif' \
     "$work/$name/lib/glob/smatch.c"
+# Bash 5.3 has a stray colon in bashline.c's single-byte branch.
+sed -i 's/    rl_point++:/    rl_point++;/' "$work/$name/bashline.c"
+# Bundled libtermcap already defines PC/BC/UP; avoid -fno-common duplicates.
+sed -i 's/^char PC, \*BC, \*UP;/extern char PC, *BC, *UP;/' "$work/$name/lib/readline/terminal.c"
 # Use Bash's temporary-name fallback and preserve the shipped parser.
 sed -i '/^#define USE_MKTEMP$/d' "$work/$name/config-top.h"
 sed -i 's/!defined (_MINIX) || !defined (__MVS__)/defined (HAVE_SYS_PARAM_H)/' \
@@ -89,7 +93,9 @@ mkdir "$work/build"
     export AR="${SAEOS_AR:-llvm-ar}" RANLIB="${SAEOS_RANLIB:-llvm-ranlib}"
     export LDFLAGS="-pie -L$sdk/lib"
     export ac_cv_func_fork_works=yes ac_cv_func_vfork_works=no
+    export ac_cv_func_setresuid=no ac_cv_func_setresgid=no
     export bash_cv_func_sigsetjmp=missing bash_cv_getcwd_malloc=yes
+    export bash_cv_termcap_lib=gnutermcap
     "$work/$name/configure" --build="$(sh "$work/$name/support/config.guess")" \
         --host="$target" "${bash_configure_flags[@]}"
     unset MAKEFLAGS MFLAGS

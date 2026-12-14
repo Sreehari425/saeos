@@ -20,6 +20,28 @@ pub fn template_for(header: &str) -> HeaderTemplate {
             mid_macros: "",
             post_macros: "",
         },
+        "sys/uio.h" => HeaderTemplate {
+            guard: Some("_SAEOS_SYS_UIO_H"),
+            includes: &["<sys/types.h>"],
+            pre_decls: "struct iovec { void *iov_base; size_t iov_len; };",
+            mid_macros: "",
+            post_macros: "",
+        },
+        "paths.h" => HeaderTemplate {
+            guard: Some("_SAEOS_PATHS_H"),
+            includes: &[],
+            pre_decls: "",
+            mid_macros: "\
+#define _PATH_BSHELL \"/bin/sh\"\n\
+#define _PATH_CONSOLE \"/dev/console\"\n\
+#define _PATH_DEFPATH \"/bin:/sbin\"\n\
+#define _PATH_DEV \"/dev/\"\n\
+#define _PATH_DEVNULL \"/dev/null\"\n\
+#define _PATH_STDPATH \"/bin:/sbin\"\n\
+#define _PATH_TMP \"/tmp/\"\n\
+#define _PATH_TTY \"/dev/tty\"",
+            post_macros: "",
+        },
         "sysexits.h" => HeaderTemplate {
             guard: Some("_SAEOS_SYSEXITS_H"),
             includes: &[],
@@ -41,6 +63,37 @@ pub fn template_for(header: &str) -> HeaderTemplate {
 #define EX_PROTOCOL 76\n\
 #define EX_NOPERM 77\n\
 #define EX_CONFIG 78",
+            post_macros: "",
+        },
+        "err.h" => HeaderTemplate {
+            guard: Some("_SAEOS_ERR_H"),
+            includes: &["<stdarg.h>"],
+            pre_decls: "",
+            mid_macros: "",
+            post_macros: "",
+        },
+        "syslog.h" => HeaderTemplate {
+            guard: Some("_SAEOS_SYSLOG_H"),
+            includes: &[],
+            pre_decls: "",
+            mid_macros: "\
+#define LOG_EMERG 0\n\
+#define LOG_ALERT 1\n\
+#define LOG_CRIT 2\n\
+#define LOG_ERR 3\n\
+#define LOG_WARNING 4\n\
+#define LOG_NOTICE 5\n\
+#define LOG_INFO 6\n\
+#define LOG_DEBUG 7\n\
+#define LOG_KERN (0<<3)\n\
+#define LOG_USER (1<<3)\n\
+#define LOG_DAEMON (3<<3)\n\
+#define LOG_AUTH (4<<3)\n\
+#define LOG_AUTHPRIV (10<<3)\n\
+#define LOG_PID 0x01\n\
+#define LOG_CONS 0x02\n\
+#define LOG_NDELAY 0x08\n\
+#define LOG_PERROR 0x20",
             post_macros: "",
         },
         "nl_types.h" => HeaderTemplate {
@@ -100,7 +153,7 @@ static inline int dladdr(const void *addr, Dl_info *info) { (void)addr; (void)in
             guard: Some("_SAEOS_LIMITS_H"),
             includes: &[],
             pre_decls: "",
-            mid_macros: "#define PATH_MAX 4096\n#define NAME_MAX 255\n#define PIPE_BUF 4096\n#define IOV_MAX 1024\n#define ARG_MAX 131072\n#define _POSIX_ARG_MAX 4096\n#if __has_include_next(<limits.h>)\n#include_next <limits.h>\n#endif",
+            mid_macros: "#define PATH_MAX 4096\n#define NAME_MAX 255\n#define PIPE_BUF 4096\n#define IOV_MAX 1024\n#define ARG_MAX 131072\n#define _POSIX_ARG_MAX 4096\n#define LINE_MAX 2048\n#define HOST_NAME_MAX 64\n#define _POSIX_HOST_NAME_MAX 255\n#define NGROUPS_MAX 32\n#if __has_include_next(<limits.h>)\n#include_next <limits.h>\n#endif",
             post_macros: "",
         },
         "sys/utsname.h" => HeaderTemplate {
@@ -459,6 +512,8 @@ struct ar_hdr {
             includes: &["<sys/types.h>"],
             pre_decls: "",
             mid_macros: "\
+#define _NSIG 65
+#define NSIG _NSIG
 #define SIG_DFL ((__saeos_sighandler_t)0)
 #define SIG_IGN ((__saeos_sighandler_t)1)
 #define SIG_ERR ((__saeos_sighandler_t)-1)",
@@ -544,7 +599,7 @@ int memcmp(const void *, const void *, size_t);",
         "sys/types.h" => HeaderTemplate {
             guard: Some("_SAEOS_SYS_TYPES_H"),
             includes: &["<stddef.h>"],
-            pre_decls: "",
+            pre_decls: "typedef unsigned char u_char;\ntypedef unsigned short u_short;\ntypedef unsigned int u_int;\ntypedef unsigned long u_long;",
             mid_macros: "",
             post_macros: "",
         },

@@ -268,7 +268,7 @@ def main(base, runner):
         }, modes={"/etc/shadow": 0o600})
 
         prompt = b"saeos:/home/sae$ "
-        identity = b"uid=1000(sae) gid=1000(sae) groups=1000(sae),29(sound),44(video)"
+        identity = b"uid=1000(sae) gid=1000(sae) groups=1000(sae),10(wheel),29(sound),44(video)"
         with Guest(runner, base, monitor=directory / "console.sock") as guest:
             guest.expect(prompt)
             line(guest.command("id", prompt), identity)
@@ -322,6 +322,28 @@ def main(base, runner):
         with Guest(runner, invalid, "init=/bin/sh", shared=False) as guest:
             guest.expect(prompt)
             line(guest.command("id", prompt), b"uid=0(root) gid=0(root) groups=0(root)")
+            # Root can switch to sae via su without a password.
+            line(guest.command("su - sae -c id", prompt), identity)
+
+        # Verify su authentication from non-root (reject wrong password, accept valid shadow hash).
+        root_shadow = Path("userspace/tests/shadow.fixture").read_text()
+        sae_hash = next(l.split(":", 1)[1] for l in root_shadow.splitlines() if l.startswith("sae:"))
+        su_image = overlay(directory, base, "su-root", {
+            "/etc/shadow": f"sae:{sae_hash}\nroot:{sae_hash}\n",
+        }, modes={"/etc/shadow": 0o600})
+        prompt = b"saeos:/home/sae$ "
+        with Guest(runner, su_image) as guest:
+            guest.expect(prompt)
+            guest.send(b"su -c id\r")
+            guest.expect(b"Password: ")
+            guest.send(b"wrong\r")
+            output = guest.expect(prompt)
+            assert b"Authentication failure" in output, output
+            guest.send(b"su -c id\r")
+            guest.expect(b"Password: ")
+            guest.send(b"1234\r")
+            output = guest.expect(prompt).replace(b"\r", b"")
+            line(output, b"uid=0(root) gid=0(root) groups=0(root)")
 
         prompt = b"saeos:/home/sae$ "
         split_terminals(runner, base, directory / "split.sock", prompt, identity)

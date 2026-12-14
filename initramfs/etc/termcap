@@ -1,0 +1,35 @@
+# Minimal termcap database for SaeOS terminals (linux VTs, vt100 serial, xterm SSH).
+# Capabilities match kernel/src/drivers/vt.rs and kernel/src/drivers/keymap.rs.
+
+linux|SaeOS Linux console:\
+	:am:bs:mi:ms:xn:xo:\
+	:co#80:it#8:li#25:\
+	:al=\E[L:AL=\E[%dL:cd=\E[J:ce=\E[K:cl=\E[H\E[2J:\
+	:cm=\E[%i%d;%dH:cr=^M:dc=\E[P:DC=\E[%dP:dl=\E[M:DL=\E[%dM:\
+	:do=^J:DO=\E[%dB:ho=\E[H:ic=\E[@:IC=\E[%d@:le=^H:LE=\E[%dD:\
+	:nd=\E[C:RI=\E[%dC:sf=\n:sr=\EM:up=\E[A:UP=\E[%dA:\
+	:mb=\E[5m:md=\E[1m:me=\E[0m:mr=\E[7m:se=\E[27m:so=\E[7m:\
+	:ue=\E[24m:us=\E[4m:ve=\E[?25h:vi=\E[?25l:\
+	:kb=^?:kD=\E[3~:kd=\E[B:kh=\E[1~:kI=\E[2~:kl=\E[D:\
+	:kN=\E[6~:kP=\E[5~:kr=\E[C:ku=\E[A:@7=\E[4~:
+
+vt100|vt100-am|DEC VT100:\
+	:am:bs:ms:xn:xo:\
+	:co#80:it#8:li#24:\
+	:cd=\E[J:ce=\E[K:cl=\E[H\E[2J:cm=\E[%i%d;%dH:cr=^M:\
+	:do=^J:ho=\E[H:le=^H:nd=\E[C:sf=\n:sr=\EM:up=\E[A:\
+	:mb=\E[5m:md=\E[1m:me=\E[0m:mr=\E[7m:se=\E[m:so=\E[7m:\
+	:ue=\E[m:us=\E[4m:\
+	:kb=^?:kD=\E[3~:kd=\E[B:kh=\E[1~:kl=\E[D:kr=\E[C:ku=\E[A:@7=\E[4~:
+
+xterm|xterm-color|xterm-256color|X11 terminal emulator:\
+	:am:bs:mi:ms:xn:xo:\
+	:co#80:it#8:li#24:\
+	:al=\E[L:AL=\E[%dL:cd=\E[J:ce=\E[K:cl=\E[H\E[2J:\
+	:cm=\E[%i%d;%dH:cr=^M:dc=\E[P:DC=\E[%dP:dl=\E[M:DL=\E[%dM:\
+	:do=^J:DO=\E[%dB:ho=\E[H:ic=\E[@:IC=\E[%d@:le=^H:LE=\E[%dD:\
+	:nd=\E[C:RI=\E[%dC:sf=\n:sr=\EM:up=\E[A:UP=\E[%dA:\
+	:mb=\E[5m:md=\E[1m:me=\E[0m:mr=\E[7m:se=\E[27m:so=\E[7m:\
+	:ue=\E[24m:us=\E[4m:ve=\E[?25h:vi=\E[?25l:\
+	:kb=^?:kD=\E[3~:kd=\E[B:kh=\E[H:kI=\E[2~:kl=\E[D:\
+	:kN=\E[6~:kP=\E[5~:kr=\E[C:ku=\E[A:@7=\E[F:

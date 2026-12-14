@@ -20,4 +20,6 @@ rm "$file"
 status=0
 "$BASH" -c 'exit 37' || status=$?
 [[ $status == 37 ]]
+
+[[ $("$BASH" -c 'bind -P 2>/dev/null') == *'reverse-search-history'* ]]
 printf '%s\n' 'Bash smoke: PASS'

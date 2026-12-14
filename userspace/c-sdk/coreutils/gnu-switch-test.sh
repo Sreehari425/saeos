@@ -33,4 +33,8 @@
 /bin/echo mount-status-$?
 /bin/test -x /bin/lspci
 /bin/echo lspci-status-$?
+/bin/ldd /bin/doas
+/bin/stat -c '%a' /bin/doas
+/bin/doas -C /etc/doas.conf
+/bin/echo doas-conf-status-$?
 /bin/echo "GNU_CORE_UTILS=y image test: PASS"
