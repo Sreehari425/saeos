@@ -24,6 +24,8 @@ pub mod nr {
     pub const IOCTL: u64 = 16;
     pub const PREAD64: u64 = 17;
     pub const PWRITE64: u64 = 18;
+    pub const READV: u64 = 19;
+    pub const WRITEV: u64 = 20;
     pub const ACCESS: u64 = 21;
     pub const SCHED_YIELD: u64 = 24;
     pub const MSYNC: u64 = 26;
@@ -44,6 +46,7 @@ pub mod nr {
     pub const LISTEN: u64 = 50;
     pub const GETSOCKNAME: u64 = 51;
     pub const GETPEERNAME: u64 = 52;
+    pub const SOCKETPAIR: u64 = 53;
     pub const GETSOCKOPT: u64 = 55;
     pub const SETSOCKOPT: u64 = 54;
     pub const CLONE: u64 = 56;
@@ -52,6 +55,7 @@ pub mod nr {
     pub const WAIT4: u64 = 61;
     pub const KILL: u64 = 62;
     pub const FCNTL: u64 = 72;
+    pub const FLOCK: u64 = 73;
     pub const FSYNC: u64 = 74;
     pub const FDATASYNC: u64 = 75;
     pub const FTRUNCATE: u64 = 77;
@@ -89,6 +93,7 @@ pub mod nr {
     pub const GETDENTS64: u64 = 217;
     pub const SET_TID_ADDRESS: u64 = 218;
     pub const CLOCK_GETTIME: u64 = 228;
+    pub const CLOCK_GETRES: u64 = 229;
     pub const CLOCK_NANOSLEEP: u64 = 230;
     pub const ARCH_PRCTL: u64 = 158;
     pub const SYNC: u64 = 162;
@@ -98,6 +103,8 @@ pub mod nr {
     pub const FUTEX: u64 = 202;
     pub const EXIT: u64 = 60;
     pub const EXIT_GROUP: u64 = 231;
+    pub const EPOLL_WAIT: u64 = 232;
+    pub const EPOLL_CTL: u64 = 233;
     pub const TGKILL: u64 = 234;
     pub const UTIMES: u64 = 235;
     pub const OPENAT: u64 = 257;
@@ -113,9 +120,17 @@ pub mod nr {
     pub const FACCESSAT: u64 = 269;
     pub const PSELECT6: u64 = 270;
     pub const UTIMENSAT: u64 = 280;
+    pub const EPOLL_PWAIT: u64 = 281;
+    pub const TIMERFD_CREATE: u64 = 283;
+    pub const TIMERFD_SETTIME: u64 = 286;
+    pub const TIMERFD_GETTIME: u64 = 287;
     pub const ACCEPT4: u64 = 288;
+    pub const SIGNALFD4: u64 = 289;
+    pub const EVENTFD2: u64 = 290;
+    pub const EPOLL_CREATE1: u64 = 291;
     pub const PIPE2: u64 = 293;
     pub const GETCPU: u64 = 309;
+    pub const MEMFD_CREATE: u64 = 319;
     pub const CLOSE_RANGE: u64 = 436;
 }
 

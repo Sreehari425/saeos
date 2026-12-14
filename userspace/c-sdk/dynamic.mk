@@ -16,7 +16,7 @@ dynamic-sdk: c-sdk
 	ld.lld -shared -Bsymbolic -z now -z relro -z defs --gc-sections --version-script=$(DYN_LIB)/libc.map -soname libc.so.1 -o $(DYN_LIB)/libc.so.1 --whole-archive $(DYN_LIB)/pic.a --no-whole-archive $(DYN_LIB)/pic-strtold.o
 	ld.lld -shared -Bsymbolic -z now -z relro -z defs --gc-sections --version-script=$(DYN_LIB)/compat.map -soname libc.so.1 -o $(C_SDK)/compat/v1.2/libc.so.1 --whole-archive $(DYN_LIB)/pic.a --no-whole-archive $(DYN_LIB)/pic-strtold.o
 	echo 'INPUT ( /lib/libc.so.1 )' > $(DYN_LIB)/guest-lib.so
-	for lib in c dl m pthread; do echo 'INPUT ( libc.so.1 )' > $(DYN_LIB)/lib$$lib.so; done
+	for lib in c dl m pthread rt; do echo 'INPUT ( libc.so.1 )' > $(DYN_LIB)/lib$$lib.so; done
 	install -m755 $(PIC_OUT)/ldso $(DYN_LIB)/ld-saeos-x86_64.so.1
 	python3 scripts/check-dynamic.py $(DYN_LIB)
 

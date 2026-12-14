@@ -36,7 +36,8 @@ pub use lifecycle::{
     hangup_terminal, interrupt_group, is_orphaned_group, kill_process_group, prepare_user_return,
     resize_group, return_from_signal, saeos_prepare_user_return, set_clear_child_tid,
     set_current_signal_mask, set_signal_action, set_wait_signal_mask, sigint_ignored, signal_group,
-    signal_ignored_or_blocked, signal_pending, signal_process, terminate_child, tgkill,
+    has_pending_signal_matching, signal_ignored_or_blocked, signal_pending, signal_process,
+    take_pending_signal_matching, terminate_child, tgkill,
     thread_should_stop,
 };
 #[cfg(feature = "scheduler-selftest")]

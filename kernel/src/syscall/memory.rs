@@ -79,22 +79,34 @@ pub fn mmap<M: UserMemory>(
         {
             return Err(Errno::EACCES);
         }
-        if file.inode.kind() == crate::fs::InodeKind::File
-            && file
+        if file.inode.kind() == crate::fs::InodeKind::File {
+            if file
                 .inode
                 .as_any()
                 .downcast_ref::<crate::fs::ext2::Ext2Inode>()
                 .is_some()
-        {
-            return process.mmap_file(
-                hint,
-                length,
-                protection,
-                flags & MAP_FIXED != 0,
-                file.inode.clone(),
-                offset,
-                true,
-            );
+            {
+                return process.mmap_file(
+                    hint,
+                    length,
+                    protection,
+                    flags & MAP_FIXED != 0,
+                    file.inode.clone(),
+                    offset,
+                    true,
+                );
+            }
+            if !protection.write && file.inode.mmap(offset, length).is_err() {
+                return process.mmap_file(
+                    hint,
+                    length,
+                    protection,
+                    flags & MAP_FIXED != 0,
+                    file.inode.clone(),
+                    offset,
+                    false,
+                );
+            }
         }
         let mapping = file.inode.mmap(offset, length)?;
         return process.mmap_device(hint, length, protection, mapping, flags & MAP_FIXED != 0);

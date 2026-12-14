@@ -3,6 +3,7 @@
 pub const SIGHUP: i32 = 1;
 pub const SIGINT: i32 = 2;
 pub const SIGQUIT: i32 = 3;
+pub const SIGBUS: i32 = 7;
 pub const SIGKILL: i32 = 9;
 pub const SIGUSR1: i32 = 10;
 pub const SIGPIPE: i32 = 13;
@@ -14,11 +15,14 @@ pub const SIGTSTP: i32 = 20;
 pub const SIGTTIN: i32 = 21;
 pub const SIGTTOU: i32 = 22;
 pub const SIGWINCH: i32 = 28;
+pub const SA_SIGINFO: u64 = 0x0000_0004;
 pub const SA_RESTORER: u64 = 0x0400_0000;
 pub const SA_RESTART: u64 = 0x1000_0000;
+pub const SA_NODEFER: u64 = 0x4000_0000;
 const CATCHABLE: u64 = bit(SIGHUP)
     | bit(SIGINT)
     | bit(SIGQUIT)
+    | bit(SIGBUS)
     | bit(SIGUSR1)
     | bit(SIGPIPE)
     | bit(SIGTERM)
@@ -31,9 +35,9 @@ const CATCHABLE: u64 = bit(SIGHUP)
 const SUPPORTED: u64 = CATCHABLE | bit(SIGKILL) | bit(SIGSTOP);
 const STOP_MASK: u64 = bit(SIGSTOP) | bit(SIGTSTP) | bit(SIGTTIN) | bit(SIGTTOU);
 
-const ALL_CATCHABLE: [i32; 12] = [
-    SIGHUP, SIGINT, SIGQUIT, SIGUSR1, SIGPIPE, SIGTERM, SIGCHLD, SIGCONT, SIGTSTP, SIGTTIN,
-    SIGTTOU, SIGWINCH,
+const ALL_CATCHABLE: [i32; 13] = [
+    SIGHUP, SIGINT, SIGQUIT, SIGBUS, SIGUSR1, SIGPIPE, SIGTERM, SIGCHLD, SIGCONT, SIGTSTP,
+    SIGTTIN, SIGTTOU, SIGWINCH,
 ];
 
 pub const fn is_stop_signal(signal: i32) -> bool {
@@ -208,6 +212,35 @@ impl Signals {
 
     pub fn next_pending(&self) -> Option<i32> {
         self.next_pending_for(0, self.blocked)
+    }
+
+    /// Whether any pending signal (thread or process) matches `mask`,
+    /// regardless of whether it is blocked. Used by `signalfd4`.
+    pub fn pending_matching(&self, thread_pending: u64, mask: u64) -> bool {
+        let masked = sanitize_mask(mask);
+        ((thread_pending | self.pending) & masked & SUPPORTED & !self.ignored_mask()) != 0
+    }
+
+    /// Dequeue one pending signal matching `mask`, preferring thread-directed
+    /// signals over process-wide ones. Used by `signalfd4`.
+    pub fn take_matching(&mut self, thread_pending: &mut u64, mask: u64) -> Option<i32> {
+        let ignored = self.ignored_mask();
+        *thread_pending &= !ignored;
+        self.pending &= !ignored;
+        let masked = sanitize_mask(mask);
+        let thread_avail = *thread_pending & masked & SUPPORTED;
+        if thread_avail != 0 {
+            let sig = thread_avail.trailing_zeros() as i32 + 1;
+            *thread_pending &= !bit(sig);
+            return Some(sig);
+        }
+        let proc_avail = self.pending & masked & SUPPORTED;
+        if proc_avail != 0 {
+            let sig = proc_avail.trailing_zeros() as i32 + 1;
+            self.pending &= !bit(sig);
+            return Some(sig);
+        }
+        None
     }
 
     pub fn take_pending(&mut self) -> Option<(i32, SignalAction, u64)> {

@@ -24,6 +24,8 @@ pub mod accounts;
 mod allocator;
 pub mod c;
 #[cfg(feature = "c-runtime")]
+mod c_event;
+#[cfg(feature = "c-runtime")]
 mod c_extra;
 #[cfg(feature = "c-runtime")]
 mod c_fs;

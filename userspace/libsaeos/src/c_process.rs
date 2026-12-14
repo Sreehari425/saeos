@@ -236,7 +236,7 @@ pub unsafe extern "C" fn pipe(fds: *mut c_int) -> c_int {
 
 #[c_api(header = "fcntl.h")]
 pub unsafe extern "C" fn fcntl(fd: c_int, command: c_int, mut args: ...) -> c_int {
-    let value = if matches!(command, F_DUPFD | F_SETFD | F_SETFL) {
+    let value = if matches!(command, F_DUPFD | 1030 | F_SETFD | F_SETFL) {
         unsafe { args.next_arg::<c_int>() }
     } else {
         0

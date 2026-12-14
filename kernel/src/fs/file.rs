@@ -203,6 +203,12 @@ impl OpenFile {
     }
 }
 
+impl Drop for OpenFile {
+    fn drop(&mut self) {
+        super::event_fds::flock_release_owner(self as *const Self as usize);
+    }
+}
+
 /// Most descriptors a process may hold open.
 pub const MAX_FDS: usize = 256;
 
@@ -263,9 +269,12 @@ impl FileTable {
         close_on_exec: bool,
         publish: impl FnOnce(&[Fd]) -> FsResult<()>,
     ) -> FsResult<()> {
+        if files.len() > 32 {
+            return Err(Errno::EINVAL);
+        }
         let mut slots = self.slots.lock();
         let mut free = (0..MAX_FDS).filter(|&index| slots.get(index).is_none_or(Option::is_none));
-        let mut selected = [0; 4];
+        let mut selected = [0; 32];
         for entry in &mut selected[..files.len()] {
             *entry = free.next().ok_or(Errno::EMFILE)? as Fd;
         }
@@ -448,6 +457,17 @@ impl FileTable {
             Descriptor {
                 file,
                 close_on_exec: false,
+            },
+            minimum,
+        )
+    }
+
+    pub(crate) fn dup_from_cloexec(&self, fd: Fd, minimum: usize) -> FsResult<Fd> {
+        let file = self.get(fd)?;
+        self.insert_descriptor_from(
+            Descriptor {
+                file,
+                close_on_exec: true,
             },
             minimum,
         )

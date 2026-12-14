@@ -791,9 +791,9 @@ fn brk_and_mmap_decode_like_linux() {
     let path = world.string(0, "/plain.txt");
     let file = world.call(OPEN, &[path, O_RDWR_CREAT, 0o644]) as u64;
     assert_eq!(
-        world.call(MMAP, &[0, 4096, 1, MAP_SHARED, file, 0]),
+        world.call(MMAP, &[0, 4096, 3, MAP_SHARED, file, 0]),
         errno(Errno::ENODEV),
-        "a regular file cannot be mapped"
+        "a writable shared mapping of a ramfs file cannot be mapped"
     );
     assert_eq!(
         world.call(MMAP, &[0, 4096, 1, MAP_SHARED | MAP_ANONYMOUS, u64::MAX, 0]),

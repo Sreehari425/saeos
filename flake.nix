@@ -307,6 +307,10 @@
               lld
               gnumake
               gnupatch
+              meson
+              ninja
+              pkg-config
+              wayland-scanner
               curl
               dnsmasq
               iproute2

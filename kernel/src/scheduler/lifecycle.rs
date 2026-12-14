@@ -458,6 +458,37 @@ pub fn signal_pending() -> bool {
     with_scheduler(|scheduler| should_interrupt_current_locked(scheduler))
 }
 
+pub fn has_pending_signal_matching(mask: u64) -> bool {
+    with_scheduler(|scheduler| {
+        let Some(current) = scheduler.current() else {
+            return false;
+        };
+        let Some(task) = scheduler.task(current) else {
+            return false;
+        };
+        let Some(pid) = task.process_id else {
+            return false;
+        };
+        PROCESSES
+            .lock()
+            .process(pid)
+            .is_some_and(|process| process.signals.pending_matching(task.pending_signals, mask))
+    })
+}
+
+pub fn take_pending_signal_matching(mask: u64) -> Option<i32> {
+    with_scheduler(|scheduler| {
+        let current = scheduler.current()?;
+        let task = scheduler.task_mut(current)?;
+        let pid = task.process_id?;
+        let mut processes = PROCESSES.lock();
+        let process = processes.process_mut(pid)?;
+        process
+            .signals
+            .take_matching(&mut task.pending_signals, mask)
+    })
+}
+
 pub fn sigint_ignored() -> bool {
     use crate::process::signals::SIGINT;
     current_process().is_some_and(|pid| {

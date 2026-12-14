@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# Sysroot-scoped pkg-config wrapper for SaeOS Wayland cross builds.
+set -euo pipefail
+: "${SAEOS_SYSROOT:?SAEOS_SYSROOT must point to staged Wayland sysroot}"
+export PKG_CONFIG_DIR=
+export PKG_CONFIG_LIBDIR="$SAEOS_SYSROOT/usr/lib/pkgconfig:$SAEOS_SYSROOT/usr/share/pkgconfig"
+export PKG_CONFIG_SYSROOT_DIR="$SAEOS_SYSROOT"
+exec pkg-config "$@"

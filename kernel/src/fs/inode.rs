@@ -210,6 +210,12 @@ pub trait Inode: Send + Sync + Any {
         }
     }
 
+    /// Optional monotonic deadline (in nanoseconds) at which `poll_events()`
+    /// will transition (e.g., an armed `timerfd`). Used by `poll` and `epoll_wait`.
+    fn next_deadline_ns(&self) -> Option<u64> {
+        None
+    }
+
     /// Whether this is a terminal (`isatty`, terminal `ioctl`s).
     fn is_terminal(&self) -> bool {
         false

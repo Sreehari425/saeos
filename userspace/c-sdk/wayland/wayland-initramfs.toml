@@ -1,0 +1,61 @@
+# Overlay manifest for SaeOS Wayland graphics (Pixman + wlroots + tinywl + demo).
+[[directory]]
+target = "/run"
+mode = 0o755
+
+[[directory]]
+target = "/run/user"
+mode = 0o755
+
+[[directory]]
+target = "/run/user/0"
+mode = 0o700
+
+[[file]]
+source = "../../../target/saeos-ports/wayland/sysroot/usr/lib/libwayland-server.so.0.23.1"
+target = "/usr/lib/libwayland-server.so.0"
+mode = 0o755
+
+[[file]]
+source = "../../../target/saeos-ports/wayland/sysroot/usr/lib/libwayland-client.so.0.23.1"
+target = "/usr/lib/libwayland-client.so.0"
+mode = 0o755
+
+[[file]]
+source = "../../../target/saeos-ports/wayland/sysroot/usr/lib/libwayland-cursor.so.0.23.1"
+target = "/usr/lib/libwayland-cursor.so.0"
+mode = 0o755
+
+[[file]]
+source = "../../../target/saeos-ports/wayland/sysroot/usr/lib/libpixman-1.so.0.44.2"
+target = "/usr/lib/libpixman-1.so.0"
+mode = 0o755
+
+[[file]]
+source = "../../../target/saeos-ports/wayland/sysroot/usr/lib/libxkbcommon.so.0.0.0"
+target = "/usr/lib/libxkbcommon.so.0"
+mode = 0o755
+
+[[file]]
+source = "../../../target/saeos-ports/wayland/sysroot/usr/lib/libwlroots-0.18.so"
+target = "/usr/lib/libwlroots-0.18.so"
+mode = 0o755
+
+[[file]]
+source = "../../../target/saeos-ports/wayland/sysroot/usr/bin/tinywl"
+target = "/usr/bin/tinywl"
+mode = 0o755
+
+[[file]]
+source = "../../../target/saeos-ports/wayland/sysroot/usr/bin/saeos-wl-demo"
+target = "/usr/bin/saeos-wl-demo"
+mode = 0o755
+
+[[file]]
+source = "run-wayland-test.sh"
+target = "/usr/bin/run-wayland-test.sh"
+mode = 0o755
+
+[[tree]]
+source = "../../../target/saeos-ports/wayland/stage/xkb"
+target = "/usr/share/X11/xkb"

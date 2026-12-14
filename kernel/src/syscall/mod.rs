@@ -228,6 +228,8 @@ pub fn dispatch<M: UserMemory>(context: &Context<M>, number: u64, args: [u64; 6]
         READ => read(context, a0, a1, a2),
         WRITE => write(context, a0, a1, a2),
         PREAD64 | PWRITE64 => positioned_io(context, a0, a1, a2, a3, number == PWRITE64),
+        READV => descriptor::readv(context, a0, a1, a2),
+        WRITEV => descriptor::writev(context, a0, a1, a2),
         OPEN => open(context, a0, a1, a2 as u16),
         CLOSE => fd(a0).and_then(|fd| context.vfs.close(context.files, fd).map(|()| 0)),
         CLOSE_RANGE if a2 == 0 => context.files.close_range(a0 as u32, a1 as u32).map(|()| 0),
@@ -243,6 +245,17 @@ pub fn dispatch<M: UserMemory>(context: &Context<M>, number: u64, args: [u64; 6]
         PSELECT6 => descriptor::pselect(context, args),
         PIPE2 => descriptor::pipe2(context, a0, a1),
         FCNTL => descriptor::fcntl(context, a0, a1, a2),
+        FLOCK => descriptor::flock(context, a0, a1),
+        EPOLL_CREATE1 => descriptor::epoll_create1(context, a0),
+        EPOLL_CTL => descriptor::epoll_ctl(context, a0, a1, a2, a3),
+        EPOLL_WAIT => descriptor::epoll_wait(context, a0, a1, a2 as i32, a3 as i32),
+        EPOLL_PWAIT => descriptor::epoll_pwait(context, args),
+        TIMERFD_CREATE => descriptor::timerfd_create(context, a0, a1),
+        TIMERFD_SETTIME => descriptor::timerfd_settime(context, a0, a1, a2, a3),
+        TIMERFD_GETTIME => descriptor::timerfd_gettime(context, a0, a1),
+        EVENTFD2 => descriptor::eventfd2(context, a0, a1),
+        SIGNALFD4 => descriptor::signalfd4(context, a0 as i32, a1, a2, a3),
+        CLOCK_GETRES => time::clock_getres(context, a0, a1),
         FTRUNCATE if a1 as i64 >= 0 => fd(a0)
             .and_then(|fd| context.vfs.ftruncate(context.files, fd, a1))
             .map(|()| 0),
@@ -293,6 +306,8 @@ pub fn dispatch<M: UserMemory>(context: &Context<M>, number: u64, args: [u64; 6]
         #[cfg(not(host_model))]
         SOCKET if a0 == 1 => local::socket(context, a1, a2),
         #[cfg(not(host_model))]
+        SOCKETPAIR => local::socketpair(context, a0, a1, a2, a3),
+        #[cfg(not(host_model))]
         BIND if local::is_socket(context, a0) => local::bind(context, a0, a1, a2),
         #[cfg(not(host_model))]
         CONNECT if local::is_socket(context, a0) => local::connect(context, a0, a1, a2),
@@ -303,11 +318,15 @@ pub fn dispatch<M: UserMemory>(context: &Context<M>, number: u64, args: [u64; 6]
         #[cfg(not(host_model))]
         ACCEPT4 if local::is_socket(context, a0) => local::accept(context, a0, a1, a2, a3),
         #[cfg(not(host_model))]
+        GETSOCKOPT if local::is_socket(context, a0) => local::getsockopt(context, args),
+        #[cfg(not(host_model))]
         SENDMSG => local::sendmsg(context, a0, a1, a2),
         #[cfg(not(host_model))]
         RECVMSG => local::recvmsg(context, a0, a1, a2),
         #[cfg(not(host_model))]
         SAEOS_SHM_CREATE => local::shm_create(context, a0, a1),
+        #[cfg(not(host_model))]
+        MEMFD_CREATE => local::memfd_create(context, a0, a1),
         #[cfg(all(feature = "net", not(host_model)))]
         SOCKET => net::socket(context, a0, a1, a2),
         #[cfg(all(feature = "net", not(host_model)))]

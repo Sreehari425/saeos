@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# Dynamic-by-default compiler wrapper for Meson/Autotools Wayland ports on SaeOS.
+set -euo pipefail
+: "${SAEOS_SDK:?SAEOS_SDK must point to staged saeos-sdk}"
+: "${SAEOS_SYSROOT:?SAEOS_SYSROOT must point to staged Wayland sysroot}"
+
+mode=pie
+is_link=true
+args=()
+for arg in "$@"; do
+    case "$arg" in
+        -c|-S|-E|-M|-MM|-fsyntax-only|--version|-dump*|-print-*)
+            is_link=false
+            args+=("$arg")
+            ;;
+        -shared)
+            mode=shared
+            args+=("$arg")
+            ;;
+        -static)
+            mode=static
+            args+=("$arg")
+            ;;
+        -pthread)
+            # pthreads are built into libc.so.1; drop -pthread so lld doesn't look for libpthread_nonshared
+            ;;
+        *)
+            args+=("$arg")
+            ;;
+    esac
+done
+
+extra=(-fPIC -isystem "$SAEOS_SYSROOT/usr/include")
+if "$is_link"; then
+    if [[ "$mode" == pie ]]; then
+        extra+=(-pie)
+    fi
+    extra+=(-L"$SAEOS_SYSROOT/usr/lib" -Wl,-rpath-link,"$SAEOS_SYSROOT/usr/lib")
+fi
+
+exec "$SAEOS_SDK/saeos-cc" "${extra[@]}" "${args[@]}"

@@ -1052,6 +1052,44 @@ doas-port: dynamic-sdk
 	@readelf -d $(C_PORTS)/opendoas/bin/doas | grep -q 'libc.so.1'
 	@test "$$(readelf -d $(C_PORTS)/opendoas/bin/doas | grep -c '(NEEDED)')" = 1
 
+.PHONY: wayland-abi-test wayland-fetch wayland-ports initramfs-wayland dev-wayland wayland-test
+wayland-abi-test: dynamic-sdk
+	mkdir -p $(C_SDK)/tests
+	SAEOS_CLANG=$(SAEOS_CLANG) $(C_SDK)/saeos-cc -pie -O2 $(C_SDK_SRC)/wayland/wayland-abi-test.c -o $(C_SDK)/tests/wayland-abi-test
+	$(MKINITRAMFS) build $(C_SDK_SRC)/wayland/wayland-abi.toml -o $(C_SDK)/tests/wayland-abi.cpio
+	cargo build -p $(KERNEL) --target $(BIOS_TARGET) --features $(BIOS_TEST_FEATURES),rtc,user-test
+	INITRAMFS=$(C_SDK)/tests/wayland-abi.cpio CMDLINE='init=/test/wayland-abi-test' QEMU_TEST_EXPECT='wayland abi test PASS' ./scripts/run-qemu-test.sh $(BIOS_TEST_IMAGE) -m 1G -smp 2
+	cargo build -p $(KERNEL) --target $(UEFI_TARGET) --features $(UEFI_TEST_FEATURES),rtc,user-test
+	INITRAMFS=$(C_SDK)/tests/wayland-abi.cpio CMDLINE='init=/test/wayland-abi-test' QEMU_TEST_EXPECT='wayland abi test PASS' ./scripts/run-qemu-test.sh $(UEFI_TEST_IMAGE) -m 1G -smp 2
+
+wayland-fetch:
+	bash $(C_SDK_SRC)/wayland/fetch.sh $(C_PORTS)
+
+wayland-ports: dynamic-sdk wayland-fetch
+	SAEOS_CLANG=$(SAEOS_CLANG) SAEOS_AR=$(SAEOS_AR) bash $(C_SDK_SRC)/wayland/build-libs.sh $(C_SDK) $(C_PORTS)
+	SAEOS_CLANG=$(SAEOS_CLANG) SAEOS_AR=$(SAEOS_AR) bash $(C_SDK_SRC)/wayland/build-wlroots.sh $(C_SDK) $(C_PORTS)
+
+ifeq ($(GNU_CORE_UTILS_ENABLED),)
+initramfs-wayland: userspace wayland-ports
+	$(MKINITRAMFS) build initramfs.toml --add-manifest $(C_SDK_SRC)/wayland/wayland-runtime-base.toml --add-manifest $(C_SDK_SRC)/wayland/wayland-initramfs.toml -o $(C_PORTS)/initramfs-wayland.cpio
+else
+initramfs-wayland: initramfs-gnu wayland-ports
+	$(MKINITRAMFS) build target/initramfs-gnu.toml --add-manifest $(C_SDK_SRC)/wayland/wayland-initramfs.toml -o $(C_PORTS)/initramfs-wayland.cpio
+endif
+
+dev-wayland: olddefconfig initramfs-wayland
+	cargo build -p $(KERNEL) --target $(UEFI_TARGET) --features $(UEFI_TEST_FEATURES),rtc,virtio-gpu,gpm
+	INITRAMFS=$(C_PORTS)/initramfs-wayland.cpio CMDLINE='saeos.tty=shared XDG_RUNTIME_DIR=/run/user/0' \
+		./scripts/runner-uefi-x86_64.sh target/$(UEFI_TARGET)/debug/$(KERNEL).efi -m 2G -smp 2 -vga std -display gtk $(MULTI_GPU_A_DEVICE) $(QEMU_ARGS)
+
+wayland-test: initramfs-wayland
+	cargo build -p $(KERNEL) --target $(BIOS_TARGET) --features $(BIOS_TEST_FEATURES),rtc,user-test,virtio-gpu,gpm
+	INITRAMFS=$(C_PORTS)/initramfs-wayland.cpio CMDLINE='init=/bin/sh -- /usr/bin/run-wayland-test.sh' \
+		QEMU_TEST_EXPECT='saeos-wl-demo: committed' \
+		QEMU_TEST_SCREENDUMPS="$$(printf '%s\n' 'saeos-wl-demo: committed|$(abspath target/wayland-bios.ppm)|saeos-gpu-a')" \
+		./scripts/run-qemu-test.sh $(BIOS_TEST_IMAGE) -m 2G -smp 2 -vga std -nic none $(MULTI_GPU_A_DEVICE)
+	python3 $(C_SDK_SRC)/wayland/check-screendump.py $(abspath target/wayland-bios.ppm) ff3366 153600
+
 gnu-coreutils-test: initramfs-gnu
 	$(MKINITRAMFS) build target/initramfs-gnu.toml --add-manifest $(C_SDK_SRC)/coreutils/gnu-switch-test.toml -o $(C_PORTS)/gnu-coreutils-test.cpio
 	cargo build -p $(KERNEL) --target $(BIOS_TARGET) --features $(BIOS_TEST_FEATURES),rtc,virtio-rng,user-test

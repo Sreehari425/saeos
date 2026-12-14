@@ -76,6 +76,20 @@ pub fn clock_gettime<M: UserMemory>(
     Ok(0)
 }
 
+pub fn clock_getres<M: UserMemory>(
+    context: &Context<M>,
+    clock: u64,
+    address: u64,
+) -> Result<u64, Errno> {
+    if clock != CLOCK_PROCESS_CPUTIME_ID {
+        let _ = now(context.process, clock)?;
+    }
+    if address != 0 {
+        context.memory.write(address, &encode_timespec(1))?;
+    }
+    Ok(0)
+}
+
 fn sleep<M: UserMemory>(context: &Context<M>, deadline: u64, remainder: u64) -> Result<u64, Errno> {
     context.process.sleep_until_ns(deadline);
     let remaining = deadline.saturating_sub(context.process.monotonic_ns());

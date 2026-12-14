@@ -319,7 +319,265 @@ static inline int dladdr(const void *addr, Dl_info *info) { (void)addr; (void)in
             guard: Some("_SAEOS_SYS_MMAN_H"),
             includes: &["<stddef.h>", "<sys/types.h>"],
             pre_decls: "",
-            mid_macros: "#define MAP_FAILED ((void *)-1)\n#define MS_ASYNC 1\n#define MS_INVALIDATE 2\n#define MS_SYNC 4\n#define MADV_NORMAL 0\n#define MADV_RANDOM 1\n#define MADV_SEQUENTIAL 2\n#define MADV_WILLNEED 3\n#define MADV_DONTNEED 4",
+            mid_macros: "#define MAP_FAILED ((void *)-1)\n#define MAP_FIXED 0x10\n#define MS_ASYNC 1\n#define MS_INVALIDATE 2\n#define MS_SYNC 4\n#define MADV_NORMAL 0\n#define MADV_RANDOM 1\n#define MADV_SEQUENTIAL 2\n#define MADV_WILLNEED 3\n#define MADV_DONTNEED 4\n#define MFD_CLOEXEC 1U\n#define MFD_ALLOW_SEALING 2U",
+            post_macros: "",
+        },
+        "sys/epoll.h" => HeaderTemplate {
+            guard: Some("_SAEOS_SYS_EPOLL_H"),
+            includes: &["<stdint.h>", "<signal.h>"],
+            pre_decls: "\
+typedef union epoll_data {\n\
+    void *ptr;\n\
+    int fd;\n\
+    uint32_t u32;\n\
+    uint64_t u64;\n\
+} epoll_data_t;\n\
+struct epoll_event {\n\
+    uint32_t events;\n\
+    epoll_data_t data;\n\
+} __attribute__((__packed__));",
+            mid_macros: "\
+#define EPOLL_CLOEXEC 02000000\n\
+#define EPOLL_CTL_ADD 1\n\
+#define EPOLL_CTL_DEL 2\n\
+#define EPOLL_CTL_MOD 3\n\
+#define EPOLLIN 0x001U\n\
+#define EPOLLPRI 0x002U\n\
+#define EPOLLOUT 0x004U\n\
+#define EPOLLERR 0x008U\n\
+#define EPOLLHUP 0x010U\n\
+#define EPOLLRDHUP 0x2000U\n\
+#define EPOLLONESHOT (1U << 30)\n\
+#define EPOLLET (1U << 31)",
+            post_macros: "",
+        },
+        "sys/timerfd.h" => HeaderTemplate {
+            guard: Some("_SAEOS_SYS_TIMERFD_H"),
+            includes: &["<time.h>"],
+            pre_decls: "",
+            mid_macros: "\
+#define TFD_NONBLOCK 04000\n\
+#define TFD_CLOEXEC 02000000\n\
+#define TFD_TIMER_ABSTIME 1",
+            post_macros: "",
+        },
+        "sys/eventfd.h" => HeaderTemplate {
+            guard: Some("_SAEOS_SYS_EVENTFD_H"),
+            includes: &["<stdint.h>"],
+            pre_decls: "typedef uint64_t eventfd_t;",
+            mid_macros: "\
+#define EFD_SEMAPHORE 1\n\
+#define EFD_NONBLOCK 04000\n\
+#define EFD_CLOEXEC 02000000",
+            post_macros: "",
+        },
+        "sys/signalfd.h" => HeaderTemplate {
+            guard: Some("_SAEOS_SYS_SIGNALFD_H"),
+            includes: &["<stdint.h>", "<signal.h>"],
+            pre_decls: "\
+struct signalfd_siginfo {\n\
+    uint32_t ssi_signo;\n\
+    int32_t ssi_errno;\n\
+    int32_t ssi_code;\n\
+    uint32_t ssi_pid;\n\
+    uint32_t ssi_uid;\n\
+    int32_t ssi_fd;\n\
+    uint32_t ssi_tid;\n\
+    uint32_t ssi_band;\n\
+    uint32_t ssi_overrun;\n\
+    uint32_t ssi_trapno;\n\
+    int32_t ssi_status;\n\
+    int32_t ssi_int;\n\
+    uint64_t ssi_ptr;\n\
+    uint64_t ssi_utime;\n\
+    uint64_t ssi_stime;\n\
+    uint64_t ssi_addr;\n\
+    uint16_t ssi_addr_lsb;\n\
+    uint16_t __pad2;\n\
+    int32_t ssi_syscall;\n\
+    uint64_t ssi_call_addr;\n\
+    uint32_t ssi_arch;\n\
+    uint8_t __pad[28];\n\
+};",
+            mid_macros: "\
+#define SFD_NONBLOCK 04000\n\
+#define SFD_CLOEXEC 02000000",
+            post_macros: "",
+        },
+        "sys/file.h" => HeaderTemplate {
+            guard: Some("_SAEOS_SYS_FILE_H"),
+            includes: &[],
+            pre_decls: "",
+            mid_macros: "\
+#define LOCK_SH 1\n\
+#define LOCK_EX 2\n\
+#define LOCK_NB 4\n\
+#define LOCK_UN 8",
+            post_macros: "",
+        },
+        "saeos/display.h" => HeaderTemplate {
+            guard: Some("_SAEOS_DISPLAY_H"),
+            includes: &["<stdint.h>", "<sys/ioctl.h>"],
+            pre_decls: "\
+#define SAEOS_DISPLAY_IOCTL(dir, nr, sz) (((unsigned long)(dir) << 30) | ((unsigned long)(sz) << 16) | ((unsigned long)'G' << 8) | (unsigned long)(nr))\n\
+#define SAEOS_VT_ACQUIRE SAEOS_DISPLAY_IOCTL(0, 0x30, 0)\n\
+#define SAEOS_VT_OPEN_GPU SAEOS_DISPLAY_IOCTL(0, 0x31, 0)\n\
+#define SAEOS_GPU_MAX_OUTPUTS 16\n\
+#define SAEOS_GPU_ABI_VERSION 1U\n\
+#define SAEOS_DISPLAY_ABI_VERSION 1U\n\
+#define SAEOS_FORMAT_BGRX8888 1U\n\
+#define SAEOS_FORMAT_RGBX8888 2U\n\
+#define SAEOS_CAP_MODESET 1U\n\
+#define SAEOS_CAP_CONSOLE 2U\n\
+#define SAEOS_CAP_VIRGL 4U\n\
+#define SAEOS_CAP_FAILED 8U\n\
+#define SAEOS_CAP_ASYNC 16U\n\
+#define SAEOS_COMMIT_TEST_ONLY 1U\n\
+#define SAEOS_GPU_HOST_MODE 0xffffffffU\n\
+#define SAEOS_OUTPUT_CONNECTED 1U\n\
+#define SAEOS_OUTPUT_ENABLED 2U\n\
+#define SAEOS_UPDATE_DAMAGE 1U\n\
+#define SAEOS_UPDATE_DISABLE 2U\n\
+#define SAEOS_SEAT_EVENT_ACTIVATE 1U\n\
+#define SAEOS_SEAT_EVENT_DEACTIVATE 2U\n\
+#define SAEOS_SEAT_EVENT_KEY 3U\n\
+#define SAEOS_SEAT_EVENT_POINTER 4U\n\
+#define SAEOS_SEAT_EVENT_RESET 5U\n\
+struct saeos_display_output {\n\
+    uint32_t version;\n\
+    uint32_t index;\n\
+    uint32_t capabilities;\n\
+    uint32_t pci;\n\
+    uint32_t mode_count;\n\
+    uint32_t current_mode;\n\
+    uint32_t name_len;\n\
+    uint32_t reserved;\n\
+    char name[32];\n\
+};\n\
+struct saeos_display_mode {\n\
+    uint32_t id;\n\
+    uint32_t width;\n\
+    uint32_t height;\n\
+    uint32_t stride;\n\
+    uint32_t format;\n\
+};\n\
+struct saeos_display_buffer {\n\
+    uint32_t handle;\n\
+    uint32_t mode_id;\n\
+    uint32_t width;\n\
+    uint32_t height;\n\
+    uint32_t stride;\n\
+    uint32_t format;\n\
+    uint64_t size;\n\
+    uint64_t offset;\n\
+};\n\
+struct saeos_gpu_info {\n\
+    uint32_t version;\n\
+    uint32_t index;\n\
+    uint32_t capabilities;\n\
+    uint32_t pci;\n\
+    uint32_t output_count;\n\
+    uint32_t reserved0;\n\
+    uint32_t name_len;\n\
+    uint32_t reserved1;\n\
+    char name[32];\n\
+};\n\
+struct saeos_gpu_output {\n\
+    uint32_t output_id;\n\
+    uint32_t reserved;\n\
+    struct saeos_display_output info;\n\
+};\n\
+struct saeos_gpu_mode {\n\
+    uint32_t output_id;\n\
+    struct saeos_display_mode mode;\n\
+};\n\
+struct saeos_gpu_allocate {\n\
+    uint32_t output_id;\n\
+    uint32_t mode_id;\n\
+};\n\
+struct saeos_gpu_buffer {\n\
+    uint32_t output_id;\n\
+    uint32_t reserved;\n\
+    struct saeos_display_buffer buf;\n\
+};\n\
+struct saeos_gpu_commit_entry {\n\
+    uint32_t output_id;\n\
+    uint32_t mode_id;\n\
+    uint32_t handle;\n\
+    uint32_t reserved;\n\
+};\n\
+struct saeos_gpu_commit {\n\
+    uint32_t flags;\n\
+    uint32_t count;\n\
+    uint64_t cookie;\n\
+    struct saeos_gpu_commit_entry entries[SAEOS_GPU_MAX_OUTPUTS];\n\
+};\n\
+struct saeos_gpu_event_entry {\n\
+    uint32_t output_id;\n\
+    uint32_t submitted;\n\
+    uint32_t retired;\n\
+    uint32_t reserved;\n\
+};\n\
+struct saeos_gpu_event {\n\
+    uint64_t cookie;\n\
+    uint32_t count;\n\
+    uint32_t reserved;\n\
+    struct saeos_gpu_event_entry entries[SAEOS_GPU_MAX_OUTPUTS];\n\
+};\n\
+struct saeos_gpu_submit_entry {\n\
+    uint32_t output_id;\n\
+    uint32_t mode_id;\n\
+    uint32_t handle;\n\
+    uint32_t flags;\n\
+    uint32_t x;\n\
+    uint32_t y;\n\
+    uint32_t width;\n\
+    uint32_t height;\n\
+};\n\
+struct saeos_gpu_submit {\n\
+    uint32_t flags;\n\
+    uint32_t count;\n\
+    uint64_t cookie;\n\
+    uint64_t generation;\n\
+    struct saeos_gpu_submit_entry entries[SAEOS_GPU_MAX_OUTPUTS];\n\
+};\n\
+struct saeos_gpu_result {\n\
+    uint64_t cookie;\n\
+    uint64_t completion_ns;\n\
+    uint32_t status;\n\
+    uint32_t count;\n\
+    struct saeos_gpu_event_entry entries[SAEOS_GPU_MAX_OUTPUTS];\n\
+};\n\
+struct saeos_gpu_topology_entry {\n\
+    uint32_t output_id;\n\
+    uint32_t flags;\n\
+    uint32_t preferred_width;\n\
+    uint32_t preferred_height;\n\
+};\n\
+struct saeos_gpu_topology {\n\
+    uint64_t generation;\n\
+    struct saeos_gpu_topology_entry entries[SAEOS_GPU_MAX_OUTPUTS];\n\
+};\n\
+struct saeos_seat_event {\n\
+    uint64_t timestamp_ns;\n\
+    uint32_t kind;\n\
+    uint32_t a;\n\
+    uint32_t b;\n\
+    uint32_t c;\n\
+};\n\
+#define SAEOS_DISPLAY_RELEASE SAEOS_DISPLAY_IOCTL(0, 3, 0)\n\
+#define SAEOS_DISPLAY_DESTROY SAEOS_DISPLAY_IOCTL(1, 6, 4)\n\
+#define SAEOS_GPU_INFO SAEOS_DISPLAY_IOCTL(2, 0x10, 64)\n\
+#define SAEOS_GPU_OUTPUT SAEOS_DISPLAY_IOCTL(3, 0x11, 72)\n\
+#define SAEOS_GPU_MODE SAEOS_DISPLAY_IOCTL(3, 0x12, 24)\n\
+#define SAEOS_GPU_CLAIM SAEOS_DISPLAY_IOCTL(1, 0x13, 4)\n\
+#define SAEOS_GPU_ALLOCATE SAEOS_DISPLAY_IOCTL(1, 0x14, 8)\n\
+#define SAEOS_GPU_BUFFER SAEOS_DISPLAY_IOCTL(3, 0x15, 48)\n\
+#define SAEOS_GPU_COMMIT SAEOS_DISPLAY_IOCTL(1, 0x16, 272)\n\
+#define SAEOS_GPU_SUBMIT SAEOS_DISPLAY_IOCTL(1, 0x17, 536)\n\
+#define SAEOS_GPU_RESULT SAEOS_DISPLAY_IOCTL(2, 0x18, 280)\n\
+#define SAEOS_GPU_TOPOLOGY SAEOS_DISPLAY_IOCTL(2, 0x19, 264)",
+            mid_macros: "",
             post_macros: "",
         },
         "setjmp.h" => HeaderTemplate {
@@ -357,9 +615,42 @@ static inline int dladdr(const void *addr, Dl_info *info) { (void)addr; (void)in
         },
         "sys/socket.h" => HeaderTemplate {
             guard: Some("_SAEOS_SYS_SOCKET_H"),
-            includes: &["<stddef.h>", "<stdint.h>", "<sys/types.h>"],
-            pre_decls: "",
-            mid_macros: "",
+            includes: &["<stddef.h>", "<stdint.h>", "<sys/types.h>", "<sys/uio.h>"],
+            pre_decls: "\
+struct msghdr {\n\
+    void *msg_name;\n\
+    unsigned int msg_namelen;\n\
+    struct iovec *msg_iov;\n\
+    size_t msg_iovlen;\n\
+    void *msg_control;\n\
+    size_t msg_controllen;\n\
+    int msg_flags;\n\
+};\n\
+struct cmsghdr {\n\
+    size_t cmsg_len;\n\
+    int cmsg_level;\n\
+    int cmsg_type;\n\
+};\n\
+struct ucred {\n\
+    pid_t pid;\n\
+    uid_t uid;\n\
+    gid_t gid;\n\
+};",
+            mid_macros: "\
+#define AF_LOCAL AF_UNIX\n\
+#define PF_UNIX AF_UNIX\n\
+#define PF_LOCAL AF_UNIX\n\
+#define SO_PEERCRED 17\n\
+#define SO_ACCEPTCONN 30\n\
+#define SCM_RIGHTS 1\n\
+#define MSG_CTRUNC 8\n\
+#define MSG_CMSG_CLOEXEC 0x40000000\n\
+#define CMSG_ALIGN(len) (((len) + sizeof(size_t) - 1) & ~(sizeof(size_t) - 1))\n\
+#define CMSG_SPACE(len) (CMSG_ALIGN(sizeof(struct cmsghdr)) + CMSG_ALIGN(len))\n\
+#define CMSG_LEN(len) (CMSG_ALIGN(sizeof(struct cmsghdr)) + (len))\n\
+#define CMSG_DATA(cmsg) ((unsigned char *)(cmsg) + CMSG_ALIGN(sizeof(struct cmsghdr)))\n\
+#define CMSG_FIRSTHDR(mhdr) ((mhdr)->msg_controllen >= sizeof(struct cmsghdr) ? (struct cmsghdr *)(mhdr)->msg_control : (struct cmsghdr *)0)\n\
+#define CMSG_NXTHDR(mhdr, cmsg) (((cmsg) == (struct cmsghdr *)0) ? CMSG_FIRSTHDR(mhdr) : (((unsigned char *)(cmsg) + CMSG_ALIGN((cmsg)->cmsg_len) + sizeof(struct cmsghdr) <= (unsigned char *)(mhdr)->msg_control + (mhdr)->msg_controllen) ? (struct cmsghdr *)((unsigned char *)(cmsg) + CMSG_ALIGN((cmsg)->cmsg_len)) : (struct cmsghdr *)0))",
             post_macros: "",
         },
         "netinet/in.h" => HeaderTemplate {
@@ -488,13 +779,13 @@ struct ar_hdr {
             guard: Some("_SAEOS_ERRNO_H"),
             includes: &[],
             pre_decls: "",
-            mid_macros: "",
+            mid_macros: "#define ETIME 62\n#define EPROTO 71",
             post_macros: "#define errno (*__errno_location())",
         },
         "fcntl.h" => HeaderTemplate {
             guard: Some("_SAEOS_FCNTL_H"),
             includes: &["<sys/types.h>"],
-            pre_decls: "struct flock { short l_type; short l_whence; off_t l_start; off_t l_len; pid_t l_pid; };\n#define F_RDLCK 0\n#define F_WRLCK 1\n#define F_UNLCK 2\n#define F_GETLK 5\n#define F_SETLK 6\n#define F_SETLKW 7\n#define F_DUPFD_CLOEXEC 1030\n#define AT_FDCWD (-100)\n#define AT_SYMLINK_NOFOLLOW 0x100\n#define AT_REMOVEDIR 0x200\n#define AT_EACCESS 0x200\n#define AT_SYMLINK_FOLLOW 0x400\n#define AT_EMPTY_PATH 0x1000\n#define O_NOCTTY 0400\n#define O_DSYNC 010000\n#define O_NOFOLLOW 0400000\n#define O_SYNC 04010000",
+            pre_decls: "struct flock { short l_type; short l_whence; off_t l_start; off_t l_len; pid_t l_pid; };\n#define F_RDLCK 0\n#define F_WRLCK 1\n#define F_UNLCK 2\n#define F_GETLK 5\n#define F_SETLK 6\n#define F_SETLKW 7\n#define F_DUPFD_CLOEXEC 1030\n#define F_ADD_SEALS 1033\n#define F_GET_SEALS 1034\n#define F_SEAL_SEAL 0x0001\n#define F_SEAL_SHRINK 0x0002\n#define F_SEAL_GROW 0x0004\n#define F_SEAL_WRITE 0x0008\n#define AT_FDCWD (-100)\n#define AT_SYMLINK_NOFOLLOW 0x100\n#define AT_REMOVEDIR 0x200\n#define AT_EACCESS 0x200\n#define AT_SYMLINK_FOLLOW 0x400\n#define AT_EMPTY_PATH 0x1000\n#define O_NOCTTY 0400\n#define O_DSYNC 010000\n#define O_NOFOLLOW 0400000\n#define O_SYNC 04010000",
             mid_macros: "",
             post_macros: "",
         },
@@ -847,7 +1138,7 @@ typedef uint32_t speed_t;
             includes: &["<sys/types.h>"],
             pre_decls: "",
             mid_macros: "",
-            post_macros: "",
+            post_macros: "struct itimerspec { struct timespec it_interval; struct timespec it_value; };",
         },
         "utime.h" => HeaderTemplate {
             guard: Some("_SAEOS_UTIME_H"),

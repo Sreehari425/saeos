@@ -74,9 +74,17 @@ impl Queue {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PeerCred {
+    pub pid: u32,
+    pub uid: u32,
+    pub gid: u32,
+}
+
 struct Connection {
     incoming: Arc<IrqSpinMutex<Queue>>,
     outgoing: Arc<IrqSpinMutex<Queue>>,
+    peer_cred: PeerCred,
 }
 
 impl Drop for Connection {
@@ -99,6 +107,7 @@ enum State {
     Listening {
         limit: usize,
         pending: VecDeque<Arc<Socket>>,
+        cred: PeerCred,
     },
     Connected(Arc<Connection>),
 }
@@ -127,6 +136,30 @@ impl Socket {
         })
     }
 
+    pub fn pair(cred: PeerCred) -> [Arc<Self>; 2] {
+        let a_to_b = Arc::new(IrqSpinMutex::new(Queue::new()));
+        let b_to_a = Arc::new(IrqSpinMutex::new(Queue::new()));
+        let first = Arc::new(Self {
+            state: IrqSpinMutex::new(State::Connected(Arc::new(Connection {
+                incoming: b_to_a.clone(),
+                outgoing: a_to_b.clone(),
+                peer_cred: cred,
+            }))),
+        });
+        let second = Arc::new(Self {
+            state: IrqSpinMutex::new(State::Connected(Arc::new(Connection {
+                incoming: a_to_b,
+                outgoing: b_to_a,
+                peer_cred: cred,
+            }))),
+        });
+        [first, second]
+    }
+
+    pub fn peer_cred(&self) -> FsResult<PeerCred> {
+        Ok(self.connection()?.peer_cred)
+    }
+
     pub fn bind(&self, link: impl FnOnce() -> FsResult<()>) -> FsResult<()> {
         {
             let mut state = self.state.lock();
@@ -144,7 +177,7 @@ impl Socket {
         result
     }
 
-    pub fn listen(&self, backlog: usize) -> FsResult<()> {
+    pub fn listen(&self, backlog: usize, cred: PeerCred) -> FsResult<()> {
         let mut state = self.state.lock();
         let limit = backlog.clamp(1, MAX_BACKLOG);
         let grew = match &mut *state {
@@ -152,6 +185,7 @@ impl Socket {
                 *state = State::Listening {
                     limit,
                     pending: VecDeque::with_capacity(MAX_BACKLOG),
+                    cred,
                 };
                 false
             }
@@ -165,17 +199,19 @@ impl Socket {
         Ok(())
     }
 
-    pub fn connect(&self, listener: Weak<Socket>, nonblocking: bool) -> FsResult<()> {
+    pub fn connect(
+        &self,
+        listener: Weak<Socket>,
+        client_cred: PeerCred,
+        nonblocking: bool,
+    ) -> FsResult<()> {
         let incoming = Arc::new(IrqSpinMutex::new(Queue::new()));
         let outgoing = Arc::new(IrqSpinMutex::new(Queue::new()));
-        let connection = Arc::new(Connection {
-            incoming: incoming.clone(),
-            outgoing: outgoing.clone(),
-        });
         let peer = Arc::new(Self {
             state: IrqSpinMutex::new(State::Connected(Arc::new(Connection {
-                incoming: outgoing,
-                outgoing: incoming,
+                incoming: outgoing.clone(),
+                outgoing: incoming.clone(),
+                peer_cred: client_cred,
             }))),
         });
         wait(nonblocking, || {
@@ -188,14 +224,24 @@ impl Socket {
                 return Err(Errno::EISCONN);
             }
             let mut remote = listener.state.lock();
-            let State::Listening { limit, pending } = &mut *remote else {
+            let State::Listening {
+                limit,
+                pending,
+                cred,
+            } = &mut *remote
+            else {
                 return Err(Errno::ECONNREFUSED);
             };
             if pending.len() >= *limit {
                 return Ok(None);
             }
+            let connection = Arc::new(Connection {
+                incoming: incoming.clone(),
+                outgoing: outgoing.clone(),
+                peer_cred: *cred,
+            });
             pending.push_back(peer.clone());
-            *own = State::Connected(connection.clone());
+            *own = State::Connected(connection);
             Ok(Some(()))
         })?;
         crate::scheduler::wake_io();
