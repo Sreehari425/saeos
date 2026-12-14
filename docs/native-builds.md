@@ -786,6 +786,15 @@ Supported flags:
   (`--enable-single-binary=symlinks`).
 - `--lazy` links utilities with deferred PLT binding (`-Wl,-z,lazy`).
 - `--install [PREFIX]` installs the compiled utilities into `PREFIX`.
+- `--install-system` performs a stage-2 bootstrap: builds and stages GNU
+  Coreutils unprivileged with `--prefix=/usr --bindir=/bin --libexecdir=/usr/libexec`,
+  verifies the staged binaries, and atomically replaces the pre-existing
+  coreutils in `/bin` (plus `/usr/libexec/coreutils/libstdbuf.so`). When run as
+  a non-root user such as `sae`, it automatically elevates via `/bin/doas` for
+  the final root-only install step.
+- `--install-system-only --dir DIR` is the root-only (`uid=0`, `gid=0`) apply
+  step used by `--install-system` to install an already-staged `<dir>/stage`
+  into `/bin`.
 
 After the build completes, inspect and run the freshly self-hosted utilities:
 

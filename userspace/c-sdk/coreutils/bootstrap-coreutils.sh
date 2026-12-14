@@ -2,6 +2,12 @@
 # Natively configure and compile dynamically linked GNU Coreutils inside SaeOS.
 set -eu
 
+case "$0" in
+    /*) script_self="$0" ;;
+    */*) script_self="$(cd -- "${0%/*}" && builtin pwd)/${0##*/}" ;;
+    *) script_self="$(builtin pwd)/$0" ;;
+esac
+
 sdk=/usr/share/saeos-dev/coreutils
 target=x86_64-unknown-saeos
 src_name=coreutils-9.7
@@ -11,20 +17,149 @@ configure_only=0
 single_binary=0
 lazy_bind=0
 do_install=0
+install_system=0
+install_system_only=0
 install_prefix=""
 build_root=""
 
 usage() {
     cat <<'EOF'
 Usage: bootstrap-coreutils.sh [OPTIONS]
-  --dir DIR            Build workspace directory (default: ./coreutils-native, or /tmp/coreutils-native if $PWD is read-only)
-  --jobs N             Parallel make jobs (default: 2)
-  --single-binary      Build one dynamic coreutils binary with symlinks (--enable-single-binary=symlinks)
-  --lazy               Link utilities with lazy PLT binding (-Wl,-z,lazy)
-  --configure-only     Stop after running ./configure
-  --install [PREFIX]   Install built utilities to PREFIX (default: <dir>/install)
-  -h, --help           Show this help
+  --dir DIR                 Build workspace directory (default: ./coreutils-native, or /tmp/coreutils-native if $PWD is read-only)
+  --jobs N                  Parallel make jobs (default: 2)
+  --single-binary           Build one dynamic coreutils binary with symlinks (--enable-single-binary=symlinks)
+  --lazy                    Link utilities with lazy PLT binding (-Wl,-z,lazy)
+  --configure-only          Stop after running ./configure
+  --install [PREFIX]        Install built utilities to PREFIX (default: <dir>/install)
+  --install-system          Build, stage, verify, and replace /bin coreutils (auto-elevates via doas if non-root)
+  --install-system-only     Root-only (uid=0, gid=0): apply an already-staged <dir>/stage to /bin (requires --dir)
+  -h, --help                Show this help
 EOF
+}
+
+is_root_uid_gid() {
+    [[ "${EUID:-1}" -eq 0 ]] || return 1
+    local id_out
+    id_out="$(/bin/id 2>/dev/null || true)"
+    case "$id_out" in
+        *"gid=0("*|*"gid=0 "*|*"gid=0") return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+verify_staged_coreutils() {
+    local stage="$1"
+    if [[ ! -d "$stage/bin" ]]; then
+        printf 'Error: staged bin directory not found: %s/bin\n' "$stage" >&2
+        exit 1
+    fi
+    for req in ls true id cp mv chmod rm ln mkdir readlink; do
+        if [[ ! -x "$stage/bin/$req" && ! -L "$stage/bin/$req" ]]; then
+            printf 'Error: staged utility missing: %s/bin/%s\n' "$stage" "$req" >&2
+            exit 1
+        fi
+    done
+
+    local check_bin="$stage/bin/ls"
+    if [[ -f "$stage/bin/coreutils" && ! -L "$stage/bin/coreutils" ]]; then
+        check_bin="$stage/bin/coreutils"
+    fi
+    local ldd_out
+    ldd_out="$(/bin/ldd "$check_bin")"
+    case "$ldd_out" in
+        *"/lib/libc.so.1"*) ;;
+        *)
+            printf 'Error: %s is not dynamically linked against /lib/libc.so.1\n' "$check_bin" >&2
+            printf '%s\n' "$ldd_out" >&2
+            exit 1
+            ;;
+    esac
+
+    "$stage/bin/true"
+    "$stage/bin/id" >/dev/null
+    local ls_ver
+    ls_ver="$("$stage/bin/ls" --version)"
+    case "$ls_ver" in
+        *"GNU coreutils"*) ;;
+        *)
+            printf 'Error: staged ls did not report GNU coreutils:\n%s\n' "$ls_ver" >&2
+            exit 1
+            ;;
+    esac
+}
+
+apply_system_install() {
+    local root="$1"
+    local stage="$root/stage"
+
+    if ! is_root_uid_gid; then
+        printf 'Error: --install-system-only requires root (uid=0, gid=0).\n' >&2
+        printf 'Run via doas or use --install-system.\n' >&2
+        exit 1
+    fi
+
+    printf '=== Stage-2 System Coreutils Replacement (/bin) ===\n'
+    printf 'Verifying staged binaries in %s...\n' "$stage"
+    verify_staged_coreutils "$stage"
+
+    local s_cp="$stage/bin/cp"
+    local s_mv="$stage/bin/mv"
+    local s_chmod="$stage/bin/chmod"
+    local s_ln="$stage/bin/ln"
+    local s_rm="$stage/bin/rm"
+    local s_mkdir="$stage/bin/mkdir"
+    local s_readlink="$stage/bin/readlink"
+
+    atomic_install_entry() {
+        local src="$1"
+        local dst_dir="$2"
+        local name="$3"
+        local tmp="$dst_dir/.${name}.saeos-new"
+        "$s_rm" -f "$tmp"
+        if [[ -L "$src" ]]; then
+            local link_target
+            link_target="$("$s_readlink" "$src")"
+            "$s_ln" -s "$link_target" "$tmp"
+        else
+            "$s_cp" "$src" "$tmp"
+            "$s_chmod" 0755 "$tmp"
+        fi
+        "$s_mv" -f "$tmp" "$dst_dir/$name"
+    }
+
+    if [[ -f "$stage/bin/coreutils" && ! -L "$stage/bin/coreutils" ]]; then
+        atomic_install_entry "$stage/bin/coreutils" /bin coreutils
+    fi
+
+    local installed=0
+    local entry name
+    for entry in "$stage/bin"/*; do
+        [[ -e "$entry" || -L "$entry" ]] || continue
+        name="${entry##*/}"
+        if [[ "$name" == coreutils && -f "$entry" && ! -L "$entry" ]]; then
+            installed=$((installed + 1))
+            continue
+        fi
+        if [[ -f "$entry" || -L "$entry" ]]; then
+            atomic_install_entry "$entry" /bin "$name"
+            installed=$((installed + 1))
+        fi
+    done
+
+    if [[ -f "$stage/usr/libexec/coreutils/libstdbuf.so" ]]; then
+        "$s_mkdir" -p /usr/libexec/coreutils
+        atomic_install_entry "$stage/usr/libexec/coreutils/libstdbuf.so" /usr/libexec/coreutils libstdbuf.so
+    fi
+
+    printf 'Installed %d GNU Coreutils utilities into /bin.\n' "$installed"
+    printf '\n=== Live /bin Verification ===\n'
+    /bin/ls --version | /bin/head -n 1
+    /bin/ldd /bin/ls
+    /bin/true
+    if [[ -x /bin/stdbuf && -f /usr/libexec/coreutils/libstdbuf.so ]]; then
+        /bin/stdbuf -oL /bin/echo 'stdbuf live check: ok'
+    fi
+    printf 'Stage-2 GNU Coreutils system replacement complete!\n'
 }
 
 while [[ $# -gt 0 ]]; do
@@ -58,6 +193,14 @@ while [[ $# -gt 0 ]]; do
                 shift
             fi
             ;;
+        --install-system)
+            install_system=1
+            shift
+            ;;
+        --install-system-only)
+            install_system_only=1
+            shift
+            ;;
         -h|--help)
             usage
             exit 0
@@ -70,6 +213,29 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+if [[ "$install_system_only" -eq 1 ]]; then
+    if [[ -z "$build_root" ]]; then
+        printf 'Error: --install-system-only requires --dir DIR\n' >&2
+        exit 2
+    fi
+    case "$build_root" in
+        /*) ;;
+        *) build_root="$(builtin pwd)/$build_root" ;;
+    esac
+    apply_system_install "$build_root"
+    exit 0
+fi
+
+if [[ "$install_system" -eq 1 && "$configure_only" -eq 1 ]]; then
+    printf 'Error: --install-system cannot be combined with --configure-only\n' >&2
+    exit 2
+fi
+
+if [[ "$install_system" -eq 1 && "$do_install" -eq 1 ]]; then
+    printf 'Error: --install-system cannot be combined with --install\n' >&2
+    exit 2
+fi
+
 if [[ -z "$build_root" ]]; then
     if [[ "$PWD" == /usr/share/saeos-dev* ]] || [[ ! -w "$PWD" ]]; then
         build_root=/tmp/coreutils-native
@@ -77,6 +243,11 @@ if [[ -z "$build_root" ]]; then
         build_root="$PWD/coreutils-native"
     fi
 fi
+
+case "$build_root" in
+    /*) ;;
+    *) build_root="$(builtin pwd)/$build_root" ;;
+esac
 
 if [[ -e "$build_root" ]]; then
     printf 'Build directory already exists: %s\n' "$build_root" >&2
@@ -315,7 +486,9 @@ ldflags="-Wl,--threads=1"
 if [[ "$lazy_bind" -eq 1 ]]; then
     ldflags="$ldflags -Wl,-z,lazy"
 fi
-if [[ -n "$install_prefix" ]]; then
+if [[ "$install_system" -eq 1 ]]; then
+    extra_flags+=(--prefix=/usr --bindir=/bin --libexecdir=/usr/libexec)
+elif [[ -n "$install_prefix" ]]; then
     extra_flags+=(--prefix="$install_prefix")
 else
     extra_flags+=(--prefix="$build_root/install")
@@ -323,6 +496,9 @@ fi
 
 cd "$build_root/build"
 printf 'Configuring GNU Coreutils natively with dynamic guest cc...\n'
+if [[ "${EUID:-1}" -eq 0 ]]; then
+    export FORCE_UNSAFE_CONFIGURE=1
+fi
 if ! CONFIG_SHELL=/bin/bash \
     CC=cc \
     CFLAGS="-O2" \
@@ -357,37 +533,38 @@ if [[ "$configure_only" -eq 1 ]]; then
     exit 0
 fi
 
+make_common_args=(
+    -o "../$src_name/configure"
+    -o "../$src_name/aclocal.m4"
+    -o "../$src_name/Makefile.in"
+    -o "../$src_name/m4/cu-progs.m4"
+    -o "../$src_name/lib/config.hin"
+    -o "../$src_name/lib/parse-datetime.c"
+    -o "../$src_name/src/dircolors.h"
+    -o "../$src_name/src/fs-is-local.h"
+    -o "../$src_name/src/fs.h"
+    -o "../$src_name/src/primes.h"
+    SHELL=/bin/bash
+    SUBDIRS=.
+    INFO_DEPS=
+    man1_MANS=
+    ACLOCAL=true
+    AUTOCONF=true
+    AUTOHEADER=true
+    AUTOMAKE=true
+    HELP2MAN=true
+    MAKEINFO=true
+)
+
 printf 'Building dynamically linked GNU Coreutils (-j %s)...\n' "$jobs"
-if ! make \
-    -o "../$src_name/configure" \
-    -o "../$src_name/aclocal.m4" \
-    -o "../$src_name/Makefile.in" \
-    -o "../$src_name/m4/cu-progs.m4" \
-    -o "../$src_name/lib/config.hin" \
-    -o "../$src_name/lib/parse-datetime.c" \
-    -o "../$src_name/src/dircolors.h" \
-    -o "../$src_name/src/fs-is-local.h" \
-    -o "../$src_name/src/fs.h" \
-    -o "../$src_name/src/primes.h" \
-    -j "$jobs" \
-    SHELL=/bin/bash \
-    SUBDIRS=. \
-    INFO_DEPS= \
-    man1_MANS= \
-    ACLOCAL=true \
-    AUTOCONF=true \
-    AUTOHEADER=true \
-    AUTOMAKE=true \
-    HELP2MAN=true \
-    MAKEINFO=true \
-    all; then
+if ! make "${make_common_args[@]}" -j "$jobs" all; then
     printf 'Native GNU Coreutils make failed\n' >&2
     exit 1
 fi
 
 if [[ "$do_install" -eq 1 ]]; then
     printf 'Installing GNU Coreutils...\n'
-    make SHELL=/bin/bash SUBDIRS=. INFO_DEPS= man1_MANS= HELP2MAN=true MAKEINFO=true install-exec
+    make "${make_common_args[@]}" install-exec
 fi
 
 printf '\n=== Dynamic Linking Verification ===\n'
@@ -398,5 +575,25 @@ else
     ldd ./src/ls
     LD_DEBUG=statistics ./src/true
 fi
+
+if [[ "$install_system" -eq 1 ]]; then
+    printf '\nStaging GNU Coreutils for system replacement (%s/stage)...\n' "$build_root"
+    make "${make_common_args[@]}" DESTDIR="$build_root/stage" install-exec
+    verify_staged_coreutils "$build_root/stage"
+
+    if is_root_uid_gid; then
+        apply_system_install "$build_root"
+    elif [[ -x /bin/doas ]]; then
+        printf '\nElevating via doas to replace /bin coreutils as root (uid=0, gid=0)...\n'
+        /bin/doas /bin/bash "$script_self" --install-system-only --dir "$build_root"
+    else
+        printf '\nBuild staged at %s/stage, but /bin/doas is unavailable.\n' "$build_root" >&2
+        printf 'Switch to root (uid=0, gid=0) and run:\n' >&2
+        printf '  /bin/bash %s --install-system-only --dir %s\n' "$script_self" "$build_root" >&2
+        exit 1
+    fi
+    exit 0
+fi
+
 printf '\nDone! Built dynamic GNU Coreutils in: %s/build/src\n' "$build_root"
 printf 'Try: export PATH="%s/build/src:$PATH"\n' "$build_root"

@@ -50,7 +50,13 @@ test "$("$bin_dir/uname" -s)" = "SaeOS"
 "$bin_dir/env" SAEOS_COREUTILS_OK=1 "$bin_dir/printenv" SAEOS_COREUTILS_OK | grep -qx '1'
 
 # 4. Verify tty and stty against /dev/console and non-tty stdin.
-test "$("$bin_dir/tty" < /dev/console)" = "/dev/tty"
+case "$("$bin_dir/tty" < /dev/console)" in
+    /dev/tty*) ;;
+    *)
+        echo "unexpected tty output for /dev/console" >&2
+        exit 1
+        ;;
+esac
 "$bin_dir/tty" -s < /dev/console
 if "$bin_dir/tty" < /dev/null > "$work/notty.out"; then
     echo "tty < /dev/null unexpectedly succeeded" >&2

@@ -116,6 +116,9 @@ def main():
         for name in ["coreutils-source.tar.gz", "coreutils-source.sha256"]:
             file(f"target/saeos-ports/coreutils/{name}", f"/usr/share/saeos-dev/coreutils/{name}")
         file("target/saeos-ports/coreutils/COPYING", "/usr/share/licenses/coreutils/COPYING")
+        file("target/saeos-ports/opendoas/bin/doas", "/bin/doas", 0o4755)
+        file("configs/doas.conf", "/etc/doas.conf", 0o600)
+        file("target/saeos-ports/opendoas/LICENSE", "/usr/share/licenses/opendoas/LICENSE")
         file("target/saeos-sdk/lib/libm.a", "/usr/lib/libm.a")
         file(f"{stage}/lib/saeos/libclang_rt.builtins.a", "/usr/lib/saeos/libclang_rt.builtins.a")
         tree(f"{stage}/lib/clang", "/usr/lib/clang")
