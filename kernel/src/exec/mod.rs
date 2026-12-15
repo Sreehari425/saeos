@@ -375,10 +375,18 @@ pub fn install_current(image: PreparedImage) -> (u64, u64) {
         scheduler.task(task).and_then(|task| task.address_space)
     });
     let space = crate::mm::address_space::register_owned_with_map(image.space, image.map);
+    // Publish the task's address space and switch CR3 as one non-preemptible
+    // operation, just like scheduler dispatch. Migration in the middle can
+    // leave the outgoing CPU marked active when we release the previous root.
+    let enabled = crate::arch::x86_64::cpu::interrupts_enabled();
+    crate::arch::x86_64::cpu::cli();
     crate::scheduler::set_address_space(task, Some(space))
         .expect("current task accepts an address space");
     crate::mm::address_space::activate_if_changed(Some(space))
         .expect("new address space is registered");
+    if enabled {
+        crate::arch::x86_64::cpu::sti();
+    }
     if let Some(previous) = previous {
         // No longer active, and owned by nothing else.
         if let Err(error) = crate::mm::address_space::release(previous) {

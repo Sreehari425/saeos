@@ -41,6 +41,7 @@ struct wlr_saeos_output {
     int next_buf;
     struct wl_event_source *frame_timer;
     bool frame_pending;
+    bool force_redraw;
 };
 
 struct wlr_saeos_backend {

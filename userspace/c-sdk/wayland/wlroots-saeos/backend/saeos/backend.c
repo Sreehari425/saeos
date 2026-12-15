@@ -25,6 +25,9 @@ static int handle_seat_event(int fd, uint32_t mask, void *data) {
     struct wlr_saeos_backend *backend = data;
     if (mask & (WL_EVENT_HANGUP | WL_EVENT_ERROR)) {
         wlr_log(WLR_INFO, "SaeOS seat closed or revoked");
+        backend->seat_active = false;
+        saeos_outputs_deactivate(backend);
+        saeos_input_reset(backend, 0);
         wl_event_source_remove(backend->seat_source);
         backend->seat_source = NULL;
         return 0;
@@ -34,7 +37,6 @@ static int handle_seat_event(int fd, uint32_t mask, void *data) {
         switch (ev.kind) {
         case SAEOS_SEAT_EVENT_ACTIVATE:
             wlr_log(WLR_INFO, "SaeOS seat activated");
-            backend->seat_active = true;
             saeos_outputs_activate(backend);
             break;
         case SAEOS_SEAT_EVENT_DEACTIVATE:
@@ -84,7 +86,6 @@ static bool backend_start(struct wlr_backend *wlr_backend) {
         handle_seat_event(backend->seat_fd, WL_EVENT_READABLE, backend);
     } else {
         /* Direct /dev/gpu/N/modeset mode (no VT seat): activate immediately. */
-        backend->seat_active = true;
         saeos_outputs_activate(backend);
     }
     return true;
@@ -173,12 +174,8 @@ struct wlr_backend *wlr_saeos_backend_create(struct wl_event_loop *loop) {
             }
         }
         if (backend->gpu_fd < 0) {
-            wlr_log(WLR_INFO, "VT_ACQUIRE unavailable, falling back to /dev/gpu/0/modeset");
-            backend->gpu_fd = open("/dev/gpu/0/modeset", O_RDWR | O_CLOEXEC | O_NONBLOCK);
-            if (backend->gpu_fd < 0) {
-                wlr_log_errno(WLR_ERROR, "Failed to open /dev/gpu/0/modeset");
-                goto err;
-            }
+            wlr_log_errno(WLR_ERROR, "Could not acquire local graphical seat on %s", tty_path);
+            goto err;
         }
     }
 

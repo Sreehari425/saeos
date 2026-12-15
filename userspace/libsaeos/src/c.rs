@@ -287,3 +287,14 @@ pub unsafe extern "C" fn creat(path: *const c_char, mode: mode_t) -> c_int {
         )
     }
 }
+
+#[c_api(header = "stdlib.h")]
+pub unsafe extern "C" fn reallocarray(block: *mut c_void, n: usize, size: usize) -> *mut c_void {
+    match n.checked_mul(size) {
+        Some(bytes) => unsafe { realloc(block, bytes) },
+        None => {
+            set_errno(Errno::ENOMEM);
+            core::ptr::null_mut()
+        }
+    }
+}

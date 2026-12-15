@@ -23,6 +23,9 @@ if [[ ! -f $archive ]]; then
 fi
 printf '%s  %s\n' "$archive_sha" "$archive" | sha256sum -c -
 
+if [[ ${4:-} == fetch ]]; then
+    exit 0
+fi
 export SAEOS_SDK=$sdk
 export SAEOS_CLANG=$(command -v "${SAEOS_CLANG:-clang}")
 export SAEOS_CLANGXX=$(command -v "${SAEOS_CLANGXX:-clang++}")
@@ -32,7 +35,7 @@ export SAEOS_CLANG_RESOURCE=$("$SAEOS_CLANG" -print-resource-dir)
 export SAEOS_LLVM_STAGE=$work/stage
 
 source_key=$(
-    printf '%s\n' "$archive_sha"
+    printf '%s\n' "$archive_sha" "${4:-native}"
     find "$port" -type f -print0 | sort -z | xargs -0 sha256sum
     "$SAEOS_CLANG" --version
     "$SAEOS_CLANGXX" --version
@@ -72,10 +75,12 @@ cross=(-DCMAKE_TOOLCHAIN_FILE="$port/cross.cmake" -DCMAKE_INSTALL_LIBDIR=lib
     -DLLVM_ENABLE_EH=OFF -DLLVM_ENABLE_RTTI=OFF -DLLVM_ENABLE_PLUGINS=OFF
     -DLLVM_ENABLE_UNWIND_TABLES=OFF -DBUILD_SHARED_LIBS=OFF)
 
+if [[ ${4:-} != desktop ]]; then
 cmake -S "$src/llvm" -B "$work/host" "${common[@]}" -DLLVM_ENABLE_PROJECTS=clang \
     -DCMAKE_C_COMPILER="$SAEOS_CLANG" -DCMAKE_CXX_COMPILER="$SAEOS_CLANGXX" \
     -DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld
 cmake --build "$work/host" --parallel "$jobs" --target llvm-min-tblgen llvm-tblgen clang-tblgen
+fi
 
 cmake -S "$src/compiler-rt/lib/builtins" -B "$work/builtins" "${common[@]}" "${cross[@]}" \
     -DCOMPILER_RT_DEFAULT_TARGET_ONLY=ON -DCOMPILER_RT_INCLUDE_TESTS=OFF
@@ -94,6 +99,11 @@ cmake -S "$src/runtimes" -B "$work/runtimes" "${common[@]}" "${cross[@]}" \
     -DLIBCXX_ENABLE_LOCALIZATION=ON -DLIBCXX_ENABLE_WIDE_CHARACTERS=ON \
     -DLIBCXX_ENABLE_FILESYSTEM=ON -DLIBCXX_ENABLE_TIME_ZONE_DATABASE=OFF -DLIBCXX_ENABLE_RANDOM_DEVICE=ON \
     -DLIBCXX_EXTRA_SITE_DEFINES='_LIBCPP_PROVIDES_DEFAULT_RUNE_TABLE;_LIBCPP_USING_DEV_RANDOM'
+if [[ ${4:-} == desktop ]]; then
+    cmake --build "$work/runtimes" --parallel "$jobs" --target install-cxx-headers
+    printf '%s\n' "$sdk_key" > "$work/ready"
+    exit 0
+fi
 cmake --build "$work/runtimes" --parallel "$jobs"
 cmake --install "$work/runtimes"
 

@@ -16,6 +16,8 @@ nix run .#uefi
 
 A normal boot opens an interactive shell. Run `help` to see the available commands.
 
+For the opt-in software-rendered desktop, see [Sway and foot](docs/sway.md).
+
 ## Documentation
 
 See the [documentation index](docs/README.md) for build and configuration

@@ -1122,6 +1122,15 @@ fn ioctl<M: UserMemory>(
     let file = context.files.get(fd(fd_value)?)?;
     let inode = file.inode.as_any();
     #[cfg(not(host_model))]
+    if request == abi::FIONREAD
+        && let Some(socket) = inode.downcast_ref::<crate::fs::local::Socket>()
+    {
+        context
+            .memory
+            .write(argument, &socket.in_queue_bytes()?.to_le_bytes())?;
+        return Ok(0);
+    }
+    #[cfg(not(host_model))]
     if request == abi::display::VT_OPEN_GPU {
         let seat = inode
             .downcast_ref::<crate::drivers::seat::SeatFile>()
@@ -1279,6 +1288,9 @@ fn ioctl<M: UserMemory>(
             abi::TIOCGPTN => context
                 .memory
                 .write(argument, &master.number().to_le_bytes())?,
+            abi::TIOCGPTLCK => context
+                .memory
+                .write(argument, &i32::from(master.slave_locked()).to_le_bytes())?,
             abi::TIOCSPTLCK => {
                 let mut bytes = [0; 4];
                 context.memory.read(argument, &mut bytes)?;

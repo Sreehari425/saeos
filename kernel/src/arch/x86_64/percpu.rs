@@ -180,6 +180,27 @@ pub fn current() -> &'static PerCpu {
     unsafe { &*(ptr as *const PerCpu) }
 }
 
+/// Read the nesting depth in one instruction. A preemptible caller could
+/// migrate between current() and a separate load and observe another CPU's IRQ.
+#[inline]
+pub(super) fn irq_depth() -> usize {
+    if !GS_READY.load(Ordering::Acquire) {
+        return BSP_PERCPU.irq_depth.load(Ordering::Relaxed);
+    }
+    let depth: usize;
+    // SAFETY: kernel GS points to this CPU's PerCpu, and an aligned
+    // machine-word load implements a relaxed atomic read on x86_64.
+    unsafe {
+        core::arch::asm!(
+            "mov {}, gs:[{}]",
+            out(reg) depth,
+            const offset_of!(PerCpu, irq_depth),
+            options(readonly, nostack, preserves_flags)
+        );
+    }
+    depth
+}
+
 /// Dense logical index of the running CPU (`0` = BSP).
 #[inline]
 pub fn cpu_index() -> usize {

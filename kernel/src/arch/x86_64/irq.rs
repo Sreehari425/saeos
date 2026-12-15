@@ -22,5 +22,5 @@ impl Drop for IrqGuard {
 }
 
 pub fn in_interrupt() -> bool {
-    percpu::current().irq_depth.load(Ordering::Relaxed) != 0
+    percpu::irq_depth() != 0
 }

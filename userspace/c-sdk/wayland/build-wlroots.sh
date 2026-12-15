@@ -20,7 +20,8 @@ wlr_src="$work/wlroots-0.18.2"
 wlr_build="$wlr_src/_build"
 wlr_stamp="$wlr_src/.installed"
 
-if [[ ! -f "$wlr_stamp" ]]; then
+if [[ ! -f "$wlr_stamp" || "$0" -nt "$wlr_stamp" ]] ||
+    [[ -n "$(find "$port/wlroots-saeos" -type f -newer "$wlr_stamp" -print -quit)" ]]; then
     echo "=== Building wlroots-0.18.2 (Pixman + backend/saeos) ==="
     rm -rf "$wlr_src"
     mkdir -p "$wlr_src"

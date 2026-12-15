@@ -867,6 +867,7 @@ pub unsafe extern "C" fn getrusage(who: c_int, usage: *mut crate::c_types::Rusag
 #[c_api(header = "langinfo.h")]
 pub extern "C" fn nl_langinfo(item: c_int) -> *mut c_char {
     let s: &[u8] = match item {
+        14 if crate::c_std::utf8_locale() => b"UTF-8\0",
         14 => b"ASCII\0",
         0x20028 => b"%a %b %e %H:%M:%S %Y\0",
         0x20029 => b"%m/%d/%y\0",

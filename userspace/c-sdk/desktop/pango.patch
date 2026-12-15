@@ -1,0 +1,85 @@
+--- a/meson.build
++++ b/meson.build
+@@ -1,4 +1,4 @@
+-project('pango', 'c', 'cpp',
++project('pango', 'c',
+         version: '1.56.3',
+         license: 'LGPLv2.1+',
+         default_options: [
+@@ -50,7 +50,6 @@
+ pango_osxversion = [osx_current, '@0@.@1@.0'.format(osx_current, pango_interface_age)]
+ 
+ cc = meson.get_compiler('c')
+-cpp = meson.get_compiler('cpp')
+ host_system = host_machine.system()
+ 
+ if host_system == 'windows'
+@@ -144,7 +143,6 @@
+     '-Werror=int-to-pointer-cast',
+     '-Werror=empty-body',
+     '-Werror=write-strings',
+-    '-Werror=unused-but-set-variable',
+     '-Wundef', # FIXME: https://bugzilla.gnome.org/show_bug.cgi?id=792481
+   ]
+ 
+@@ -228,9 +226,8 @@
+ mathlib_dep = cc.find_library('m', required: false)
+ glib_dep = dependency('glib-2.0', version: glib_req)
+ gobject_dep = dependency('gobject-2.0', version: glib_req)
+-gio_dep = dependency('gio-2.0', version: glib_req)
+ fribidi_dep = dependency('fribidi', version: fribidi_req, default_options: ['docs=false'])
+-pango_deps += [mathlib_dep, glib_dep, gobject_dep, gio_dep, fribidi_dep]
++pango_deps += [mathlib_dep, glib_dep, gobject_dep, fribidi_dep]
+ 
+ thai_dep = dependency('libthai', version: libthai_req, required: get_option('libthai'))
+ if thai_dep.found()
+@@ -551,7 +548,6 @@
+ pango_inc = include_directories('pango')
+ 
+ subdir('pango')
+-subdir('utils')
+ subdir('tools')
+ subdir('docs')
+ if get_option('build-testsuite')
+--- a/pango/fonts.c
++++ b/pango/fonts.c
+@@ -25,7 +25,7 @@
+ #include <string.h>
+ #include <locale.h>
+ 
+-#include <gio/gio.h>
++#include <glistmodel.h>
+ 
+ #include "pango-types.h"
+ #include "pango-font-private.h"
+--- a/pango/pango-fontmap.c
++++ b/pango/pango-fontmap.c
+@@ -21,7 +21,7 @@
+ 
+ #include "config.h"
+ 
+-#include <gio/gio.h>
++#include <glistmodel.h>
+ 
+ #include "pango-fontmap-private.h"
+ #include "pango-fontset-simple.h"
+@@ -585,7 +585,7 @@
+                                    const char    *filename,
+                                    GError       **error)
+ {
+-  g_set_error (error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED,
++  g_set_error (error, G_FILE_ERROR, G_FILE_ERROR_NOSYS,
+                "Adding font files not supported for %s",
+                G_OBJECT_TYPE_NAME (fontmap));
+ 
+--- a/pango/pangofc-fontmap.c
++++ b/pango/pangofc-fontmap.c
+@@ -35,7 +35,7 @@
+ #include "config.h"
+ #include <math.h>
+ 
+-#include <gio/gio.h>
++#include <glistmodel.h>
+ 
+ #include "pango-context.h"
+ #include "pango-font-private.h"

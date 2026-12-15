@@ -1,0 +1,42 @@
+--- a/config.c
++++ b/config.c
+@@ -3,6 +3,7 @@
+ #include <stdlib.h>
+ #include <stdio.h>
+ #include <string.h>
++#include <strings.h>
+ #include <stdbool.h>
+ #include <ctype.h>
+ #include <unistd.h>
+--- a/log.c
++++ b/log.c
+@@ -58,7 +58,6 @@
+         openlog(NULL, /*LOG_PID*/0, facility_map[syslog_facility]);
+ 
+         xassert(slvl >= 0);
+-        setlogmask(LOG_UPTO(slvl));
+     }
+ }
+ 
+--- a/meson.build
++++ b/meson.build
+@@ -329,7 +329,7 @@
+   version,
+   dependencies: [tllist, utf8proc],
+   link_with: common,
+-  install: true)
++  build_by_default: false, install: false)
+ 
+ install_data(
+   'foot.desktop', 'foot-server.desktop', 'footclient.desktop',
+--- a/render.c
++++ b/render.c
+@@ -2137,8 +2137,6 @@
+     char proc_title[16];
+     snprintf(proc_title, sizeof(proc_title), "foot:render:%d", my_id);
+ 
+-    if (pthread_setname_np(pthread_self(), proc_title) < 0)
+-        LOG_ERRNO("render worker %d: failed to set process title", my_id);
+ 
+     sem_t *start = &term->render.workers.start;
+     sem_t *done = &term->render.workers.done;

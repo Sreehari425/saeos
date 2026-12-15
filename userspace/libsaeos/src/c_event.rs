@@ -129,7 +129,14 @@ pub unsafe extern "C" fn timerfd_settime(
     c_result(unsafe {
         raw::syscall6(
             nr::TIMERFD_SETTIME,
-            [fd as u64, flags as u64, new_value as u64, old_value as u64, 0, 0],
+            [
+                fd as u64,
+                flags as u64,
+                new_value as u64,
+                old_value as u64,
+                0,
+                0,
+            ],
         )
     }) as c_int
 }
@@ -360,8 +367,7 @@ pub unsafe extern "C" fn getdelim(
         }
         if len + 2 > cap {
             let new_cap = cap.saturating_mul(2);
-            let new_buf: *mut c_char =
-                unsafe { crate::c::realloc(buf.cast(), new_cap) }.cast();
+            let new_buf: *mut c_char = unsafe { crate::c::realloc(buf.cast(), new_cap) }.cast();
             if new_buf.is_null() {
                 set_errno(Errno::ENOMEM);
                 return -1;
@@ -442,4 +448,50 @@ pub extern "C" fn ffs(i: c_int) -> c_int {
     } else {
         (i.trailing_zeros() + 1) as c_int
     }
+}
+
+// A single iovec with no ancillary data or peer address.
+#[repr(C)]
+struct StreamMessage {
+    name: usize,
+    name_len: usize,
+    iov: *mut Iovec,
+    count: usize,
+    control: usize,
+    control_len: usize,
+    flags: usize,
+}
+
+impl StreamMessage {
+    fn new(iov: &mut Iovec) -> Self {
+        Self {
+            name: 0,
+            name_len: 0,
+            iov,
+            count: 1,
+            control: 0,
+            control_len: 0,
+            flags: 0,
+        }
+    }
+}
+
+#[c_api(header = "sys/socket.h")]
+pub unsafe extern "C" fn recv(fd: c_int, buf: *mut c_void, len: usize, flags: c_int) -> isize {
+    let mut iov = Iovec {
+        iov_base: buf,
+        iov_len: len,
+    };
+    let mut msg = StreamMessage::new(&mut iov);
+    unsafe { recvmsg(fd, (&raw mut msg).cast(), flags) }
+}
+
+#[c_api(header = "sys/socket.h")]
+pub unsafe extern "C" fn send(fd: c_int, buf: *const c_void, len: usize, flags: c_int) -> isize {
+    let mut iov = Iovec {
+        iov_base: buf.cast_mut(),
+        iov_len: len,
+    };
+    let msg = StreamMessage::new(&mut iov);
+    unsafe { sendmsg(fd, (&raw const msg).cast(), flags) }
 }

@@ -1,0 +1,11 @@
+--- a/src/fccompat.c
++++ b/src/fccompat.c
+@@ -209,7 +209,7 @@
+ #else
+     random_r (&fcrandbuf, &result);
+ #endif
+-#elif HAVE_RANDOM
++#elif HAVE_RANDOM && !defined(__saeos__)
+     static char statebuf[256];
+     char *state;
+     static FcBool initialized = FcFalse;

@@ -1,0 +1,305 @@
+--- a/common/ipc-client.c
++++ b/common/ipc-client.c
+@@ -68,12 +68,23 @@
+ 	return socketfd;
+ }
+ 
++#include <poll.h>
++
++// swaymsg uses one connection at a time. SaeOS has poll but no SO_RCVTIMEO.
++static int timeout_fd = -1;
++static int timeout_ms;
++
+ bool ipc_set_recv_timeout(int socketfd, struct timeval tv) {
+-	if (setsockopt(socketfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) == -1) {
+-		sway_log_errno(SWAY_ERROR, "Failed to set ipc recv timeout");
+-		return false;
+-	}
+-	return true;
++    timeout_fd = socketfd;
++    timeout_ms = tv.tv_sec * 1000 + (tv.tv_usec + 999) / 1000;
++    return true;
++}
++
++static ssize_t ipc_read(int fd, char *buf, size_t len, int flags) {
++    struct pollfd pfd = { .fd = fd, .events = POLLIN };
++    if (fd == timeout_fd && timeout_ms && poll(&pfd, 1, timeout_ms) <= 0)
++        return -1;
++    return read(fd, buf, len);
+ }
+ 
+ struct ipc_response *ipc_recv_response(int socketfd) {
+@@ -81,7 +92,7 @@
+ 
+ 	size_t total = 0;
+ 	while (total < IPC_HEADER_SIZE) {
+-		ssize_t received = recv(socketfd, data + total, IPC_HEADER_SIZE - total, 0);
++		ssize_t received = ipc_read(socketfd, data + total, IPC_HEADER_SIZE - total, 0);
+ 		if (received <= 0) {
+ 			sway_abort("Unable to receive IPC response");
+ 		}
+@@ -103,8 +114,8 @@
+ 
+ 	total = 0;
+ 	while (total < response->size) {
+-		ssize_t received = recv(socketfd, payload + total, response->size - total, 0);
+-		if (received < 0) {
++		ssize_t received = ipc_read(socketfd, payload + total, response->size - total, 0);
++		if (received <= 0) {
+ 			sway_abort("Unable to receive IPC response");
+ 		}
+ 		total += received;
+--- a/include/sway/config.h
++++ b/include/sway/config.h
+@@ -9,7 +9,7 @@
+ #include <wlr/util/box.h>
+ #include <wlr/render/color.h>
+ #include <xkbcommon/xkbcommon.h>
+-#include <xf86drmMode.h>
++typedef struct { uint32_t type; } drmModeModeInfo;
+ #include "../include/config.h"
+ #include "gesture.h"
+ #include "list.h"
+--- a/include/sway/output.h
++++ b/include/sway/output.h
+@@ -36,6 +36,7 @@
+ 	// solid color in order to conform to the wayland protocol. This rect
+ 	// ensures that when looking through a surface, all that will be seen
+ 	// is black.
++	struct wlr_scene_rect *desktop_background;
+ 	struct wlr_scene_rect *fullscreen_background;
+ 
+ 	struct wlr_output *wlr_output;
+--- a/meson.build
++++ b/meson.build
+@@ -71,7 +71,7 @@
+ pangocairo = dependency('pangocairo')
+ gdk_pixbuf = dependency('gdk-pixbuf-2.0', required: get_option('gdk-pixbuf'))
+ pixman = dependency('pixman-1')
+-libevdev = dependency('libevdev')
++libevdev = null_dep
+ libinput = wlroots_features['libinput_backend'] ? dependency('libinput', version: '>=1.26.0') : null_dep
+ xcb = wlroots_features['xwayland'] ? dependency('xcb') : null_dep
+ drm = dependency('libdrm')
+--- a/sway/commands/output/mode.c
++++ b/sway/commands/output/mode.c
+@@ -61,58 +61,6 @@
+ 	return NULL;
+ }
+ 
+-static bool parse_modeline(char **argv, drmModeModeInfo *mode) {
+-	mode->type = DRM_MODE_TYPE_USERDEF;
+-	mode->clock = strtof(argv[0], NULL) * 1000;
+-	mode->hdisplay = strtol(argv[1], NULL, 10);
+-	mode->hsync_start = strtol(argv[2], NULL, 10);
+-	mode->hsync_end = strtol(argv[3], NULL, 10);
+-	mode->htotal = strtol(argv[4], NULL, 10);
+-	mode->vdisplay = strtol(argv[5], NULL, 10);
+-	mode->vsync_start = strtol(argv[6], NULL, 10);
+-	mode->vsync_end = strtol(argv[7], NULL, 10);
+-	mode->vtotal = strtol(argv[8], NULL, 10);
+-
+-	mode->vrefresh = mode->clock * 1000.0 * 1000.0
+-		/ mode->htotal / mode->vtotal;
+-	if (strcasecmp(argv[9], "+hsync") == 0) {
+-		mode->flags |= DRM_MODE_FLAG_PHSYNC;
+-	} else if (strcasecmp(argv[9], "-hsync") == 0) {
+-		mode->flags |= DRM_MODE_FLAG_NHSYNC;
+-	} else {
+-		return false;
+-	}
+-
+-	if (strcasecmp(argv[10], "+vsync") == 0) {
+-		mode->flags |= DRM_MODE_FLAG_PVSYNC;
+-	} else if (strcasecmp(argv[10], "-vsync") == 0) {
+-		mode->flags |= DRM_MODE_FLAG_NVSYNC;
+-	} else {
+-		return false;
+-	}
+-
+-	snprintf(mode->name, sizeof(mode->name), "%dx%d@%d",
+-		 mode->hdisplay, mode->vdisplay, mode->vrefresh / 1000);
+-
+-	return true;
++struct cmd_results *output_cmd_modeline(int argc, char **argv) {
++    return cmd_results_new(CMD_INVALID, "SaeOS only supports advertised output modes");
+ }
+-
+-struct cmd_results *output_cmd_modeline(int argc, char **argv) {
+-	if (!config->handler_context.output_config) {
+-		return cmd_results_new(CMD_FAILURE, "Missing output config");
+-	}
+-	if (!argc) {
+-		return cmd_results_new(CMD_INVALID, "Missing modeline argument.");
+-	}
+-
+-	struct output_config *output = config->handler_context.output_config;
+-
+-	if (argc != 11 || !parse_modeline(argv, &output->drm_mode)) {
+-		return cmd_results_new(CMD_INVALID, "Invalid modeline");
+-	}
+-
+-	config->handler_context.leftovers.argc = argc - 12;
+-	config->handler_context.leftovers.argv = argv + 12;
+-	return NULL;
+-}
+-
+--- a/sway/config/output.c
++++ b/sway/config/output.c
+@@ -635,9 +635,7 @@
+ 		sway_log(SWAY_DEBUG, "    enabled:       %s", state->enabled ? "yes" : "no");
+ 	}
+ 	if (state->committed & WLR_OUTPUT_STATE_RENDER_FORMAT) {
+-		char *format_name = drmGetFormatName(state->render_format);
+-		sway_log(SWAY_DEBUG, "    render_format: %s", format_name);
+-		free(format_name);
++        sway_log(SWAY_DEBUG, "render format: %u", state->render_format);
+ 	}
+ 	if (state->committed & WLR_OUTPUT_STATE_MODE) {
+ 		if (state->mode_type == WLR_OUTPUT_STATE_MODE_CUSTOM) {
+--- a/sway/desktop/launcher.c
++++ b/sway/desktop/launcher.c
+@@ -249,6 +249,9 @@
+ 
+ 	struct wlr_xdg_activation_token_v1 *token =
+ 		wlr_xdg_activation_token_v1_create(server.xdg_activation_v1);
++	if (!token) {
++		return NULL;
++	}
+ 
+ 	struct launcher_ctx *ctx = launcher_ctx_create(token, &ws->node);
+ 	if (!ctx) {
+--- a/sway/desktop/transaction.c
++++ b/sway/desktop/transaction.c
+@@ -557,6 +557,7 @@
+ }
+ 
+ static void arrange_output(struct sway_output *output, int width, int height) {
++    wlr_scene_rect_set_size(output->desktop_background, width, height);
+ 	for (int i = 0; i < output->current.workspaces->length; i++) {
+ 		struct sway_workspace *child = output->current.workspaces->items[i];
+ 
+--- a/sway/main.c
++++ b/sway/main.c
+@@ -101,15 +101,6 @@
+ 	}
+ }
+ 
+-static void log_kernel(void) {
+-	FILE *f = popen("uname -a", "r");
+-	if (!f) {
+-		sway_log(SWAY_INFO, "Unable to determine kernel version");
+-		return;
+-	}
+-	log_file(f);
+-	pclose(f);
+-}
+ 
+ static bool detect_suid(void) {
+ 	if (geteuid() != 0 && getegid() != 0) {
+@@ -294,7 +285,7 @@
+ 
+ 	sway_log(SWAY_INFO, "Sway version " SWAY_VERSION);
+ 	sway_log(SWAY_INFO, "wlroots version " WLR_VERSION_STR);
+-	log_kernel();
++
+ 	log_distro();
+ 	log_env();
+ 
+@@ -331,6 +322,7 @@
+ 
+ 	sway_log(SWAY_INFO, "Starting sway version " SWAY_VERSION);
+ 
++	setenv("WLR_RENDERER", "pixman", 1);
+ 	if (!server_init(&server)) {
+ 		return 1;
+ 	}
+@@ -353,7 +345,6 @@
+ 		goto shutdown;
+ 	}
+ 
+-	set_rr_scheduling();
+ 
+ 	if (!server_start(&server)) {
+ 		sway_terminate(EXIT_FAILURE);
+--- a/sway/meson.build
++++ b/sway/meson.build
+@@ -7,7 +7,7 @@
+ 	'ipc-server.c',
+ 	'lock.c',
+ 	'main.c',
+-	'realtime.c',
++
+ 	'scene_descriptor.c',
+ 	'server.c',
+ 	'sway_text_node.c',
+--- a/sway/server.c
++++ b/sway/server.c
+@@ -139,41 +139,6 @@
+ 	return true;
+ }
+ 
+-static void detect_proprietary(struct wlr_backend *backend, void *data) {
+-	int drm_fd = wlr_backend_get_drm_fd(backend);
+-	if (drm_fd < 0) {
+-		return;
+-	}
+-
+-	drmVersion *version = drmGetVersion(drm_fd);
+-	if (version == NULL) {
+-		sway_log(SWAY_ERROR, "drmGetVersion() failed");
+-		return;
+-	}
+-
+-	bool is_unsupported = false;
+-	if (strcmp(version->name, "nvidia-drm") == 0) {
+-		is_unsupported = true;
+-		sway_log(SWAY_ERROR, "!!! Proprietary Nvidia drivers are in use !!!");
+-		if (!allow_unsupported_gpu) {
+-			sway_log(SWAY_ERROR, "Use Nouveau instead");
+-		}
+-	}
+-
+-	if (strcmp(version->name, "evdi") == 0) {
+-		is_unsupported = true;
+-		sway_log(SWAY_ERROR, "!!! Proprietary DisplayLink drivers are in use !!!");
+-	}
+-
+-	if (!allow_unsupported_gpu && is_unsupported) {
+-		sway_log(SWAY_ERROR,
+-			"Proprietary drivers are NOT supported. To launch sway anyway, "
+-			"launch with --unsupported-gpu and DO NOT report issues.");
+-		exit(EXIT_FAILURE);
+-	}
+-
+-	drmFreeVersion(version);
+-}
+ 
+ static void handle_renderer_lost(struct wl_listener *listener, void *data) {
+ 	struct sway_server *server = wl_container_of(listener, server, renderer_lost);
+@@ -229,7 +194,6 @@
+ 		return false;
+ 	}
+ 
+-	wlr_multi_for_each_backend(server->backend, detect_proprietary, NULL);
+ 
+ 	server->renderer = wlr_renderer_autocreate(server->backend);
+ 	if (!server->renderer) {
+--- a/sway/tree/output.c
++++ b/sway/tree/output.c
+@@ -115,10 +115,13 @@
+ 	output->layers.session_lock = alloc_scene_tree(root->staging, &failed);
+ 
+ 	if (!failed) {
+-		output->fullscreen_background = wlr_scene_rect_create(
++		output->desktop_background = wlr_scene_rect_create(
++            output->layers.shell_background, 0, 0,
++            (float[4]){16.f/255, 24.f/255, 38.f/255, 1.f});
++        output->fullscreen_background = wlr_scene_rect_create(
+ 			output->layers.fullscreen, 0, 0, (float[4]){0.f, 0.f, 0.f, 1.f});
+ 
+-		if (!output->fullscreen_background) {
++		if (!output->fullscreen_background || !output->desktop_background) {
+ 			sway_log(SWAY_ERROR, "Unable to allocate a background rect");
+ 			failed = true;
+ 		}

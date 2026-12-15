@@ -1427,3 +1427,85 @@ pub unsafe extern "C" fn err(eval: c_int, fmt: *const c_char, args: ...) -> ! {
 pub unsafe extern "C" fn errx(eval: c_int, fmt: *const c_char, args: ...) -> ! {
     unsafe { verrx(eval, fmt, args) }
 }
+
+#[c_api(header = "stdlib.h")]
+pub extern "C" fn posix_openpt(flags: c_int) -> c_int {
+    const O_NOCTTY: c_int = 0o400;
+    if flags & 3 != raw::O_RDWR as c_int {
+        set_errno(Errno::EINVAL);
+        return -1;
+    }
+    // Opening ptmx never acquires a controlling terminal.
+    let extra = flags & !(O_NOCTTY | 3);
+    if extra & !(crate::c_types::O_NONBLOCK | raw::O_CLOEXEC as c_int) != 0 {
+        set_errno(Errno::EINVAL);
+        return -1;
+    }
+    c_result(raw::open(b"/dev/ptmx\0", flags as u64 & !(O_NOCTTY as u64))) as c_int
+}
+
+// SaeOS assigns the calling user's credentials and mode 0600 at allocation.
+// TIOCGPTN also works on slaves for ttyname, so validate the master separately.
+fn check_master(fd: c_int) -> crate::errno::Result<()> {
+    let mut locked = 0i32;
+    crate::errno::check(raw::ioctl(
+        fd as u32,
+        0x8004_5439,
+        (&mut locked as *mut i32) as u64,
+    ))?;
+    Ok(())
+}
+
+#[c_api(header = "stdlib.h")]
+pub extern "C" fn grantpt(fd: c_int) -> c_int {
+    if let Err(error) = check_master(fd) {
+        set_errno(error);
+        return -1;
+    }
+    0
+}
+
+#[c_api(header = "stdlib.h")]
+pub extern "C" fn unlockpt(fd: c_int) -> c_int {
+    if let Err(error) = crate::tty::unlock_pty_slave(fd as u32) {
+        set_errno(error);
+        return -1;
+    }
+    0
+}
+
+#[c_api(header = "stdlib.h")]
+pub unsafe extern "C" fn ptsname_r(fd: c_int, buf: *mut c_char, len: usize) -> c_int {
+    let number = match check_master(fd).and_then(|_| crate::tty::pty_number(fd as u32)) {
+        Ok(number) => number,
+        Err(error) => return error.0,
+    };
+    let name = alloc::format!("/dev/pts/{number}\0");
+    if buf.is_null() {
+        return Errno::EINVAL.0;
+    }
+    if len < name.len() {
+        return Errno::ERANGE.0;
+    }
+    unsafe { ptr::copy_nonoverlapping(name.as_ptr().cast(), buf, name.len()) };
+    0
+}
+
+#[thread_local]
+static mut PTY_NAME: [c_char; 32] = [0; 32];
+
+#[c_api(header = "stdlib.h")]
+pub extern "C" fn ptsname(fd: c_int) -> *mut c_char {
+    let buf = ptr::addr_of_mut!(PTY_NAME).cast();
+    let code = unsafe { ptsname_r(fd, buf, 32) };
+    if code != 0 {
+        set_errno(Errno(code));
+        return ptr::null_mut();
+    }
+    buf
+}
+
+#[c_api(header = "unistd.h")]
+pub unsafe extern "C" fn pipe2(fds: *mut c_int, flags: c_int) -> c_int {
+    c_result(unsafe { raw::syscall3(nr::PIPE2, fds as u64, flags as u64, 0) }) as c_int
+}

@@ -645,6 +645,10 @@ impl PtyMaster {
         self.pair.set_window(window)
     }
 
+    pub(crate) fn slave_locked(&self) -> bool {
+        self.pair.state.lock().locked
+    }
+
     pub(crate) fn lock_slave(&self, locked: bool) {
         self.pair.state.lock().locked = locked;
     }

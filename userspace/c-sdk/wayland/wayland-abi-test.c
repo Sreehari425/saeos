@@ -1,6 +1,9 @@
-/* End-to-end QEMU test for Layer 1 & Layer 2 Wayland kernel/libc primitives (SAEOS_1.11). */
+/* End-to-end QEMU checks for the Wayland and desktop ABI through SAEOS_1.12. */
 #define _GNU_SOURCE
 #include <assert.h>
+#include <locale.h>
+#include <langinfo.h>
+#include <uchar.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -11,6 +14,8 @@
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/file.h>
+#include <sys/ioctl.h>
+#include <pthread.h>
 #include <sys/mman.h>
 #include <sys/signalfd.h>
 #include <sys/socket.h>
@@ -49,6 +54,16 @@ static void test_socketpair_peercred_and_28fds(void) {
     assert(cred.pid == getpid());
     assert(cred.uid == geteuid());
     assert(cred.gid == getegid());
+
+    int queued = 0;
+    char buffer[4];
+    assert(send(sv[0], "ab", 2, 0) == 2 && send(sv[0], "cd", 2, 0) == 2);
+    assert(ioctl(sv[1], FIONREAD, &queued) == 0 && queued == 4);
+    assert(recv(sv[1], buffer, 1, 0) == 1 && buffer[0] == 'a');
+    assert(ioctl(sv[1], FIONREAD, &queued) == 0 && queued == 3);
+    assert(recv(sv[1], buffer + 1, 1, 0) == 1);
+    assert(recv(sv[1], buffer + 2, 2, 0) == 2 && !memcmp(buffer, "abcd", 4));
+    assert(ioctl(sv[1], FIONREAD, &queued) == 0 && queued == 0);
 
     /* Batch 28 fds over SCM_RIGHTS (libwayland MAX_FDS_OUT = 28). */
     enum { NFDS = 28 };
@@ -216,6 +231,49 @@ int main(void) {
             return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 0 : 1;
         }
     }
+    assert(setlocale(LC_CTYPE, "C.UTF-8") != NULL);
+    assert(!strcmp(nl_langinfo(CODESET), "UTF-8") && MB_CUR_MAX == 4);
+    mbstate_t state = {0};
+    char32_t ch;
+    assert(mbrtoc32(&ch, "\xe2", 1, &state) == (size_t)-2);
+    assert(mbrtoc32(&ch, "\x82\xac", 2, &state) == 2 && ch == 0x20ac);
+    char encoded[4];
+    assert(c32rtomb(encoded, ch, &state) == 3 && !memcmp(encoded, "\xe2\x82\xac", 3));
+    assert(mbrtoc32(&ch, "\xed\xa0\x80", 3, &state) == (size_t)-1 && errno == EILSEQ);
+    assert(mbrtoc32(&ch, "\xf4\x90", 2, &state) == (size_t)-1 && errno == EILSEQ);
+    assert(wcwidth(0x0301) == 0 && wcwidth(0x4e00) == 2);
+    assert(setlocale(LC_CTYPE, "C") && MB_CUR_MAX == 1);
+    int master = posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC);
+    assert(master >= 0 && grantpt(master) == 0);
+    char name[32];
+    assert(ptsname_r(master, name, 2) == ERANGE);
+    assert(ptsname_r(master, name, sizeof(name)) == 0);
+    assert(!strncmp(name, "/dev/pts/", 9) && !strcmp(ptsname(master), name));
+    assert(open(name, O_RDWR) < 0);
+    assert(unlockpt(master) == 0);
+    int slave = open(name, O_RDWR);
+    assert(slave >= 0 && grantpt(slave) == -1);
+    assert(ptsname(slave) == NULL);
+    close(slave);
+    close(master);
+    assert(grantpt(master) < 0 && errno == EBADF);
+    pthread_rwlock_t rw;
+    assert(pthread_rwlock_init(&rw, NULL) == 0);
+    assert(pthread_rwlock_tryrdlock(&rw) == 0);
+    assert(pthread_rwlock_trywrlock(&rw) == EBUSY);
+    assert(pthread_rwlock_unlock(&rw) == 0);
+    assert(pthread_rwlock_trywrlock(&rw) == 0);
+    assert(pthread_rwlock_tryrdlock(&rw) == EBUSY);
+    assert(pthread_rwlock_unlock(&rw) == 0);
+    assert(pthread_rwlock_destroy(&rw) == 0);
+    pthread_condattr_t attr;
+    pthread_cond_t cond;
+    assert(pthread_condattr_init(&attr) == 0);
+    assert(pthread_condattr_setclock(&attr, -1) == EINVAL);
+    assert(pthread_condattr_setclock(&attr, CLOCK_MONOTONIC) == 0);
+    assert(pthread_cond_init(&cond, &attr) == 0);
+    assert(pthread_condattr_destroy(&attr) == 0);
+    assert(pthread_cond_destroy(&cond) == 0);
     test_memfd_and_shm();
     test_socketpair_peercred_and_28fds();
     test_epoll_timerfd_eventfd_signalfd();

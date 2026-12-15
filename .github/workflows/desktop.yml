@@ -1,0 +1,30 @@
+name: SaeOS desktop
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install host generators and QEMU
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang llvm lld nasm ninja-build libwayland-bin \
+            libglib2.0-dev gperf ncurses-bin qemu-system-x86 ovmf python3-venv
+          python3 -m venv "$RUNNER_TEMP/build-tools"
+          "$RUNNER_TEMP/build-tools/bin/pip" install meson==1.8.4
+          echo "$RUNNER_TEMP/build-tools/bin" >> "$GITHUB_PATH"
+      - name: Test both firmware paths without supplementary groups
+        run: |
+          export OVMF_PATH="$RUNNER_TEMP/OVMF.fd"
+          cat /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVMF/OVMF_CODE_4M.fd > "$OVMF_PATH"
+          make wayland-abi-test
+          make desktop-test

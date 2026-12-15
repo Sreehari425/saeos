@@ -755,15 +755,44 @@ pub unsafe extern "C" fn __saeos_assert_fail(
     abort()
 }
 
+use core::sync::atomic::{AtomicBool, Ordering};
+
+static UTF8: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn utf8_locale() -> bool {
+    UTF8.load(Ordering::Relaxed)
+}
+
 #[c_api(header = "locale.h")]
 pub unsafe extern "C" fn setlocale(category: c_int, locale: *const c_char) -> *mut c_char {
-    if (0..=6).contains(&category)
-        && (locale.is_null() || matches!(unsafe { c_bytes(locale) }, b"" | b"C" | b"POSIX"))
-    {
-        c"C".as_ptr().cast_mut()
-    } else {
-        ptr::null_mut()
+    if !(0..=6).contains(&category) {
+        return ptr::null_mut();
     }
+    let ctype = category == 0 || category == 6;
+    let mut utf8 = ctype && utf8_locale();
+    if !locale.is_null() {
+        let mut name = unsafe { c_bytes(locale) };
+        if name.is_empty() {
+            for key in [c"LC_ALL", c"LC_CTYPE", c"LANG"] {
+                let value = unsafe { crate::c::getenv(key.as_ptr()) };
+                if !value.is_null() {
+                    name = unsafe { c_bytes(value) };
+                    if !name.is_empty() {
+                        break;
+                    }
+                }
+            }
+        }
+        utf8 = match name {
+            b"" | b"C" | b"POSIX" => false,
+            b"C.UTF-8" | b"C.utf8" => true,
+            _ => return ptr::null_mut(),
+        };
+        if ctype {
+            UTF8.store(utf8, Ordering::Relaxed);
+        }
+    }
+    (if utf8 { c"C.UTF-8" } else { c"C" }).as_ptr().cast_mut()
 }
 
 #[c_api(header = "string.h")]
@@ -1079,7 +1108,9 @@ pub extern "C" fn lldiv(a: c_longlong, b: c_longlong) -> LldivResult {
 }
 
 #[c_api(header = "stdlib.h")]
-pub const MB_CUR_MAX: usize = 1;
+pub extern "C" fn __saeos_mb_cur_max() -> usize {
+    if utf8_locale() { 4 } else { 1 }
+}
 
 #[c_api(header = "string.h")]
 pub unsafe extern "C" fn strxfrm(output: *mut c_char, input: *const c_char, count: usize) -> usize {

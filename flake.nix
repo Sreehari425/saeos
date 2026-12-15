@@ -307,6 +307,10 @@
               lld
               gnumake
               gnupatch
+              cmake
+              glib.dev
+              gperf
+              ncurses
               meson
               ninja
               pkg-config

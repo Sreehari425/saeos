@@ -1,0 +1,30 @@
+--- a/gobject/meson.build
++++ b/gobject/meson.build
+@@ -38,6 +38,7 @@
+ install_headers(gobject_install_headers, install_dir : gobject_includedir)
+ 
+ gobject_sources += files(
++  'glistmodel.c',
+   'gatomicarray.c',
+   'gbinding.c',
+   'gbindinggroup.c',
+--- a/meson.build
++++ b/meson.build
+@@ -2690,9 +2690,6 @@
+ subdir('gobject')
+ subdir('gthread')
+ subdir('gmodule')
+-subdir('gio')
+-subdir('girepository')
+-subdir('fuzzing')
+ if get_option('tests')
+   subdir('tests')
+ endif
+@@ -2735,7 +2732,6 @@
+ rst2html5 = find_program('rst2html5', 'rst2html5.py', required: get_option('documentation'))
+ 
+ gnome = import('gnome')
+-subdir('docs/reference')
+ 
+ summary({
+   'host cpu' : host_machine.cpu_family(),

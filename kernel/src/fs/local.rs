@@ -276,6 +276,13 @@ impl Socket {
         }
     }
 
+    pub fn in_queue_bytes(&self) -> FsResult<i32> {
+        let connection = self.connection()?;
+        let queue = connection.incoming.lock();
+        let bytes: usize = queue.chunks.iter().map(|c| c.bytes.len() - c.offset).sum();
+        Ok(bytes.min(i32::MAX as usize) as i32)
+    }
+
     pub fn send(
         &self,
         mut bytes: Vec<u8>,

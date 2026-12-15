@@ -258,28 +258,87 @@ pub extern "C" fn wctob(ch: wint_t) -> c_int {
     if ch <= 127 { ch as c_int } else { -1 }
 }
 
+#[thread_local]
+static mut MULTIBYTE: MbState = MbState {
+    accumulator: 0,
+    remaining: 0,
+};
+
 #[c_api(header = "wchar.h")]
 pub unsafe extern "C" fn mbrtowc(
     output: *mut wchar_t,
     input: *const c_char,
     count: usize,
-    _state: *mut MbState,
+    state: *mut MbState,
 ) -> usize {
-    if input.is_null() {
-        return 0;
-    }
-    if count == 0 {
-        return usize::MAX - 1;
-    }
-    let byte = unsafe { input.read() } as u8;
-    if !byte.is_ascii() {
+    let state = unsafe {
+        &mut *if state.is_null() {
+            ptr::addr_of_mut!(MULTIBYTE)
+        } else {
+            state
+        }
+    };
+    let invalid = |state: &mut MbState| {
+        state.remaining = 0;
+        state.accumulator = 0;
         set_errno(Errno::EILSEQ);
-        return usize::MAX;
+        usize::MAX
+    };
+    if input.is_null() {
+        return if state.remaining == 0 {
+            0
+        } else {
+            invalid(state)
+        };
     }
-    if !output.is_null() {
-        unsafe { output.write(i32::from(byte)) };
+    for i in 0..count {
+        let byte = unsafe { input.add(i).read() } as u8;
+        if state.remaining == 0 {
+            state.accumulator = u32::from(byte);
+            if !byte.is_ascii() {
+                if !crate::c_std::utf8_locale() {
+                    return invalid(state);
+                }
+                state.remaining = match byte {
+                    0xc2..=0xdf => 1,
+                    0xe0..=0xef => 2,
+                    0xf0..=0xf4 => 3,
+                    _ => return invalid(state),
+                };
+                continue;
+            }
+        } else {
+            // Reject impossible prefixes immediately, even when the caller
+            // supplied only the first two bytes of a longer sequence.
+            let valid = match state.accumulator {
+                0xe0 => 0xa0..=0xbf,
+                0xed => 0x80..=0x9f,
+                0xf0 => 0x90..=0xbf,
+                0xf4 => 0x80..=0x8f,
+                _ => 0x80..=0xbf,
+            };
+            if !valid.contains(&byte) {
+                return invalid(state);
+            }
+            state.accumulator = state.accumulator << 8 | u32::from(byte);
+            state.remaining -= 1;
+            if state.remaining != 0 {
+                continue;
+            }
+        }
+        let bytes = state.accumulator.to_be_bytes();
+        let start = (state.accumulator.leading_zeros() / 8).min(3) as usize;
+        let Ok(text) = core::str::from_utf8(&bytes[start..]) else {
+            return invalid(state);
+        };
+        let ch = text.chars().next().unwrap();
+        state.accumulator = 0;
+        if !output.is_null() {
+            unsafe { output.write(ch as i32) };
+        }
+        return if ch == '\0' { 0 } else { i + 1 };
     }
-    usize::from(byte != 0)
+    usize::MAX - 1
 }
 
 #[c_api(header = "wchar.h")]
@@ -289,11 +348,12 @@ pub unsafe extern "C" fn mbrlen(input: *const c_char, count: usize, state: *mut 
 
 #[c_api(header = "stdlib.h")]
 pub unsafe extern "C" fn mbtowc(output: *mut wchar_t, input: *const c_char, count: usize) -> c_int {
-    match unsafe { mbrtowc(output, input, count, ptr::null_mut()) } {
-        0 => 0,
-        1 => 1,
-        _ => -1,
-    }
+    let mut state = MbState {
+        accumulator: 0,
+        remaining: 0,
+    };
+    let n = unsafe { mbrtowc(output, input, count, &mut state) };
+    c_int::try_from(n).unwrap_or(-1)
 }
 
 #[c_api(header = "wchar.h")]
@@ -301,53 +361,63 @@ pub unsafe extern "C" fn wcrtomb(output: *mut c_char, ch: wchar_t, _state: *mut 
     if output.is_null() {
         return 1;
     }
-    if !(0..=127).contains(&ch) {
+    let Some(ch) =
+        char::from_u32(ch as u32).filter(|ch| ch.is_ascii() || crate::c_std::utf8_locale())
+    else {
         set_errno(Errno::EILSEQ);
         return usize::MAX;
-    }
-    unsafe { output.write(ch as c_char) };
-    1
+    };
+    let mut buf = [0; 4];
+    let text = ch.encode_utf8(&mut buf);
+    unsafe { ptr::copy_nonoverlapping(text.as_ptr().cast(), output, text.len()) };
+    text.len()
 }
 
-unsafe fn convert<S, D>(
-    output: *mut D,
-    input: *mut *const S,
-    available: usize,
-    capacity: usize,
-    convert: impl Fn(S) -> Option<(D, bool)>,
-) -> usize
-where
-    S: Copy,
-{
-    let start = unsafe { input.read() };
-    let limit = if output.is_null() {
-        available
-    } else {
-        available.min(capacity)
-    };
-    for i in 0..limit {
-        let source = unsafe { start.add(i) };
-        let Some((ch, done)) = convert(unsafe { source.read() }) else {
-            set_errno(Errno::EILSEQ);
-            if !output.is_null() {
-                unsafe { input.write(source) };
-            }
-            return usize::MAX;
+#[c_api(header = "uchar.h")]
+pub unsafe extern "C" fn mbrtoc32(
+    output: *mut u32,
+    input: *const c_char,
+    count: usize,
+    state: *mut MbState,
+) -> usize {
+    unsafe { mbrtowc(output.cast(), input, count, state) }
+}
+
+#[c_api(header = "uchar.h")]
+pub unsafe extern "C" fn c32rtomb(output: *mut c_char, ch: u32, state: *mut MbState) -> usize {
+    unsafe { wcrtomb(output, ch as i32, state) }
+}
+
+#[c_api(header = "wchar.h")]
+pub extern "C" fn wcwidth(ch: wchar_t) -> c_int {
+    use unicode_width::UnicodeWidthChar;
+    if ch == 0 {
+        return 0;
+    }
+    char::from_u32(ch as u32)
+        .filter(|ch| ch.is_ascii() || crate::c_std::utf8_locale())
+        .and_then(|ch| ch.width())
+        .map_or(-1, |n| n as i32)
+}
+
+#[c_api(header = "wchar.h")]
+pub unsafe extern "C" fn wcswidth(text: *const wchar_t, count: usize) -> c_int {
+    let mut width = 0i32;
+    for i in 0..count {
+        let ch = unsafe { text.add(i).read() };
+        if ch == 0 {
+            break;
+        }
+        let n = wcwidth(ch);
+        if n < 0 {
+            return -1;
+        }
+        let Some(next) = width.checked_add(n) else {
+            return -1;
         };
-        if !output.is_null() {
-            unsafe { output.add(i).write(ch) };
-            if done {
-                unsafe { input.write(ptr::null()) };
-            }
-        }
-        if done {
-            return i;
-        }
+        width = next;
     }
-    if !output.is_null() {
-        unsafe { input.write(start.add(limit)) };
-    }
-    limit
+    width
 }
 
 #[c_api(header = "wchar.h")]
@@ -356,15 +426,36 @@ pub unsafe extern "C" fn mbsnrtowcs(
     input: *mut *const c_char,
     available: usize,
     capacity: usize,
-    _state: *mut MbState,
+    state: *mut MbState,
 ) -> usize {
-    unsafe {
-        convert(output, input, available, capacity, |byte| {
-            (byte as u8)
-                .is_ascii()
-                .then_some((i32::from(byte), byte == 0))
-        })
+    let mut pos = unsafe { input.read() };
+    let mut n = 0;
+    let mut remaining = available;
+    while remaining > 0 && (output.is_null() || n < capacity) {
+        let dest = if output.is_null() {
+            ptr::null_mut()
+        } else {
+            unsafe { output.add(n) }
+        };
+        let bytes = unsafe { mbrtowc(dest, pos, remaining, state) };
+        if bytes == usize::MAX {
+            return usize::MAX;
+        }
+        pos = if bytes == 0 {
+            ptr::null()
+        } else {
+            unsafe { pos.add(bytes.min(remaining)) }
+        };
+        if !output.is_null() {
+            unsafe { input.write(pos) };
+        }
+        if bytes == 0 || bytes == usize::MAX - 1 {
+            break;
+        }
+        remaining -= bytes;
+        n += 1;
     }
+    n
 }
 
 #[c_api(header = "wchar.h")]
@@ -383,13 +474,39 @@ pub unsafe extern "C" fn wcsnrtombs(
     input: *mut *const wchar_t,
     available: usize,
     capacity: usize,
-    _state: *mut MbState,
+    state: *mut MbState,
 ) -> usize {
-    unsafe {
-        convert(output, input, available, capacity, |ch| {
-            (0..=127).contains(&ch).then_some((ch as c_char, ch == 0))
-        })
+    let start = unsafe { input.read() };
+    let mut n = 0;
+    for i in 0..available {
+        if !output.is_null() && n == capacity {
+            break;
+        }
+        let ch = unsafe { start.add(i).read() };
+        let mut buf = [0; 4];
+        let bytes = unsafe { wcrtomb(buf.as_mut_ptr(), ch, state) };
+        if bytes == usize::MAX {
+            return usize::MAX;
+        }
+        if !output.is_null() {
+            if bytes > capacity - n {
+                break;
+            }
+            unsafe {
+                ptr::copy_nonoverlapping(buf.as_ptr(), output.add(n), bytes);
+                input.write(if ch == 0 {
+                    ptr::null()
+                } else {
+                    start.add(i + 1)
+                });
+            }
+        }
+        if ch == 0 {
+            break;
+        }
+        n += bytes;
     }
+    n
 }
 
 #[c_api(header = "wchar.h")]
@@ -447,4 +564,78 @@ pub unsafe extern "C" fn fputwc(ch: wchar_t, stream: *mut crate::c_stdio::File) 
 #[c_api(header = "wchar.h")]
 pub unsafe extern "C" fn putwc(ch: wchar_t, stream: *mut crate::c_stdio::File) -> wint_t {
     unsafe { fputwc(ch, stream) }
+}
+
+#[c_api(header = "wchar.h")]
+pub unsafe extern "C" fn wcscmp(a: *const wchar_t, b: *const wchar_t) -> c_int {
+    unsafe { string(a).cmp(string(b)) as c_int }
+}
+
+#[c_api(header = "wchar.h")]
+pub unsafe extern "C" fn wcscpy(dst: *mut wchar_t, src: *const wchar_t) -> *mut wchar_t {
+    unsafe { wmemcpy(dst, src, wcslen(src) + 1) }
+}
+
+#[c_api(header = "wchar.h")]
+pub unsafe extern "C" fn wcsncpy(
+    dst: *mut wchar_t,
+    src: *const wchar_t,
+    count: usize,
+) -> *mut wchar_t {
+    for i in 0..count {
+        let ch = unsafe { src.add(i).read() };
+        unsafe { dst.add(i).write(ch) };
+        if ch == 0 {
+            unsafe { ptr::write_bytes(dst.add(i + 1), 0, count - i - 1) };
+            break;
+        }
+    }
+    dst
+}
+
+#[c_api(header = "wchar.h")]
+pub unsafe extern "C" fn wcsncat(
+    dst: *mut wchar_t,
+    src: *const wchar_t,
+    count: usize,
+) -> *mut wchar_t {
+    let end = unsafe { dst.add(wcslen(dst)) };
+    let mut i = 0;
+    while i < count {
+        let ch = unsafe { src.add(i).read() };
+        if ch == 0 {
+            break;
+        }
+        unsafe { end.add(i).write(ch) };
+        i += 1;
+    }
+    unsafe { end.add(i).write(0) };
+    dst
+}
+
+#[c_api(header = "wchar.h")]
+pub unsafe extern "C" fn wcsdup(src: *const wchar_t) -> *mut wchar_t {
+    let bytes = (unsafe { wcslen(src) } + 1) * size_of::<wchar_t>();
+    let dst = crate::c::malloc(bytes).cast::<wchar_t>();
+    if !dst.is_null() {
+        unsafe { wcscpy(dst, src) };
+    }
+    dst
+}
+
+#[c_api(header = "wchar.h")]
+pub unsafe extern "C" fn wcsncasecmp(a: *const wchar_t, b: *const wchar_t, count: usize) -> c_int {
+    for i in 0..count {
+        let x = towlower(unsafe { a.add(i).read() } as u32);
+        let y = towlower(unsafe { b.add(i).read() } as u32);
+        if x != y || x == 0 {
+            return x.cmp(&y) as c_int;
+        }
+    }
+    0
+}
+
+#[c_api(header = "wchar.h")]
+pub unsafe extern "C" fn wcscasecmp(a: *const wchar_t, b: *const wchar_t) -> c_int {
+    unsafe { wcsncasecmp(a, b, usize::MAX) }
 }

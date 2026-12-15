@@ -375,6 +375,7 @@ dependencies = [
  "libm",
  "saeos-c-api-macros",
  "saeos-elf",
+ "unicode-width 0.2.0",
 ]
 
 [[package]]

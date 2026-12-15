@@ -224,6 +224,7 @@ pub const FIONREAD: u64 = 0x541b;
 pub const TIOCNOTTY: u64 = 0x5422;
 pub const TIOCGSID: u64 = 0x5429;
 pub const WINSIZE_SIZE: usize = 8;
+pub const TIOCGPTLCK: u64 = 0x8004_5439;
 pub const TIOCGPTN: u64 = 0x8004_5430;
 pub const TIOCSPTLCK: u64 = 0x4004_5431;
 pub const VT_GETSTATE: u64 = 0x5603;

@@ -128,6 +128,16 @@ void saeos_input_handle_pointer(struct wlr_saeos_backend *backend, uint64_t ts_n
 }
 
 void saeos_input_reset(struct wlr_saeos_backend *backend, uint64_t ts_ns) {
+    struct wlr_keyboard *kb = &backend->keyboard;
+    while (kb->num_keycodes > 0) {
+        struct wlr_keyboard_key_event release = {
+            .time_msec = (uint32_t)(ts_ns / 1000000ULL),
+            .keycode = kb->keycodes[kb->num_keycodes - 1],
+            .update_state = true,
+            .state = WL_KEYBOARD_KEY_STATE_RELEASED,
+        };
+        wlr_keyboard_notify_key(kb, &release);
+    }
     if (backend->prev_buttons != 0) {
         saeos_input_handle_pointer(backend, ts_ns, 0, 0, 0);
     }

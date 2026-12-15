@@ -2,7 +2,7 @@
 
 use crate::accounts::Account;
 use crate::errno::{Errno, Result, check};
-use crate::{env, process, raw, tty};
+use crate::{env, fs, process, raw, tty};
 use alloc::{format, string::String};
 
 /// Use one open terminal for standard input, output, and error.
@@ -78,24 +78,60 @@ pub fn exec_prepared_shell(account: &Account, groups: &[u32], term: &str) -> Res
     launch(account, groups, term, None)
 }
 
+// The desktop image supplies root-owned parents. Only login creates the
+// per-user directory, which may already serve a different VT of this user.
+fn desktop_runtime(account: &Account) -> Result<Option<String>> {
+    match fs::metadata("/etc/saeos/desktop") {
+        Err(Errno::ENOENT) => return Ok(None),
+        Err(error) => return Err(error),
+        Ok(_) => {}
+    }
+    for parent in ["/run", "/run/user"] {
+        let meta = fs::metadata(parent)?;
+        if meta.file_type != fs::FileType::Directory || meta.uid != 0 || meta.mode & 0o022 != 0 {
+            return Err(Errno::EACCES);
+        }
+    }
+    let path = format!("/run/user/{}", account.uid);
+    match check(raw::mkdir(&crate::io::c_path(&path)?, 0o700)) {
+        Ok(_) => fs::chown(&path, Some(account.uid), Some(account.gid))?,
+        Err(Errno::EEXIST) => {}
+        Err(error) => return Err(error),
+    }
+    let meta = fs::metadata(&path)?;
+    if meta.file_type != fs::FileType::Directory || meta.uid != account.uid || meta.mode != 0o700 {
+        return Err(Errno::EACCES);
+    }
+    Ok(Some(path))
+}
+
 fn launch(account: &Account, groups: &[u32], term: &str, status_fd: Option<u32>) -> Result<()> {
     check_prepared_terminal()?;
     process::ignore_sigint(false)?;
     close_extra(status_fd)?;
+    let runtime = desktop_runtime(account)?;
     process::set_groups(groups)?;
     process::set_gid(account.gid)?;
     process::set_uid(account.uid)?;
     process::set_current_dir(&account.home)?;
 
-    let environment = [
+    let mut search_path = format!("PATH={}", env::var("PATH").unwrap_or("/bin:/sbin"));
+    if runtime.is_some() {
+        search_path.push_str(":/usr/bin");
+    }
+    let mut environment = alloc::vec![
         format!("HOME={}", account.home),
         format!("USER={}", account.name),
         format!("LOGNAME={}", account.name),
         format!("SHELL={}", account.shell),
-        format!("PATH={}", env::var("PATH").unwrap_or("/bin:/sbin")),
+        search_path,
         format!("TERM={term}"),
     ];
-    let environment = environment.each_ref().map(String::as_str);
+    if let Some(path) = runtime {
+        environment.push(format!("XDG_RUNTIME_DIR={path}"));
+        environment.push(String::from("LANG=C.UTF-8"));
+    }
+    let environment: alloc::vec::Vec<_> = environment.iter().map(String::as_str).collect();
     let shell_name = account.shell.rsplit('/').next().unwrap_or("sh");
     let login_name = format!("-{shell_name}");
     Err(process::exec(&account.shell, &[&login_name], &environment))

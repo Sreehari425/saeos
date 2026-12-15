@@ -88,6 +88,7 @@ struct CMutex {
 }
 #[derive(Default)]
 struct CCond {
+    monotonic: bool,
     seq: AtomicUsize,
 }
 #[derive(Default)]
@@ -209,13 +210,53 @@ pub unsafe extern "C" fn pthread_mutex_destroy(p: *mut pthread_mutex_t) -> c_int
     unsafe { destroy::<CMutex>(p) }
 }
 #[c_api(header = "pthread.h")]
-pub unsafe extern "C" fn pthread_cond_init(p: *mut pthread_cond_t, a: *const c_void) -> c_int {
-    if !a.is_null() {
-        return 95;
-    }
-    unsafe { p.write(0) };
+pub type pthread_condattr_t = c_int;
+
+#[c_api(header = "pthread.h")]
+pub unsafe extern "C" fn pthread_condattr_init(attr: *mut pthread_condattr_t) -> c_int {
+    unsafe { attr.write(0) };
     0
 }
+
+#[c_api(header = "pthread.h")]
+pub unsafe extern "C" fn pthread_condattr_setclock(
+    attr: *mut pthread_condattr_t,
+    clock: c_int,
+) -> c_int {
+    if !matches!(clock, 0 | 1) {
+        return 22;
+    }
+    unsafe { attr.write(clock) };
+    0
+}
+
+#[c_api(header = "pthread.h")]
+pub unsafe extern "C" fn pthread_condattr_destroy(attr: *mut pthread_condattr_t) -> c_int {
+    unsafe { attr.write(-1) };
+    0
+}
+
+#[c_api(header = "pthread.h")]
+pub unsafe extern "C" fn pthread_cond_init(
+    p: *mut pthread_cond_t,
+    a: *const pthread_condattr_t,
+) -> c_int {
+    let clock = if a.is_null() { 0 } else { unsafe { a.read() } };
+    let handle = match clock {
+        0 => 0,
+        1 => match Box::try_new(CCond {
+            monotonic: true,
+            seq: AtomicUsize::new(0),
+        }) {
+            Ok(cond) => Box::into_raw(cond) as usize,
+            Err(_) => return 12,
+        },
+        _ => return 22,
+    };
+    unsafe { p.write(handle) };
+    0
+}
+
 #[c_api(header = "pthread.h")]
 pub unsafe extern "C" fn pthread_cond_destroy(p: *mut pthread_cond_t) -> c_int {
     unsafe { destroy::<CCond>(p) }
@@ -547,11 +588,15 @@ pub unsafe extern "C" fn pthread_cond_timedwait(
     let target = (d.tv_sec as u64)
         .saturating_mul(1_000_000_000)
         .saturating_add(d.tv_nsec as u64);
-    let now = match crate::time::realtime() {
-        Ok(n) => n,
-        Err(e) => return e.0,
-    };
     let c = get!(CCond, p);
+    let now = if c.monotonic {
+        crate::time::now()
+    } else {
+        match crate::time::realtime() {
+            Ok(n) => n,
+            Err(e) => return e.0,
+        }
+    };
     let seq = c.seq.load(Ordering::Acquire);
     let e = unsafe { pthread_mutex_unlock(m) };
     if e != 0 {
@@ -625,4 +670,30 @@ impl Drop for EntryPin {
             (crate::dynamic::api().pin)(self.0, false)
         }
     }
+}
+
+#[c_api(header = "pthread.h")]
+pub unsafe extern "C" fn pthread_rwlock_tryrdlock(p: *mut pthread_rwlock_t) -> c_int {
+    let r = get!(CRw, p);
+    let Some(mut state) = r.state.try_lock() else {
+        return 16;
+    };
+    if state.writer {
+        return 16;
+    }
+    state.readers += 1;
+    0
+}
+
+#[c_api(header = "pthread.h")]
+pub unsafe extern "C" fn pthread_rwlock_trywrlock(p: *mut pthread_rwlock_t) -> c_int {
+    let r = get!(CRw, p);
+    let Some(mut state) = r.state.try_lock() else {
+        return 16;
+    };
+    if state.writer || state.readers != 0 {
+        return 16;
+    }
+    state.writer = true;
+    0
 }

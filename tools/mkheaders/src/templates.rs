@@ -283,7 +283,7 @@ static inline int dladdr(const void *addr, Dl_info *info) { (void)addr; (void)in
         "sys/resource.h" => HeaderTemplate {
             guard: Some("_SAEOS_SYS_RESOURCE_H"),
             includes: &["<sys/time.h>"],
-            pre_decls: "typedef unsigned long rlim_t;\nstruct rlimit { rlim_t rlim_cur; rlim_t rlim_max; };\n#define RLIM_INFINITY (~0UL)\n#define RLIMIT_DATA 2\n#define RLIMIT_STACK 3\n#define RLIMIT_RSS 5\n#define RLIMIT_NOFILE 7\n#define RLIMIT_AS 9\n#define RUSAGE_SELF 0\n#define RUSAGE_CHILDREN (-1)",
+            pre_decls: "typedef unsigned long rlim_t;\nstruct rlimit { rlim_t rlim_cur; rlim_t rlim_max; };\n#define RLIMIT_CORE 4\n#define RLIM_INFINITY (~0UL)\n#define RLIMIT_DATA 2\n#define RLIMIT_STACK 3\n#define RLIMIT_RSS 5\n#define RLIMIT_NOFILE 7\n#define RLIMIT_AS 9\n#define RUSAGE_SELF 0\n#define RUSAGE_CHILDREN (-1)",
             mid_macros: "",
             post_macros: "",
         },
@@ -298,6 +298,13 @@ static inline int dladdr(const void *addr, Dl_info *info) { (void)addr; (void)in
             guard: Some("_SAEOS_FENV_H"),
             includes: &[],
             pre_decls: "",
+            mid_macros: "",
+            post_macros: "",
+        },
+        "uchar.h" => HeaderTemplate {
+            guard: Some("_SAEOS_UCHAR_H"),
+            includes: &["<wchar.h>"],
+            pre_decls: "#ifndef __cplusplus\ntypedef uint32_t char32_t;\n#endif",
             mid_macros: "",
             post_macros: "",
         },
@@ -592,7 +599,7 @@ struct saeos_seat_event {\n\
             includes: &[],
             pre_decls: "",
             mid_macros: "\
-#define HUGE_VAL (__builtin_huge_val())\n\
+#define M_PI 3.14159265358979323846\n#define M_LN2 0.69314718055994530942\n#define M_SQRT2 1.41421356237309504880\n#define HUGE_VAL (__builtin_huge_val())\n\
 #define HUGE_VALF (__builtin_huge_valf())\n\
 #define INFINITY (__builtin_inff())\n\
 #define NAN (__builtin_nanf(\"\"))\n\
@@ -641,7 +648,7 @@ struct ucred {\n\
 #define PF_UNIX AF_UNIX\n\
 #define PF_LOCAL AF_UNIX\n\
 #define SO_PEERCRED 17\n\
-#define SO_ACCEPTCONN 30\n\
+#define SO_DOMAIN 39\n#define SO_ACCEPTCONN 30\n\
 #define SCM_RIGHTS 1\n\
 #define MSG_CTRUNC 8\n\
 #define MSG_CMSG_CLOEXEC 0x40000000\n\
@@ -703,6 +710,7 @@ struct winsize { unsigned short ws_row; unsigned short ws_col; unsigned short ws
 #define TIOCINQ FIONREAD
 #define TIOCNOTTY 0x5422
 #define TIOCGSID 0x5429
+#define TIOCGPTLCK 0x80045439U
 #define TIOCGPTN 0x80045430U
 #define TIOCSPTLCK 0x40045431U
 #define VT_GETSTATE 0x5603
@@ -779,7 +787,7 @@ struct ar_hdr {
             guard: Some("_SAEOS_ERRNO_H"),
             includes: &[],
             pre_decls: "",
-            mid_macros: "#define ETIME 62\n#define EPROTO 71",
+            mid_macros: "#define EDOM 33\n#define EFBIG 27\n#define EWOULDBLOCK EAGAIN\n#define ETIME 62\n#define EPROTO 71",
             post_macros: "#define errno (*__errno_location())",
         },
         "fcntl.h" => HeaderTemplate {
@@ -931,7 +939,7 @@ struct ar_hdr {
             guard: Some("_SAEOS_STDLIB_H"),
             includes: &["<stddef.h>"],
             pre_decls: "",
-            mid_macros: "long double strtold(const char *, char **);",
+            mid_macros: "#define MB_CUR_MAX (__saeos_mb_cur_max())\nlong double strtold(const char *, char **);",
             post_macros: "",
         },
         "string.h" => HeaderTemplate {
@@ -1006,7 +1014,7 @@ int memcmp(const void *, const void *, size_t);",
             includes: &["<time.h>"],
             pre_decls: "",
             mid_macros: "",
-            post_macros: "#include <sys/select.h>",
+            post_macros: "#include <sys/select.h>\n#define timersub(a,b,r) do { (r)->tv_sec=(a)->tv_sec-(b)->tv_sec; (r)->tv_usec=(a)->tv_usec-(b)->tv_usec; if ((r)->tv_usec<0) { (r)->tv_usec+=1000000; --(r)->tv_sec; } } while (0)\n#define timercmp(a,b,op) ((a)->tv_sec == (b)->tv_sec ? (a)->tv_usec op (b)->tv_usec : (a)->tv_sec op (b)->tv_sec)",
         },
         "sys/types.h" => HeaderTemplate {
             guard: Some("_SAEOS_SYS_TYPES_H"),

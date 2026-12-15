@@ -229,7 +229,7 @@ static bool output_commit(struct wlr_output *wlr_output, const struct wlr_output
 
     /* If wlroots reports an explicit empty damage region (nothing changed) and
      * we already have an active scanout buffer, skip re-uploading. */
-    if ((state->committed & WLR_OUTPUT_STATE_DAMAGE) &&
+    if (!out->force_redraw && (state->committed & WLR_OUTPUT_STATE_DAMAGE) &&
         !pixman_region32_not_empty(&state->damage) &&
         !(state->committed & WLR_OUTPUT_STATE_MODE) &&
         (out->buffers[0] && (out->buffers[0]->active_scanout || out->buffers[1]->active_scanout))) {
@@ -256,8 +256,11 @@ static bool output_commit(struct wlr_output *wlr_output, const struct wlr_output
     out->next_buf ^= 1;
 
     uint32_t dx = 0, dy = 0, dw = dst->width, dh = dst->height;
+    /* wlroots damage is relative to the previous frame. VirtIO tracks
+     * uploads per resource, so a different handle needs the complete image. */
     bool use_damage = false;
-    if ((state->committed & WLR_OUTPUT_STATE_DAMAGE) &&
+    if (dst->active_scanout && !out->force_redraw &&
+        (state->committed & WLR_OUTPUT_STATE_DAMAGE) &&
         pixman_region32_not_empty(&state->damage)) {
         pixman_box32_t *ext = pixman_region32_extents(&state->damage);
         if (ext->x2 > ext->x1 && ext->y2 > ext->y1) {
@@ -325,6 +328,7 @@ static bool output_commit(struct wlr_output *wlr_output, const struct wlr_output
         }
     }
 
+    out->force_redraw = false;
     dst->in_flight = true;
     struct wlr_output_event_present present = {
         .commit_seq = wlr_output->commit_seq + 1,
@@ -465,6 +469,7 @@ void saeos_outputs_activate(struct wlr_saeos_backend *backend) {
         wlr_log_errno(WLR_ERROR, "SAEOS_GPU_CLAIM(0x%x) failed", mask);
         return;
     }
+    backend->seat_active = true;
     if (backend->async_gpu) {
         struct saeos_gpu_topology topo;
         memset(&topo, 0, sizeof(topo));
@@ -474,6 +479,17 @@ void saeos_outputs_activate(struct wlr_saeos_backend *backend) {
     }
     wl_list_for_each(out, &backend->outputs, link) {
         if (out->wlr_output.enabled) {
+            /* The other VT replaced scanout even if the scene didn't change. */
+            out->force_redraw = true;
+            pixman_region32_t damage;
+            pixman_region32_init_rect(&damage, 0, 0,
+                out->wlr_output.width, out->wlr_output.height);
+            struct wlr_output_event_damage event = {
+                .output = &out->wlr_output,
+                .damage = &damage,
+            };
+            wl_signal_emit_mutable(&out->wlr_output.events.damage, &event);
+            pixman_region32_fini(&damage);
             wlr_output_send_frame(&out->wlr_output);
         }
     }
