@@ -10,25 +10,30 @@ parser.add_argument("base", type=Path)
 parser.add_argument("output", type=Path)
 parser.add_argument("--no-groups", action="store_true")
 parser.add_argument("--sway", action="store_true")
+parser.add_argument("--preserve-accounts", action="store_true")
 args = parser.parse_args()
 stage = args.output.with_suffix(".overlay")
 stage.mkdir(parents=True, exist_ok=True)
 etc = Path("initramfs/etc")
-groups = (etc / "group").read_text()
-if args.no_groups:
-    groups = "".join(line.split(":", 3)[0] + ":!:" + line.split(":")[2] + ":\n"
-                     for line in groups.splitlines())
-shadow = Path("configs/console.shadow").read_text().rstrip()
-files = {
-    "passwd": (etc / "passwd").read_text().rstrip() + "\nguest:!:1001:1001:Guest:/home/guest:/bin/sh\n",
-    "group": groups.rstrip() + "\nguest:!:1001:\n",
-    "shadow": shadow + "\nguest:" + shadow.split(":", 1)[1] + "\n",
-    "saeos/desktop": "1\n",
-}
-if not args.no_groups:
-    files["saeos/ttys"] = (etc / "saeos/ttys").read_text().replace("console-policy", "password")
+if args.preserve_accounts:
+    files = {"saeos/desktop": "1\n"}
+    manifest = []
+else:
+    groups = (etc / "group").read_text()
+    if args.no_groups:
+        groups = "".join(line.split(":", 3)[0] + ":!:" + line.split(":")[2] + ":\n"
+                         for line in groups.splitlines())
+    shadow = Path("configs/console.shadow").read_text().rstrip()
+    files = {
+        "passwd": (etc / "passwd").read_text().rstrip() + "\nguest:!:1001:1001:Guest:/home/guest:/bin/sh\n",
+        "group": groups.rstrip() + "\nguest:!:1001:\n",
+        "shadow": shadow + "\nguest:" + shadow.split(":", 1)[1] + "\n",
+        "saeos/desktop": "1\n",
+    }
+    if not args.no_groups:
+        files["saeos/ttys"] = (etc / "saeos/ttys").read_text().replace("console-policy", "password")
 
-manifest = ["[[directory]]\ntarget='/home/guest'\nmode=0o700\nuid=1001\ngid=1001\n"]
+    manifest = ["[[directory]]\ntarget='/home/guest'\nmode=0o700\nuid=1001\ngid=1001\n"]
 for path, contents in files.items():
     source = Path(path).name
     (stage / source).write_text(contents)

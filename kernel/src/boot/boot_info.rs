@@ -9,6 +9,7 @@ pub enum PixelFormat {
 
 #[derive(Debug, Clone, Copy)]
 pub struct FramebufferInfo {
+    pub firmware_gop: bool,
     pub base_addr: u64,
     pub size: usize,
     pub width: usize,

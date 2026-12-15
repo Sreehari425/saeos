@@ -46,6 +46,16 @@ boot() {
         "$@" "${firmware_args[@]}" -m 1G -serial stdio -no-reboot
 }
 
+if [[ ${SWAY:-} == y ]]; then
+    CMDLINE=loglevel=info "$scripts/make-netboot.sh" "$kernel" "$initramfs" "$root" uefi
+    bootfile=$("$scripts/make-netboot-loader.sh" "$root" 10.0.2.2 "$http_port" uefi)
+    python3 "$scripts/desktop-test.py" "$initramfs" gop-pxe "${GOP_SUITE:-sessions}" qemu-system-x86_64 \
+        "$@" -bios "$OVMF_PATH" -device virtio-rng-pci,disable-legacy=on -smp 2 -vga std -serial stdio -no-reboot \
+        -netdev "user,id=pxe,ipv6=off,tftp=$root,bootfile=$bootfile" \
+        -device virtio-net-pci,id=net0,netdev=pxe,romfile=,bootindex=1
+    exit
+fi
+
 first='init=/bin/hello loglevel=info'
 second='init=/bin/hello-next loglevel=debug'
 CMDLINE=$first "$scripts/make-netboot.sh" "$kernel" "$initramfs" "$root" "$boot_type"

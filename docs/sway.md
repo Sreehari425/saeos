@@ -138,3 +138,76 @@ and the guest memory difference from the first exit remained at 12 KiB on
 both firmware paths. The check flags growth of one 1024×768×4 scanout or
 more. It is a coarse check for resource leaks. A separate child probe tests
 for inherited seat and GPU descriptors.
+
+## Diskless UEFI desktop
+
+Build the normal netboot image with the desktop overlay using
+`make netboot BOOT_TYPE=uefi SWAY=y`. The optional `IS_DEV=y` and
+`GNU_CORE_UTILS=y` flags still select the base archive. Its accounts, groups,
+passwords and console policy are preserved. The shipped base has only one
+ordinary login, `sae`. The two-user regression archive adds `guest` and
+removes supplementary groups. The desktop never starts automatically.
+
+For local testing, `make dev-sway-gop` runs OVMF with standard VGA and no
+VirtIO GPU. Use the development credentials above. Both the console and
+desktop appear on the same screen. For network boot use a trusted, isolated
+test LAN. PXE and HTTP carry the complete image including password hashes.
+
+### Physical PC checklist
+
+1. Use an x86-64 UEFI machine with wired IPv4 PXE, a supported USB or PS/2
+   keyboard and a directly addressable 32-bit RGB or BGR firmware mode.
+   Use a lab machine configured to boot the project's unsigned EFI binary.
+2. On the server with DHCP already available on the LAN, substitute the
+   server interface, IPv4 network address and client MAC below.
+
+   ```sh
+   make netboot-serve BOOT_TYPE=uefi SWAY=y \
+       NETBOOT_IFACE=enp3s0 NETBOOT_NETWORK=192.168.1.0 \
+       NETBOOT_MAC=02:00:00:00:00:01
+   ```
+
+3. Select UEFI IPv4 network boot. Verify that iPXE fetches the archive and
+   kernel. With `CMDLINE=loglevel=info`, look for `Using firmware GOP framebuffer`
+   followed by `GOP software presentation` on serial. Record the dimensions,
+   pixel order, stride and write-combining flag. Bochs fallback does not prove GOP.
+4. Log in on tty1, type `sway`, press Super+Enter twice and run `id`.
+   Disconnect Ethernet after boot and check that the shell still works.
+   Switch with Ctrl+Alt+F2. If the base has a second ordinary account, repeat
+   there. Return with Ctrl+Alt+F1 and exit with Super+Shift+E. Check the prompt.
+5. If text works but graphics fails, check for a native GPU taking precedence,
+   an unsupported firmware pixel format or a shared console override. Keep
+   split consoles enabled. Record the firmware version and serial log for
+   any failure. Physical hardware remains unverified.
+
+### Presentation and validation
+
+At display finalization the kernel prefers native GPUs. Otherwise a validated
+GOP output uses the seat API at its original resolution. Pixman writes private
+BGRX buffers. The presentation worker copies visible rows to the firmware
+framebuffer, swaps channels for RGB and fences writes before completion.
+VT handoff drains submissions, clears the display and restores either the
+new desktop or the console. There is no hardware page flipping or vsync.
+
+Run `make desktop-gop-test` for geometry and pixel tests, desktop IPC,
+terminal job control, crash recovery, VT switching and network boot.
+`make netboot-test BOOT_TYPE=uefi SWAY=y` exercises the normal desktop
+archive and a two-user fixture using the desktop test kernel. Both boot
+through OVMF and iPXE with a loopback HTTP server and no guest disk.
+The test disconnects the virtual NIC before login.
+
+QEMU captures from one two-user network boot show the [login](images/gop-login1.png),
+[tiled terminals](images/gop-tiled-foot.png), [guest VT](images/gop-session2.png)
+and [restored shell](images/gop-restored1.png).
+
+### GOP measurements
+
+`make sway-gop-bench` uses the OVMF-selected mode. These samples used two
+vCPUs, 2 GiB RAM and 1280×800. The normal desktop archive was 71 MiB.
+Startup includes screenshot polling. Workspace time includes QEMU keyboard
+injection and screen capture and does not measure raw copy bandwidth.
+
+| Backend | Sway startup | Idle guest memory increase | Idle QEMU CPU | Mean workspace change |
+|---|---:|---:|---:|---:|
+| KVM | 0.93 s | 19.6 MiB | 6.6% | 116.7 ms |
+| TCG | 13.44 s | 19.6 MiB | 23.8% | 117.9 ms |

@@ -35,7 +35,7 @@ impl ScanoutMode {
 
 pub(super) struct Output {
     modes: Vec<ScanoutMode>,
-    modeset: bool,
+    pub(super) modeset: bool,
     pinned_bytes: Arc<AtomicUsize>,
 }
 
@@ -104,6 +104,9 @@ impl Drop for PixelCharge {
 }
 
 impl ScanoutPixels {
+    pub(super) fn source(&self) -> *const u8 {
+        self.memory.as_ptr()
+    }
     fn new(size: usize, pinned_bytes: &Arc<AtomicUsize>) -> FsResult<Arc<Self>> {
         let charge = size
             .max(PAGE_SIZE as usize)
@@ -315,6 +318,9 @@ impl Session {
 
     pub(super) fn claim(&self, state: &mut DisplayState) {
         self.released.store(false, Ordering::Relaxed);
+        if state.shares_console && self.seat == 0 && state.owner.is_none() {
+            crate::drivers::console::take_screen();
+        }
         state.owner.get_or_insert_with(|| Owner {
             session: self.id,
             seat: self.seat,
@@ -333,6 +339,10 @@ impl Session {
         self.owner(state)?;
         let result = backend.gpu()?.release_scanout(head);
         state.owner = None;
+        if state.shares_console && self.seat == 0 {
+            crate::drivers::console::release_screen_keep_vt();
+            crate::fs::physical_tty::redraw_vt(crate::drivers::seat::active_vt());
+        }
         self.finish_release();
         result
     }

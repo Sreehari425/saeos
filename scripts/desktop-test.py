@@ -48,8 +48,14 @@ class Guest(BaseGuest):
 def capture(vm, name, device):
     path = directory / f"{firmware}-{name}.ppm"
     path.unlink(missing_ok=True)
+    if firmware.startswith("gop"):
+        device = ""
     vm.hmp(f"screendump {path} {device}")
-    return path.read_bytes().split(b"\n", 3)[-1]
+    _, dims, _, pixels = path.read_bytes().split(b"\n", 3)
+    global width, height
+    width, height = map(int, dims.split())
+    assert len(pixels) == width*height*3
+    return pixels
 
 
 def expect_screen(vm, vt, color):
@@ -76,21 +82,24 @@ def screen(vm, name, predicate, timeout=90):
 
 def login(vm, vt):
     vm.keyboard([f"ctrl-alt-f{vt}"])
+    if firmware.startswith("gop"):
+        screen(vm, f"login{vt}", lambda p: p.count(bytes.fromhex("aaaaaa")) > 40
+               and p.count(bytes(3)) > width*height*0.8, 30)
     time.sleep(0.5)
     vm.type_keyboard("sae\n" if vt == 1 else "guest\n")
     time.sleep(0.4)
     vm.type_keyboard("1234\n")
-    time.sleep(2)
+    time.sleep(4 if firmware.startswith("gop") else 2)
 
 
 def sway(vm, vt):
     login(vm, vt)
-    if suite != "login":
+    if suite not in ("login", "published"):
         vm.type_keyboard(f"probe seat > /tmp/seat{vt}\n")
         time.sleep(0.7)
         assert b"probe PASS" in vm.command(f"cat /tmp/seat{vt}", prompt)
     vm.type_keyboard("sway\n")
-    screen(vm, f"empty{vt}", lambda p: p.count(bytes.fromhex("101826")) > 700000)
+    screen(vm, f"empty{vt}", lambda p: p.count(bytes.fromhex("101826")) > width*height*0.88)
 
 
 def terminal(vm, vt):
@@ -103,7 +112,7 @@ def terminal(vm, vt):
     user = "sae" if vt == 1 else "guest"
     account = f"{999+vt}({user})"
     expected = f"uid={account} gid={account} groups={account}"
-    if suite != "login":
+    if suite not in ("login", "published"):
         expected += "\n"
     assert expected.encode() in identity, identity
     screen(vm, f"session{vt}", lambda p: p.count(bytes.fromhex("e4ecff")) > 250, 12)
@@ -125,6 +134,8 @@ def exit_session(vm, vt, key="meta_l-shift-e"):
     time.sleep(4)
     vm.type_keyboard(f"echo back > /tmp/back{vt}\n")
     time.sleep(0.5)
+    if firmware.startswith("gop"):
+        capture(vm, f"restored{vt}", "")
     if b"\nback\n" not in vm.command(f"cat /tmp/back{vt}", prompt):
         capture(vm, "exit-console", "")
         raise AssertionError(f"tty{vt} shell did not resume")
@@ -132,7 +143,7 @@ def exit_session(vm, vt, key="meta_l-shift-e"):
 
 def split_terminal(pixels):
     # A second shell prompt occupies the top right of the output.
-    return sum(pixels[3*(y*1024+512):3*(y*1024+768)].count(bytes.fromhex("e4ecff"))
+    return sum(pixels[3*(y*width+width//2):3*(y*width+3*width//4)].count(bytes.fromhex("e4ecff"))
                for y in range(24)) > 20
 
 
@@ -172,19 +183,19 @@ def test_sway(vm):
         assert left["x"] + left["width"] <= right["x"]
         assert len(ipc(vm, "-t get_workspaces")) == 1
         vm.keyboard(["meta_l-2"])
-        screen(vm, "workspace2", lambda p: p.count(bytes.fromhex("101826")) > 700000)
+        screen(vm, "workspace2", lambda p: p.count(bytes.fromhex("101826")) > width*height*0.88)
         vm.keyboard(["meta_l-1"])
         screen(vm, "workspace1", lambda p: p.count(bytes.fromhex("ff3366")) > 140000)
     else:
         terminal(vm, 1)
-        if suite == "login":
+        if suite in ("login", "published"):
             exit_session(vm, 1)
             return
         if suite == "foot":
             full = measure_pty(vm, "wide")
             check_job_control(vm)
         vm.keyboard(["meta_l-ret"])
-        screen(vm, "tiled-foot", lambda p: p.count(bytes.fromhex("152032")) > 710000
+        screen(vm, "tiled-foot", lambda p: p.count(bytes.fromhex("152032")) > width*height*0.9
                and split_terminal(p))
         time.sleep(1)
         if suite == "foot":
@@ -221,7 +232,7 @@ def test_sway(vm):
         for cycle in range(3):
             assert b"sway-ipc" not in vm.command("ls /run/user/1000", prompt)
             vm.type_keyboard("echo running > /tmp/back1\nsway\n")
-            screen(vm, "restart", lambda p: p.count(bytes.fromhex("101826")) > 700000)
+            screen(vm, "restart", lambda p: p.count(bytes.fromhex("101826")) > width*height*0.88)
             listing = vm.command("ls /run/user/1000", prompt)
             pids = re.findall(rb"sway-ipc\.1000\.(\d+)\.sock", listing)
             assert len(pids) == 1, listing
@@ -265,8 +276,7 @@ def benchmark(vm):
     login(vm, 1)
     before = free_kib(vm)
     vm.type_keyboard("sway\n")
-    screen(vm, "idle", lambda p: p.count(bytes.fromhex("101826")) > 700000)
-    width, height = map(int, (directory / f"{firmware}-idle.ppm").read_bytes().split(b"\n")[1].split())
+    screen(vm, "idle", lambda p: p.count(bytes.fromhex("101826")) > width*height*0.88)
     time.sleep(2)
     cost = (before - free_kib(vm)) / 1024
     start = time.monotonic()
@@ -300,13 +310,19 @@ if suite == "bench":
 
 with tempfile.TemporaryDirectory() as temp:
     with Guest(runner, image, Path(temp) / "monitor") as vm:
+        if firmware == "gop-pxe":
+            vm.expect(b"Start PXE over IPv4", 120)
+            vm.expect(b"Using firmware GOP framebuffer", 240)
+            vm.expect(b"GOP software presentation", 60)
+            vm.hmp("set_link net0 off")
         if suite == "login":
             vm.expect(b"login: ")
             vm.command("sae", b"Password: ")
             assert b"1234" not in vm.command("1234", prompt)
         else:
             vm.expect(prompt)
-            assert b"groups=1000(sae)\n" in vm.command("id", prompt)
+            if suite != "published":
+                assert b"groups=1000(sae)\n" in vm.command("id", prompt)
         vm.hmp("")
         if suite == "tinywl":
             tinywl(vm)

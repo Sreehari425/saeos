@@ -28,3 +28,4 @@ jobs:
           cat /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVMF/OVMF_CODE_4M.fd > "$OVMF_PATH"
           make wayland-abi-test
           make desktop-test
+          make desktop-gop-test

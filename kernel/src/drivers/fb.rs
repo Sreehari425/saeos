@@ -18,6 +18,8 @@
 //! the two fbdev info queries, and explicit presentation. The mode is fixed per
 //! boot. Pixels are 32-bit; [`PixelOrder`] says where each colour is.
 
+mod gop;
+pub(crate) mod gop_pixels;
 mod gpu;
 mod native;
 
@@ -97,6 +99,9 @@ pub(crate) trait Display: Send {
     fn name(&self) -> &'static str;
     fn mode(&self) -> Mode;
     fn shares_console(&self) -> bool;
+    fn firmware_gop(&self) -> bool {
+        false
+    }
     /// The first open: switch the display to `mode()` if it is not.
     fn activate(&mut self) {}
     /// The last close: give the screen back to the text console.
@@ -174,6 +179,7 @@ pub(crate) type HostOutputs = [Option<(u32, u32)>; crate::syscall::abi::display:
 
 #[derive(Default)]
 struct DisplayState {
+    shares_console: bool,
     head: u32,
     users: usize,
     owner: Option<native::Owner>,
@@ -251,7 +257,7 @@ impl Registered {
 
 struct Registry {
     displays: Vec<Arc<Registered>>,
-    gpus: Vec<(Address, Arc<Controller>)>,
+    gpus: Vec<(Option<Address>, Arc<Controller>)>,
     finalized: bool,
 }
 
@@ -338,7 +344,7 @@ pub(crate) fn register_gpu(
             output.head = *head;
         }
     }
-    registry.gpus.push((address, controller.clone()));
+    registry.gpus.push((Some(address), controller.clone()));
     for (slot, (head, mode, frames)) in modes.iter().enumerate() {
         registry.displays.push(Arc::new(Registered {
             address: Some(address),
@@ -448,6 +454,36 @@ pub(super) fn parse_address(value: &str) -> Option<Address> {
 pub fn finalize(selection: Option<&str>) {
     let mut registry = DISPLAYS.lock();
     assert!(!registry.finalized);
+    if registry.gpus.is_empty()
+        && let Some(entry) = registry.displays.iter_mut().find(
+            |d| matches!(&d.controller.state.lock().backend, Backend::Fixed(f) if f.firmware_gop()),
+        )
+    {
+        let display = Arc::get_mut(entry).expect("display not yet published");
+        let mode = display.mode;
+        let controller = Controller::new(Backend::Gpu(Box::new(gop::Presenter(mode))), 1);
+        controller.state.lock().outputs[0].shares_console = true;
+        controller.state.lock().host[0] = Some((mode.width as u32, mode.height as u32));
+        display.controller = controller.clone();
+        display.native = native::Output::new(
+            Mode {
+                order: PixelOrder::Bgrx,
+                stride: mode.width * 4,
+                ..mode
+            },
+            &[],
+        );
+        display.native.modeset = true;
+        registry.gpus.push((None, controller));
+        crate::kinfo!(
+            "GOP software presentation {}x{} stride={} {:?} wc={}",
+            mode.width,
+            mode.height,
+            mode.stride,
+            mode.order,
+            mode.write_combining
+        );
+    }
     registry.gpus.sort_by_key(|(address, _)| *address);
     let displays = &mut registry.displays;
     displays.sort_by_key(|display| {
@@ -493,12 +529,20 @@ pub fn count() -> usize {
 
 /// The firmware's GOP framebuffer (UEFI boots).
 struct Gop {
+    firmware: bool,
     mode: Mode,
 }
 
 impl Display for Gop {
+    fn firmware_gop(&self) -> bool {
+        self.firmware
+    }
     fn name(&self) -> &'static str {
-        "UEFI GOP"
+        if self.firmware {
+            "UEFI GOP"
+        } else {
+            "Bochs VBE fallback"
+        }
     }
 
     fn mode(&self) -> Mode {
@@ -520,6 +564,7 @@ pub fn register_gop(info: crate::boot::boot_info::FramebufferInfo) {
     register(
         None,
         Box::new(Gop {
+            firmware: info.firmware_gop,
             mode: Mode {
                 physical: info.base_addr,
                 mapped: crate::mm::paging::phys_to_virt(physical).0,
@@ -602,10 +647,7 @@ pub fn open(index: usize, ino: u64, fs_id: u64) -> FsResult<Arc<dyn Inode>> {
         let ControllerState {
             backend, outputs, ..
         } = &mut *controller;
-        if registered.address.is_some()
-            && !matches!(backend, Backend::Fixed(_))
-            && !super::seat::permits(0)
-        {
+        if !matches!(backend, Backend::Fixed(_)) && !super::seat::permits(0) {
             return Err(Errno::EACCES);
         }
         let state = &mut outputs[registered.slot];
@@ -623,7 +665,8 @@ pub fn open(index: usize, ino: u64, fs_id: u64) -> FsResult<Arc<dyn Inode>> {
         }
         state.users += 1;
     }
-    Ok(Arc::new(FbHandle {
+    Ok(Arc::new_cyclic(|handle| FbHandle {
+        handle: handle.clone(),
         ino,
         fs_id,
         mode,
@@ -633,6 +676,7 @@ pub fn open(index: usize, ino: u64, fs_id: u64) -> FsResult<Arc<dyn Inode>> {
 
 /// One independent open of an indexed framebuffer.
 struct FbHandle {
+    handle: alloc::sync::Weak<Self>,
     ino: u64,
     fs_id: u64,
     mode: Mode,
@@ -774,7 +818,13 @@ impl Inode for FbHandle {
             write_combining: self.mode.write_combining,
             uncacheable: false,
             dontfork: false,
-            owner: None,
+            // Keep a shared GOP display leased even after the raw fd closes.
+            // A mapped framebuffer must block graphical seat acquisition.
+            owner: if self.registered.shares_console && self.registered.native.modeset {
+                Some(self.handle.upgrade().ok_or(Errno::ENODEV)?)
+            } else {
+                None
+            },
         })
     }
 

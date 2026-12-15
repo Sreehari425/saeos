@@ -170,6 +170,7 @@ unsafe fn probe_bochs_vbe() -> Option<FramebufferInfo> {
     let pixel_format = PixelFormat::Bgr;
 
     Some(FramebufferInfo {
+        firmware_gop: false,
         base_addr: fb_base as u64,
         size: fb_size,
         width,
@@ -343,9 +344,7 @@ pub unsafe extern "efiapi" fn efi_main(
                     );
                     if hp_status == EFI_SUCCESS && !iface.is_null() {
                         let candidate = iface as *mut EfiGraphicsOutputProtocol;
-                        if !(*candidate).mode.is_null()
-                            && (*(*candidate).mode).frame_buffer_base != 0
-                        {
+                        if extract_framebuffer(candidate).is_some() {
                             gop_ptr = candidate;
                             break;
                         }
@@ -363,7 +362,7 @@ pub unsafe extern "efiapi" fn efi_main(
                 );
                 if hp_status == EFI_SUCCESS && !iface.is_null() {
                     let candidate = iface as *mut EfiGraphicsOutputProtocol;
-                    if !(*candidate).mode.is_null() && (*(*candidate).mode).frame_buffer_base != 0 {
+                    if extract_framebuffer(candidate).is_some() {
                         gop_ptr = candidate;
                     }
                 }
@@ -379,7 +378,7 @@ pub unsafe extern "efiapi" fn efi_main(
                 );
                 if lp_status == EFI_SUCCESS && !iface.is_null() {
                     let candidate = iface as *mut EfiGraphicsOutputProtocol;
-                    if !(*candidate).mode.is_null() && (*(*candidate).mode).frame_buffer_base != 0 {
+                    if extract_framebuffer(candidate).is_some() {
                         gop_ptr = candidate;
                     }
                 }
@@ -678,18 +677,31 @@ unsafe fn extract_framebuffer(gop_ptr: *mut EfiGraphicsOutputProtocol) -> Option
         return None;
     }
     let mode = unsafe { &*gop.mode };
-    if mode.frame_buffer_base == 0 || mode.info.is_null() {
+    if mode.frame_buffer_base == 0
+        || mode.info.is_null()
+        || mode.size_of_info < core::mem::size_of::<proto::EfiGraphicsOutputModeInformation>()
+    {
         return None;
     }
     let info = unsafe { &*mode.info };
 
-    let pixel_format = if info.pixel_format == 0 {
-        PixelFormat::Rgb
-    } else {
-        PixelFormat::Bgr
+    let pixel_format = match info.pixel_format {
+        0 => PixelFormat::Rgb,
+        1 => PixelFormat::Bgr,
+        _ => return None,
     };
+    if !crate::drivers::fb::gop_pixels::valid(
+        mode.frame_buffer_base,
+        mode.frame_buffer_size,
+        info.horizontal_resolution as usize,
+        info.vertical_resolution as usize,
+        info.pixels_per_scan_line as usize,
+    ) {
+        return None;
+    }
 
     Some(FramebufferInfo {
+        firmware_gop: true,
         base_addr: mode.frame_buffer_base,
         size: mode.frame_buffer_size,
         width: info.horizontal_resolution as usize,

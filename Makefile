@@ -793,6 +793,22 @@ else
 NETBOOT_KERNEL := target/$(NETBOOT_TARGET)/$(DEV_KERNEL_DIR)/$(KERNEL)$(NETBOOT_KERNEL_SUFFIX)
 NETBOOT_KERNEL_BUILD = cargo build -p $(KERNEL) --profile $(DEV_KERNEL_PROFILE) --target $(NETBOOT_TARGET) $(FEATURE_ARGS) --features e1000,rtc,virtio-rng,virtio-blk
 endif
+ifeq ($(SWAY),y)
+ifneq ($(filter netboot netboot-serve netboot-test,$(MAKECMDGOALS)),)
+ifneq ($(BOOT_TYPE),uefi)
+$(error SWAY=y requires BOOT_TYPE=uefi for netboot)
+endif
+endif
+NETBOOT_BASE := $(NETBOOT_INITRAMFS_IMAGE)
+NETBOOT_INITRAMFS_IMAGE := target/desktop/netboot-sway.cpio
+NETBOOT_KERNEL_BUILD += --features framebuffer,keyboard,usb-keyboard,usb-mouse,rtc,virtio-gpu
+.PHONY: netboot-desktop-image
+netboot: netboot-desktop-image
+netboot-desktop-image: $(NETBOOT_INITRAMFS_TARGET) sway-ports
+	$(MKINITRAMFS) build $(C_SDK_SRC)/wayland/wayland-initramfs.toml $(if $(or $(IS_DEV_ENABLED),$(GNU_CORE_UTILS_ENABLED)),,--add-manifest $(C_SDK_SRC)/wayland/wayland-runtime-base.toml) -o $(DESKTOP_DIR)/graphics.cpio
+	cat $(NETBOOT_BASE) $(DESKTOP_DIR)/graphics.cpio > $(DESKTOP_DIR)/netboot-base.cpio
+	python3 $(DESKTOP_SRC)/image.py $(DESKTOP_DIR)/netboot-base.cpio $(NETBOOT_INITRAMFS_IMAGE) --sway --preserve-accounts
+endif
 netboot: private export CMDLINE := $(CMDLINE)
 netboot: olddefconfig $(NETBOOT_INITRAMFS_TARGET)
 	$(NETBOOT_KERNEL_BUILD)
@@ -823,6 +839,14 @@ iso-test: userspace
 	ISO_FIRMWARE=uefi ISO_MEDIUM=cdrom $(ISO_TEST_RUN)
 	ISO_FIRMWARE=uefi ISO_MEDIUM=usb $(ISO_TEST_RUN)
 
+ifeq ($(SWAY),y)
+netboot-test: initramfs-sway-test gop-kernel netboot-desktop-image
+	@set -eu; work=$$(mktemp -d "$(abspath target)/gop-netboot.XXXXXX"); \
+	trap 'rm -rf -- "$$work"' EXIT; \
+	export SWAY=y NETBOOT_IPXE_ARCHIVE="$(NETBOOT_IPXE_ARCHIVE)" NETBOOT_IPXE_EFI="$(NETBOOT_IPXE_EFI)"; \
+	GOP_SUITE=published ./scripts/test-netboot.sh target/$(UEFI_TARGET)/debug/$(KERNEL).efi $(NETBOOT_INITRAMFS_IMAGE) "$$work" uefi $(ACCEL_ARGS); \
+	GOP_SUITE=sessions ./scripts/test-netboot.sh target/$(UEFI_TARGET)/debug/$(KERNEL).efi $(DESKTOP_DIR)/sway.cpio "$$work" uefi $(ACCEL_ARGS)
+else
 netboot-test: userspace
 	cargo build -p $(KERNEL) --target $(NETBOOT_TARGET) --features $(NETBOOT_TEST_FEATURES),user-test
 	@set -eu; \
@@ -833,6 +857,8 @@ netboot-test: userspace
 	printf '%s\n' '[[file]]' 'source = "hello"' 'target = "/bin/hello-next"' 'mode = 0o755' > "$$work/next.toml"; \
 	$(MKINITRAMFS) build "$$work/next.toml" -o "$$work/next.cpio"; \
 	NETBOOT_IPXE_ARCHIVE="$(NETBOOT_IPXE_ARCHIVE)" NETBOOT_IPXE_EFI="$(NETBOOT_IPXE_EFI)" ./scripts/test-netboot.sh $(NETBOOT_KERNEL) "$$work/initramfs.cpio" "$$work" "$(BOOT_TYPE)" $(ACCEL_ARGS)
+
+endif
 
 # The interactive shell as init, typed at: "echo typed-ok", "cd /etc",
 # "pwd", "exit 5" (the exit status is the verdict).
@@ -1174,7 +1200,7 @@ help:
 	@echo "  badapple-data (convert Bad Apple video into initramfs/badapple/ for /bin/badapple)"
 	@echo "  prep-sshd sets the SaeOS development password; run-sshd starts QEMU with host SSH"
 	@echo "  iso: target/saeos.iso for BIOS and UEFI, CD or USB stick (CMDLINE built in)"
-	@echo "  netboot netboot-serve netboot-test (PXE with BOOT_TYPE=bios|uefi, optional IS_DEV=y and GNU_CORE_UTILS=y)"
+	@echo "  netboot netboot-serve netboot-test (PXE with BOOT_TYPE=bios|uefi, optional IS_DEV=y, GNU_CORE_UTILS=y and UEFI SWAY=y)"
 	@echo "  menuconfig defconfig tinyconfig olddefconfig savedefconfig"
 	@echo "  test boot-test iommu-test smp-test smp-stress user-test net-test net-peer-test tcp-test ssh-test rng-test usb-keyboard-test sound-test fb-test virtio-gpu-test badapple-test iso-test usb-keyboard-iso host-test miri mm-stress mm-stress-uefi mm-guard-test fault-test panic-lock-test"
 	@echo "  fb-multi-test modeset-test gpu-modeset-test virtio-gpu-virgl-test (the VirGL test needs a QEMU OpenGL display backend)"
@@ -1421,3 +1447,24 @@ desktop-test: wayland-rootless-test sway-test foot-test sway-session-test sway-l
 sway-bench: initramfs-sway-test desktop-kernels
 	python3 scripts/desktop-test.py $(DESKTOP_DIR)/sway.cpio bench-1024 bench $(BIOS_TEST_IMAGE) $(DESKTOP_QEMU)
 	python3 scripts/desktop-test.py $(DESKTOP_DIR)/sway.cpio bench-1920 bench $(BIOS_TEST_IMAGE) $(subst xres=1024,xres=1920,$(subst yres=768,yres=1080,$(DESKTOP_QEMU)))
+
+GOP_QEMU := $(DEV_RNG) -smp 2 -vga std -nic none
+.PHONY: gop-kernel dev-sway-gop sway-gop-test sway-gop-session-test sway-gop-bench desktop-gop-test
+gop-kernel:
+	cargo build -p $(KERNEL) --target $(UEFI_TARGET) --features $(UEFI_TEST_FEATURES),$(DESKTOP_FEATURES)
+
+dev-sway-gop: initramfs-sway gop-kernel
+	INITRAMFS=$(DESKTOP_DIR)/initramfs-sway.cpio CMDLINE='' $(UEFI_TEST_IMAGE) -m 2G -display gtk $(GOP_QEMU) $(QEMU_ARGS)
+
+sway-gop-test sway-gop-session-test sway-gop-bench: initramfs-sway-test gop-kernel
+	python3 scripts/desktop-test.py $(DESKTOP_DIR)/sway.cpio gop $(if $(filter sway-gop-bench,$@),bench,$(if $(filter sway-gop-test,$@),sway,sessions)) $(UEFI_TEST_IMAGE) $(GOP_QEMU)
+	$(if $(filter sway-gop-test,$@),python3 scripts/desktop-test.py $(DESKTOP_DIR)/sway.cpio gop foot $(UEFI_TEST_IMAGE) $(GOP_QEMU))
+
+.PHONY: gop-display-test
+gop-display-test:
+	mkdir -p $(DESKTOP_DIR)
+	rustc --edition 2024 --test kernel/src/drivers/fb/gop_pixels.rs -o $(DESKTOP_DIR)/gop-display-test
+	$(DESKTOP_DIR)/gop-display-test
+
+desktop-gop-test: gop-display-test sway-gop-test sway-gop-session-test
+	$(MAKE) netboot-test BOOT_TYPE=uefi SWAY=y

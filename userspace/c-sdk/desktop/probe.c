@@ -17,6 +17,7 @@ int main(int argc, char **argv) {
     assert(getuid() && getuid() == geteuid() && getgid() == getuid());
     assert(open("/dev/gpu/0/modeset", O_RDWR) < 0 && errno == EACCES);
     if (argc == 2 && !strcmp(argv[1], "seat")) {
+        assert(open("/dev/fb0", O_RDWR) < 0 && errno == EACCES);
         pid_t pid = fork();
         assert(pid >= 0);
         if (!pid) {
