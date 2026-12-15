@@ -78,3 +78,13 @@ path = [
 precedence = "override"
 SPDX-FileCopyrightText = "Individual contributors (pyca/cryptography)"
 SPDX-License-Identifier = "Apache-2.0 OR BSD-3-Clause"
+
+[[annotations]]
+# SaeOS branding and artwork.
+path = [
+    "assets/saeos-avatar.ase",
+    "assets/saeos.png",
+]
+precedence = "closest"
+SPDX-FileCopyrightText = "2026 Sreehari Anil"
+SPDX-License-Identifier = "CC-BY-ND-4.0"
