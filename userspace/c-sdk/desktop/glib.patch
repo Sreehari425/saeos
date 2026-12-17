@@ -10,6 +10,18 @@
    'gbindinggroup.c',
 --- a/meson.build
 +++ b/meson.build
+@@ -2225,3 +2225,3 @@
+ else
+-  libiconv = dependency('iconv')
++  libiconv = cc.find_library('iconv', required: true)
+ endif
+@@ -2295,5 +2295,5 @@
+ libintl_deps = []
+ libintl_prefix = '#include <libintl.h>'
+-libintl = dependency('intl', required: false)
++libintl = cc.find_library('intl', required: true)
+ if libintl.found() and libintl.type_name() != 'internal'
+   # libintl supports different threading APIs, which may not
 @@ -2690,9 +2690,6 @@
  subdir('gobject')
  subdir('gthread')
