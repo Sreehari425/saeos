@@ -8,6 +8,7 @@ help:
 	@echo "  openssl-port initramfs-openssl openssl-test (opt-in)"
 	@echo "  GNU_CORE_UTILS=y (base, dev, wayland, sway and netboot)"
 	@echo "  coreutils-port initramfs-gnu initramfs-dev-gnu gnu-coreutils-test native-coreutils-test"
+	@echo "  image (default, BOOT=uefi|bios) image-bios image-uefi install-image DESTDIR=directory"
 	@echo "  all bios uefi asm asm-bios asm-uefi check"
 	@echo "  userspace initramfs initramfs-test (from initramfs.toml)"
 	@echo "  c-sdk c-sdk-test headers_check nasm-port-test make-port-test"

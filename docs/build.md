@@ -45,6 +45,34 @@ make run BOOT=bios # Build and boot the BIOS kernel in QEMU
 make run   # Build and boot the UEFI kernel in QEMU
 ```
 
+### Native boot images
+
+Plain `make` and `make image` assemble a UEFI boot tree. Use `BOOT=bios` for
+Multiboot. The explicit `make bios` and `make uefi` targets build just the
+corresponding kernel regardless of `BOOT`. Cargo retains its original debug
+artifacts for GDB.
+
+```sh
+make -j4 image-bios image-uefi
+make image GNU_CORE_UTILS=y
+make install-image BOOT=uefi DESTDIR=/tmp/saeos-uefi
+```
+
+| Directory | Files relative to the image root |
+|---|---|
+| `target/images/bios/` | `saeos.elf`, `saeos.bin`, `initramfs.cpio` |
+| `target/images/uefi/` | `EFI/BOOT/BOOTX64.EFI`, `saeos/initramfs.cpio` |
+
+`install-image` builds the selected image and copies those files directly
+into a non-root destination. Existing unrelated files are preserved. Pass
+the same options when installing, including `GNU_CORE_UTILS=y` if desired.
+Only the standard userspace archive or its GNU variant is packaged. Guest
+disks, private SSH images and test fixtures stay separate.
+
+Run `scripts/test-images.sh` with the ISO prerequisites and `grub-file` to
+verify both layouts, the ISO archive and installation. Prefix it with
+`GNU_CORE_UTILS=y` to check the GNU variant.
+
 For a faster debug-oriented build that uses the [QEMU runner scripts](../scripts/):
 
 ```sh
