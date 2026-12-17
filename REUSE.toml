@@ -11,6 +11,7 @@ path = [
     "Cargo.toml",
     "MAINTAINERS",
     "Makefile",
+    "make/**",
     "README.md",
     "REUSE.toml",
     "SBuild.toml",
