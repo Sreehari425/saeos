@@ -1,48 +1,19 @@
 # Building SaeOS
 
-## Nix (recommended)
+## Native builds
 
-The flake provides the pinned Rust toolchain and the required build tools.
-
-Build and run the BIOS image:
-
-```sh
-nix build .#bios
-nix run .#bios
-```
-
-Build and run the UEFI image:
+GNU Make drives the native build and QEMU runners. No Nix installation
+is required. Install GNU Make, GNU coreutils, Bash, Python 3.11+, NASM,
+GNU binutils and the Rust nightly in [`rust-toolchain.toml`](../rust-toolchain.toml)
+with rust-src and the `x86_64-unknown-none` and `x86_64-unknown-uefi` targets.
+For interactive use, install QEMU and, for UEFI, OVMF. Set `OVMF_PATH` if
+the firmware is outside the standard search paths.
 
 ```sh
-nix build .#uefi
-nix run .#uefi
-```
-
-Both runners default to 1 GiB of RAM. Pass QEMU options after `--` to
-override it, for example `nix run .#uefi -- -m 2G`. Set `CMDLINE` to pass
-kernel options: `CMDLINE="loglevel=debug" nix run .#bios`.
-
-Git flakes use the default kernel configuration. Run `make run` to include
-your local configuration with the tracked working tree. Use `BUILD=debug`
-for a local Cargo build that also sees untracked sources.
-
-To enter the development shell:
-
-```sh
-nix develop
-```
-
-## Using the local toolchain
-
-You need Rust nightly as specified in [`rust-toolchain.toml`](../rust-toolchain.toml),
-NASM, GNU binutils, QEMU, and GNU Make. The Rust targets used by the kernel are
-`x86_64-unknown-none` and `x86_64-unknown-uefi`.
-
-```sh
-make bios       # Build the BIOS kernel
-make uefi       # Build the UEFI kernel
-make run BOOT=bios # Build and boot the BIOS kernel in QEMU
-make run   # Build and boot the UEFI kernel in QEMU
+make defconfig      # Start from the standard configuration on a new checkout
+make                # Stage the UEFI boot tree
+make run            # Build and boot UEFI
+make run BOOT=bios  # Build and boot BIOS
 ```
 
 ### Native boot images
@@ -66,31 +37,25 @@ make install-image BOOT=uefi DESTDIR=/tmp/saeos-uefi
 `install-image` builds the selected image and copies those files directly
 into a non-root destination. Existing unrelated files are preserved. Pass
 the same options when installing, including `GNU_CORE_UTILS=y` if desired.
-Only the standard userspace archive or its GNU variant is packaged. Guest
-disks, private SSH images and test fixtures stay separate.
+Use a fresh destination for distribution. Only the kernel files and the
+selected standard or GNU archive are copied. Guest disks, SSH credentials,
+firmware state and test fixtures stay separate.
 
 Run `scripts/test-images.sh` with the ISO prerequisites and `grub-file` to
 verify both layouts, the ISO archive and installation. Prefix it with
 `GNU_CORE_UTILS=y` to check the GNU variant.
 
-For a faster debug-oriented build that uses the [QEMU runner scripts](../scripts/):
-
-```sh
-make run BOOT=bios BUILD=debug
-make run BUILD=debug
-```
-
 ### Interactive machines
 
-Start with `make defconfig` on a new checkout. Use `make menuconfig` to
-customize the drivers. Launching warns about missing drivers and preserves
+Use `make menuconfig` to customize drivers. Launching warns about missing
+drivers and preserves
 your choices. Enable VirGL explicitly before selecting `GPU=virgl`.
 
-- `make run` boots the base image immediately. The normal build uses Nix.
+- `make run` boots the base image immediately. It uses Cargo’s `dev` profile.
 - `make dev` boots the development tools with the dev-kernel profile.
 - `make debug` waits for `make gdb` on localhost port 1234. Set the same
-  `BOOT` value in both terminals. Use `make run BUILD=debug` for a local
-  debug build that starts immediately.
+  `BOOT` value in both terminals. For an unoptimized development image
+  that starts immediately, use `make dev BUILD=debug`.
 
 Choose `IMAGE=base|dev|gpu|wayland|sway|openssl` independently. The GPU
 image starts a shared root shell. Wayland and Sway need UEFI and a display.
@@ -132,10 +97,11 @@ make run BOOT=bios BUILD=debug SOUND=pipewire
 
 ## A bootable ISO
 
-`make iso` writes `target/saeos.iso`, which boots under BIOS (through
-GRUB) and UEFI, as a CD or written to a USB stick; `nix build .#iso` builds
-the same from the flake. The command line is built in
-(`make iso CMDLINE="loglevel=debug"`).
+Install GRUB with its i386-pc modules, xorriso, dosfstools and mtools.
+`make iso` writes a hybrid BIOS/UEFI image to `target/saeos.iso`.
+`make iso GNU_CORE_UTILS=y` builds and embeds the GNU archive for both
+firmware paths. Use `make iso CMDLINE="loglevel=debug"` to embed kernel
+arguments. The standalone flake also offers `nix build .#iso`.
 
 ```sh
 make iso
@@ -294,3 +260,34 @@ make check
 Seeds are unsigned 32-bit decimal or hexadecimal integers. Cargo resolves
 feature dependencies. Random configurations can fail compilation or boot.
 To restore the backup, copy `.config.old` to `.config` and run `make olddefconfig`.
+
+## Optional Nix environment
+
+The flake provides the pinned Rust toolchain and the required build tools.
+
+Build and run the BIOS image:
+
+```sh
+nix build .#bios
+nix run .#bios
+```
+
+Build and run the UEFI image:
+
+```sh
+nix build .#uefi
+nix run .#uefi
+```
+
+Both runners default to 1 GiB of RAM. Pass QEMU options after `--` to
+override it, for example `nix run .#uefi -- -m 2G`. Set `CMDLINE` to pass
+kernel options: `CMDLINE="loglevel=debug" nix run .#bios`.
+
+Git flakes use the default kernel configuration. Use `make run` for your
+local configuration and working tree. You can enter the pinned environment
+with `nix develop` and run the same Make commands there.
+
+Make cleanup targets leave Nix result links alone. For optional host-wide
+Nix maintenance, `nix-collect-garbage -d` removes old profile generations
+and collects unreachable store paths. This affects rollback options
+outside SaeOS too.

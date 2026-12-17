@@ -28,4 +28,4 @@ help:
 	@echo "  fmt-check clippy"
 	@echo "  authors (regenerate AUTHORS from Git history)"
 	@echo "  debug gdb symbolize LOG=<file>"
-	@echo "  clean distclean mrproper nix-gc"
+	@echo "  clean distclean mrproper"
