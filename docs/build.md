@@ -264,6 +264,9 @@ To restore the backup, copy `.config.old` to `.config` and run `make olddefconfi
 ## Optional Nix environment
 
 The flake provides the pinned Rust toolchain and the required build tools.
+Plain `nix build` now selects UEFI. Use `nix build .#bios` for the former default.
+Packages use `make defconfig` and the same Make installation and ISO targets
+as native builds. For Kani, Verus and Lean, enter `nix develop .#verification`.
 
 Build and run the BIOS image:
 

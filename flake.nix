@@ -26,7 +26,7 @@
       {
         inherit packages;
         apps = import ./nix/apps.nix { inherit pkgs packages; };
-        checks = import ./nix/checks.nix { inherit packages; };
+        checks = import ./nix/checks.nix { inherit pkgs packages toolchain; };
         devShells = import ./nix/shell.nix { inherit pkgs toolchain deps; };
       }
     );
