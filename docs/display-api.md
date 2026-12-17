@@ -239,7 +239,7 @@ session releases its claims until it claims an output again.
 
 ## Try it in QEMU
 
-Run `make dev-gpu` for UEFI or `make dev-gpu-bios` for BIOS. Select the
+Run `make dev IMAGE=gpu GPU=virgl` for UEFI or `make dev IMAGE=gpu GPU=virgl BOOT=bios` for BIOS. Select the
 VirtIO output in the QEMU display window. By default, display 0 is the
 plain VirtIO-GPU, display 1 is the VirGL adapter, and display 2 is the
 boot display.
@@ -260,11 +260,11 @@ test checks the host scanout trace and guest completions. The headless
 
 Enable **Drivers → VirtIO GPU 2D** through `make menuconfig`. This QEMU
 11.1 example explicitly enables both heads with their own boot resolutions.
-Use `make run-uefi-debug` with the same arguments for UEFI.
+Use `make run BUILD=debug` with the same arguments for UEFI.
 
 ```sh
 gpu='{"driver":"virtio-gpu-pci","id":"saeos-gpu","disable-legacy":"on","max_outputs":2,"outputs":[{"name":"Head A","xres":1024,"yres":768},{"name":"Head B","xres":800,"yres":600}]}'
-make run-debug CMDLINE='saeos.tty=shared init=/bin/sh' \
+make run BOOT=bios BUILD=debug GPU=none CMDLINE='saeos.tty=shared init=/bin/sh' \
   QEMU_ARGS="-vga std -display gtk -device '$gpu'"
 ```
 

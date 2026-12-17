@@ -22,9 +22,9 @@ Both runners default to 1 GiB of RAM. Pass QEMU options after `--` to
 override it, for example `nix run .#uefi -- -m 2G`. Set `CMDLINE` to pass
 kernel options: `CMDLINE="loglevel=debug" nix run .#bios`.
 
-Git flakes use the default kernel configuration. To build with your local
-`make menuconfig` settings (stored in ignored files), use `nix run path:.#bios`
-or `nix run path:.#uefi`.
+Git flakes use the default kernel configuration. Run `make run` to include
+your local configuration with the tracked working tree. Use `BUILD=debug`
+for a local Cargo build that also sees untracked sources.
 
 To enter the development shell:
 
@@ -41,29 +41,52 @@ NASM, GNU binutils, QEMU, and GNU Make. The Rust targets used by the kernel are
 ```sh
 make bios       # Build the BIOS kernel
 make uefi       # Build the UEFI kernel
-make run        # Build and boot the BIOS kernel in QEMU
-make run-uefi   # Build and boot the UEFI kernel in QEMU
+make run BOOT=bios # Build and boot the BIOS kernel in QEMU
+make run   # Build and boot the UEFI kernel in QEMU
 ```
 
 For a faster debug-oriented build that uses the [QEMU runner scripts](../scripts/):
 
 ```sh
-make run-debug
-make run-uefi-debug
+make run BOOT=bios BUILD=debug
+make run BUILD=debug
 ```
 
-Pass extra QEMU arguments with `QEMU_ARGS`:
+### Interactive machines
+
+Start with `make defconfig` on a new checkout. Use `make menuconfig` to
+customize the drivers. Launching warns about missing drivers and preserves
+your choices. Enable VirGL explicitly before selecting `GPU=virgl`.
+
+- `make run` boots the base image immediately. The normal build uses Nix.
+- `make dev` boots the development tools with the dev-kernel profile.
+- `make debug` waits for `make gdb` on localhost port 1234. Set the same
+  `BOOT` value in both terminals. Use `make run BUILD=debug` for a local
+  debug build that starts immediately.
+
+Choose `IMAGE=base|dev|gpu|wayland|sway|openssl` independently. The GPU
+image starts a shared root shell. Wayland and Sway need UEFI and a display.
+Use `SSHD=true` with the base image and E1000 after `make prep-sshd`.
+
+Defaults are `BOOT=uefi MEM=2G SMP=1 GPU=virtio NET=e1000 RNG=true` and a
+persistent 4 GiB VirtIO disk at `target/disk.img`. KVM is auto-detected.
+`MEM` takes precedence over the legacy `RUN_MEM`. Select `GPU=gop` for
+firmware graphics alone or `GPU=virgl` for the multi-adapter GL setup.
+
+Extra `QEMU_ARGS` come last. Disable managed devices with `DISK=none`,
+`NET=none`, `GPU=none` or `RNG=false` before supplying replacements.
+For example:
 
 ```sh
-make run-uefi QEMU_ARGS="-m 1G -smp 2"
+make run MEM=1G SMP=2 RNG=false QEMU_ARGS="-device virtio-rng-pci"
 ```
 
 Add a sound card you can hear with `SOUND`, naming a QEMU audio backend
 (`pipewire`, `pa`, `alsa`, `sdl`, ...):
 
 ```sh
-make run-debug SOUND=pipewire                 # AC'97
-make run-debug SOUND=pipewire SOUND_CARD=hda  # Intel HD Audio
+make run BOOT=bios BUILD=debug SOUND=pipewire                 # AC'97
+make run BOOT=bios BUILD=debug SOUND=pipewire SOUND_CARD=hda  # Intel HD Audio
 ```
 
 QEMU uses KVM when the host has `/dev/kvm`; `KVM=false` turns it off
@@ -76,7 +99,7 @@ To play Bad Apple!!, convert the video once (needs `ffmpeg`;
 
 ```sh
 make badapple-data BAD_APPLE_SRC=path/to/data
-make run-debug SOUND=pipewire
+make run BOOT=bios BUILD=debug SOUND=pipewire
 ```
 
 ## A bootable ISO

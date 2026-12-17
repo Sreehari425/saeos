@@ -8,14 +8,13 @@ plain HTTP client and do not download or link OpenSSL.
 
 ```sh
 make openssl-port
-make run-openssl KVM=false
+make run IMAGE=openssl BOOT=bios KVM=false
 # Or boot through UEFI:
-make run-openssl-uefi KVM=false
+make run IMAGE=openssl KVM=false
 ```
 
-The run targets enable E1000 and RTC support and supply an E1000 user-mode
-network by default. Override `OPENSSL_NET` when supplying your own networking
-arguments.
+Enable E1000 and RTC in `make menuconfig`. The standard machine supplies an
+E1000 user-mode network. Set `NET=none` before adding a custom network.
 
 The host needs the existing C SDK toolchain (Clang, LLD, LLVM archive tools and
 the pinned Rust toolchain), Perl, Make, patch, tar, and curl. The first opt-in

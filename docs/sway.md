@@ -2,8 +2,9 @@
 
 ## Boot and log in
 
-Run `make dev-sway` from the repository root. This builds a separate UEFI
-initramfs, boots QEMU with two vCPUs and 2 GiB of memory, and disables networking.
+Run `make dev IMAGE=sway` from the repository root. This builds a separate UEFI
+initramfs, boots QEMU with one vCPU, 2 GiB of memory and E1000 networking.
+Use `SMP=2 NET=none` for the isolated two-CPU setup.
 The first build downloads LLVM sources to build the SaeOS compiler builtins and
 libc++ headers. It does not build a guest compiler.
 
@@ -55,7 +56,7 @@ Use OVMF for UEFI. Set `OVMF_PATH` to a complete firmware image if needed.
 | sway-fetch | Download and SHA-256 verify archives |
 | sway-ports | Build target programs and libraries under target/desktop/sysroot |
 | initramfs-sway | Create target/desktop/initramfs-sway.cpio |
-| dev-sway | Boot that image interactively |
+| dev IMAGE=sway | Boot that image interactively |
 | wayland-rootless-test | Exercise two tinywl sessions |
 | sway-test | Launch colored clients, inspect pixels and IPC, switch workspaces, restart and force termination |
 | foot-test | Check identity, terminal size, process group, Ctrl+C and tiling |
@@ -148,7 +149,7 @@ passwords and console policy are preserved. The shipped base has only one
 ordinary login, `sae`. The two-user regression archive adds `guest` and
 removes supplementary groups. The desktop never starts automatically.
 
-For local testing, `make dev-sway-gop` runs OVMF with standard VGA and no
+For local testing, `make dev IMAGE=sway GPU=gop` runs OVMF with standard VGA and no
 VirtIO GPU. Use the development credentials above. Both the console and
 desktop appear on the same screen. For network boot use a trusted, isolated
 test LAN. PXE and HTTP carry the complete image including password hashes.

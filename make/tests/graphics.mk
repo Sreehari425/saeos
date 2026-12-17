@@ -73,9 +73,7 @@ virtio-gpu-test: initramfs-test
 	$(call BADAPPLE_RUN,$(UEFI_TEST_IMAGE),target/virtio-badapple-uefi,$(VIRTIO_GPU))
 
 # Fixed PCI slots and distinct modes let the guest verify which node maps to which card.
-MULTI_GPU_A_DEVICE := -device virtio-gpu-pci,id=saeos-gpu-a,addr=0x05,disable-legacy=on,xres=1024,yres=768
 MULTI_GPU_A := -vga std -nic none $(MULTI_GPU_A_DEVICE)
-MULTI_GPU_B = -device virtio-gpu$(1)-pci,id=saeos-gpu-b,addr=0x06,disable-legacy=on,xres=800,yres=600
 MULTI_FB_TEST = saeos.tty=shared init=/test/bin/usertest
 MULTI_FB_PASS := usertest: fb-multi PASS
 MULTI_FB_READY := usertest: fb-multi both open
@@ -205,7 +203,6 @@ gpu-modeset-test: initramfs-test
 
 VIRGL_TEST_DISPLAY ?= sdl,gl=core
 # Realize the GL console first for SDL and leave the default NIC slot free.
-VIRGL_GPU := -vga none $(call MULTI_GPU_B,-gl) -device VGA,addr=0x04 $(MULTI_GPU_A_DEVICE)
 VIRGL_RUN = CMDLINE='$(MULTI_FB_TEST) saeos.test.virgl -- fb-multi virgl' QEMU_TEST_DISPLAY='$(VIRGL_TEST_DISPLAY)' \
 	QEMU_TEST_EXPECT="$$(printf '%s\n' 'virgl: 00:06.0 red and green readbacks PASS' '$(MULTI_FB_PASS)')" \
 	$(USER_TEST_RUN) $(1) -m 2G -nic none $(VIRGL_GPU)

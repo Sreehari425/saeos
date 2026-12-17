@@ -1,5 +1,5 @@
 //! Checked geometry and row conversion shared by firmware discovery and scanout.
-#[cfg(any(target_os = "uefi", test))]
+#[cfg(any(feature = "framebuffer", test))]
 pub(crate) fn valid(base: u64, size: usize, width: usize, height: usize, stride: usize) -> bool {
     base != 0
         && base.is_multiple_of(4096)

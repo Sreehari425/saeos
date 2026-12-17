@@ -864,7 +864,11 @@ fn lazy_image_pin_test(id: crate::task::AddressSpaceId) -> Result<bool, crate::f
     let page = segment.vaddr & !(PAGE - 1);
     let offset = segment.vaddr - page;
     let original = source.bytes()[segment.file_offset as usize];
-    let image = Image { source, plan };
+    let image = Image {
+        source: crate::mm::image::ImageSource::RamSnapshot(source),
+        plan,
+        shared: false,
+    };
     let (shared, cached) = image.page(page)?;
     let result = (|| {
         let absent =

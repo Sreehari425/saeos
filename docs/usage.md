@@ -46,7 +46,7 @@ auxiliary-port probe.
 Launch QEMU with a USB mouse using the debug build.
 
 ```sh
-make run-debug QEMU_ARGS='-device qemu-xhci,id=xhci -device usb-mouse,bus=xhci.0,usb_version=1'
+make run BOOT=bios BUILD=debug QEMU_ARGS='-device qemu-xhci,id=xhci -device usb-mouse,bus=xhci.0,usb_version=1'
 ```
 
 ### Console password login
@@ -100,7 +100,7 @@ user's shell to the slave.
 Files in [`initramfs/`](../initramfs/) appear at `/` after boot. The
 [initramfs manifest](../initramfs.toml) lists what goes into the image, and
 `make initramfs` builds it. Pass kernel parameters with `CMDLINE`, as in
-`make run-debug CMDLINE="loglevel=debug"`. The kernel shows them in
+`make run BOOT=bios BUILD=debug CMDLINE="loglevel=debug"`. The kernel shows them in
 `/proc/cmdline`. See the [VFS source](../kernel/src/fs/mod.rs) and the
 [command-line parser](../kernel/src/cmdline.rs) for details.
 
@@ -118,12 +118,12 @@ either `intel-iommu` or `amd-iommu`:
 
 ```sh
 # Intel VT-d with Queued Invalidation + Interrupt Remapping + x2APIC (BIOS / UEFI)
-make run-debug QEMU_ARGS="-cpu max -machine q35,kernel-irqchip=split -device intel-iommu,intremap=on,eim=on"
-make run-uefi-debug QEMU_ARGS="-cpu max -machine q35,kernel-irqchip=split -device intel-iommu,intremap=on,eim=on"
+make run BOOT=bios BUILD=debug QEMU_ARGS="-cpu max -machine q35,kernel-irqchip=split -device intel-iommu,intremap=on,eim=on"
+make run BUILD=debug QEMU_ARGS="-cpu max -machine q35,kernel-irqchip=split -device intel-iommu,intremap=on,eim=on"
 
 # AMD-Vi with DMA + Interrupt Remapping + x2APIC (BIOS / UEFI)
-make run-debug QEMU_ARGS="-cpu max -machine q35,kernel-irqchip=split -device amd-iommu,intremap=on,dma-remap=on,xtsup=on"
-make run-uefi-debug QEMU_ARGS="-cpu max -machine q35,kernel-irqchip=split -device amd-iommu,intremap=on,dma-remap=on,xtsup=on"
+make run BOOT=bios BUILD=debug QEMU_ARGS="-cpu max -machine q35,kernel-irqchip=split -device amd-iommu,intremap=on,dma-remap=on,xtsup=on"
+make run BUILD=debug QEMU_ARGS="-cpu max -machine q35,kernel-irqchip=split -device amd-iommu,intremap=on,dma-remap=on,xtsup=on"
 ```
 
 - `kernel-irqchip=split` is required by QEMU when `intremap=on` is used with KVM
@@ -173,8 +173,8 @@ Architecture → Symmetric Multiprocessing (SMP)** in `make menuconfig`. Pass
 
 ```sh
 # 4-CPU SMP boot on BIOS or UEFI (works with KVM or TCG, xAPIC or x2APIC)
-make run-debug QEMU_ARGS="-smp 4"
-make run-uefi-debug QEMU_ARGS="-smp 4"
+make run BOOT=bios BUILD=debug SMP=4
+make run BUILD=debug SMP=4
 ```
 
 Inspect every online CPU's logical index, APIC/x2APIC ID, role (`bsp`/`ap`),
@@ -199,8 +199,8 @@ reproduce a specific run.
 
 ## Framebuffers and VirtIO-GPU in QEMU
 
-Use `make dev-gpu` for UEFI or `make dev-gpu-bios` for BIOS. Both build in
-VirtIO GPU 2D and VirGL and launch the two GPU outputs alongside the boot
+Use `make dev IMAGE=gpu GPU=virgl` for UEFI or `make dev IMAGE=gpu GPU=virgl BOOT=bios` for BIOS. Enable
+VirtIO GPU 2D and VirGL in `make menuconfig`. These commands launch the two GPU outputs alongside the boot
 console. They start a root shell on the boot console and serial terminal
 so every framebuffer is accessible. Use `GPU_DISPLAY` to choose a QEMU
 OpenGL frontend. The default is `sdl,gl=core`.
@@ -211,10 +211,10 @@ adapter, and `/dev/fb2` is the boot console. These launches also accept
 `KVM`, `RUN_MEM`, `CMDLINE`, `QEMU_ARGS`, `SOUND`, and `SOUND_CARD`.
 
 Enable **Drivers → VirtIO GPU 2D** through `make menuconfig`, then boot with
-standard VGA and a separate modern VirtIO GPU. Use `run-uefi-debug` for UEFI.
+standard VGA and a separate modern VirtIO GPU. Use `run BUILD=debug` for UEFI.
 
 ```sh
-make run-debug QEMU_ARGS='-vga std -device virtio-gpu-pci,id=saeos-gpu,disable-legacy=on,xres=1024,yres=768'
+make run BOOT=bios BUILD=debug GPU=virtio
 ```
 
 The QEMU window shows the boot console on VGA (BIOS) or GOP (UEFI). With
@@ -262,11 +262,8 @@ enables the 2D driver. For example, to boot with a plain 2D adapter, a GL
 adapter, and the standard VGA/GOP console, use a GL-capable QEMU display.
 
 ```sh
-make run-uefi-debug CMDLINE='saeos.fb=00:06.0' \
-  QEMU_ARGS="-display sdl,gl=core -vga none -nic none \
-    -device virtio-gpu-gl-pci,id=saeos-gpu-b,addr=0x06,disable-legacy=on,xres=800,yres=600 \
-    -device VGA,addr=0x04 \
-    -device virtio-gpu-pci,id=saeos-gpu-a,addr=0x05,disable-legacy=on,xres=1024,yres=768"
+make run BUILD=debug CMDLINE='saeos.fb=00:06.0' \
+  GPU=virgl NET=none
 ```
 
 List the GL adapter first so the SDL frontend can create its renderer context.
@@ -297,10 +294,10 @@ counters.
 
 ```sh
 # Software emulation
-make run-debug KVM=false QEMU_ARGS="-cpu max -nic user,model=e1000"
+make run BOOT=bios BUILD=debug KVM=false QEMU_ARGS="-cpu max"
 
 # Hardware acceleration, with RDRAND exposed by the host
-make run-debug KVM=true QEMU_ARGS="-cpu host -nic user,model=e1000"
+make run BOOT=bios BUILD=debug KVM=true QEMU_ARGS="-cpu host"
 ```
 
 At the SAEOS prompt, try `ping -c 3 10.0.2.2` to reach QEMU's virtual gateway.
@@ -313,7 +310,7 @@ entropy with guest RDRAND disabled, enable **Drivers → VirtIO entropy**
 and use this QEMU command.
 
 ```sh
-make run-debug KVM=false QEMU_ARGS="-cpu max,-rdrand -nic user,model=e1000 -object rng-random,id=hostrng,filename=/dev/urandom -device virtio-rng-pci,rng=hostrng,disable-legacy=on"
+make run BOOT=bios BUILD=debug KVM=false QEMU_ARGS="-cpu max,-rdrand"
 ```
 
 If no entropy source is available, random reads report `ENODEV`. While
@@ -341,7 +338,7 @@ set the password for the SaeOS account `sae` and start the VM.
 
 ```sh
 make prep-sshd
-make run-sshd
+make run SSHD=true
 ```
 
 The setup asks for the new password in the Linux terminal with echo disabled.
@@ -349,7 +346,7 @@ It saves the Argon2id hash and per-VM keys under `target/ssh-dev`. Rerun
 `make prep-sshd` to change the password. The same credential works for SaeOS
 console login. The host's Linux account keeps its own credentials.
 
-`make run-sshd` forwards host `127.0.0.1:2222` to guest port `22` on the QEMU
+`make run SSHD=true` forwards host `127.0.0.1:2222` to guest port `22` on the QEMU
 user network. PID 1 supervises the service alongside getty. Once the guest
 prints `sshd: listening`, open a second terminal in the SaeOS repository on
 the Linux host. Run the following command and enter the password you chose
@@ -362,7 +359,7 @@ ssh -p 2222 -o PreferredAuthentications=password \
   -o StrictHostKeyChecking=yes sae@127.0.0.1
 ```
 
-Use `make run-debug SSHD=true` or `make run-uefi-debug SSHD=true` for the
+Use `make run BOOT=bios BUILD=debug SSHD=true` or `make run BUILD=debug SSHD=true` for the
 same setup with the regular debug runner options. The `saeos.sshd=on` boot
 flag also selects the private image with either debug target. SSH needs the
 e1000 network driver and a guest entropy source. Image provisioning uses

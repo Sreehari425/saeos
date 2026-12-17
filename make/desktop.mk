@@ -19,7 +19,7 @@ initramfs-rootless: initramfs-wayland desktop-probe
 
 DESKTOP_LLVM = SAEOS_CLANG=$(SAEOS_CLANG) SAEOS_AR=$(SAEOS_AR) bash $(C_SDK_SRC)/llvm/build.sh $(C_SDK) $(C_PORTS)/distfiles $(DESKTOP_DIR)/llvm
 
-.PHONY: sway-fetch sway-ports initramfs-sway initramfs-sway-test dev-sway
+.PHONY: sway-fetch sway-ports initramfs-sway initramfs-sway-test
 sway-fetch: wayland-fetch
 	bash $(DESKTOP_SRC)/fetch.sh $(DESKTOP_DIR)
 	$(DESKTOP_LLVM) fetch
@@ -33,6 +33,3 @@ initramfs-sway: initramfs-wayland sway-ports
 
 initramfs-sway-test: initramfs-wayland sway-ports desktop-probe
 	python3 $(DESKTOP_SRC)/image.py $(C_PORTS)/initramfs-wayland.cpio $(DESKTOP_DIR)/sway.cpio --sway --no-groups
-
-dev-sway: olddefconfig initramfs-sway desktop-kernels
-	INITRAMFS=$(DESKTOP_DIR)/initramfs-sway.cpio CMDLINE='' $(UEFI_TEST_IMAGE) -m 2G -display gtk $(DESKTOP_QEMU) $(QEMU_ARGS)

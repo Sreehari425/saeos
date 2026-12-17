@@ -57,11 +57,11 @@ Attach GDB by starting QEMU halted in one terminal and the debugger in
 another:
 
 ```sh
-make debug     # BIOS kernel, waits for GDB on :1234
-make gdb       # source-level: breaks at kernel_main_bios
+make debug BOOT=bios     # BIOS kernel, waits for GDB on :1234
+make gdb BOOT=bios       # source-level: breaks at kernel_main_bios
 ```
 
-`make debug-uefi` / `make gdb-uefi` work the same way at the assembly level
+`make debug` / `make gdb` work the same way at the assembly level
 (the UEFI build's debug info is PDB, which GDB cannot read); `ksym [addr]`
 in that session resolves addresses to source. The shell's `dmesg` shows the
 kernel log, and `loglevel debug` enables debug diagnostics at runtime. Use
