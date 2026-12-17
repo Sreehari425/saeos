@@ -6,7 +6,7 @@ GNU Make drives the native build and QEMU runners. No Nix installation
 is required. Install GNU Make, GNU coreutils, Bash, Python 3.11+, NASM,
 GNU binutils and the Rust nightly in [`rust-toolchain.toml`](../rust-toolchain.toml)
 with rust-src and the `x86_64-unknown-none` and `x86_64-unknown-uefi` targets.
-For interactive use, install QEMU and, for UEFI, OVMF. Set `OVMF_PATH` if
+For interactive use, install QEMU, e2fsprogs for disk creation and, for UEFI, OVMF. Set `OVMF_PATH` if
 the firmware is outside the standard search paths.
 
 ```sh
@@ -264,6 +264,9 @@ To restore the backup, copy `.config.old` to `.config` and run `make olddefconfi
 ## Optional Nix environment
 
 The flake provides the pinned Rust toolchain and the required build tools.
+Plain `nix build` now selects UEFI. Use `nix build .#bios` for the former default.
+Packages use `make defconfig` and the same Make installation and ISO targets
+as native builds. For Kani, Verus and Lean, enter `nix develop .#verification`.
 
 Build and run the BIOS image:
 
@@ -279,9 +282,23 @@ nix build .#uefi
 nix run .#uefi
 ```
 
-Both runners default to 1 GiB of RAM. Pass QEMU options after `--` to
-override it, for example `nix run .#uefi -- -m 2G`. Set `CMDLINE` to pass
-kernel options: `CMDLINE="loglevel=debug" nix run .#bios`.
+Plain `nix run` now boots UEFI. Both interfaces use [runtime.toml](../runtime.toml)
+for firmware and hardware defaults, including 2 GiB of memory and one CPU.
+Each creates a persistent 4 GiB sparse `target/disk.img` relative to the
+launch directory, even outside a checkout. Set `DISK=none` to disable it.
+Named firmware apps take precedence over `BOOT`. Environment variables
+override the shared settings. For example:
+
+```sh
+MEM=4G SMP=4 nix run
+CMDLINE="loglevel=debug" nix run .#bios
+NET=none DISK=none nix run .#uefi -- -display none
+```
+
+Disable managed devices before adding replacements. The launcher splits
+`QEMU_ARGS` using shell quoting without evaluating commands, then appends
+arguments after `--` verbatim. Set `SAEOS_PRINT_COMMAND=1` to inspect the
+runner command without starting QEMU or creating a disk.
 
 Git flakes use the default kernel configuration. Use `make run` for your
 local configuration and working tree. You can enter the pinned environment

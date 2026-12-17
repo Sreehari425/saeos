@@ -45,14 +45,14 @@ make verify VERIFY_MEMORY_MAX=6G
 make lean-check VERIFY_MEMORY_MAX=off
 ```
 
-These verification checks are opt-in and are not prerequisites of `make test`. The default Nix development shell supplies Kani and Verus but does not run proofs automatically.
+These verification checks are opt-in and are not prerequisites of `make test`. The Nix verification shell supplies Kani, Verus and Lean but does not run proofs automatically.
 
 ## Tool setup
 
-On supported `x86_64-linux` hosts, Kani and Verus are packaged directly in this project's Nix flake and included in the development shell:
+On supported `x86_64-linux` hosts, Kani and Verus are packaged directly in this project's Nix flake and included in the verification shell:
 
 ```sh
-nix develop
+nix develop .#verification
 make kani
 make verus-check
 ```

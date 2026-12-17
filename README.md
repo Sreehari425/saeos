@@ -9,10 +9,12 @@ boot and memory management to scheduling, userspace, and filesystems.
 With Nix, boot SaeOS in QEMU from the repository root:
 
 ```sh
-nix run .#bios
-# Or boot with UEFI
-nix run .#uefi
+nix run           # UEFI
+nix run .#bios    # BIOS
 ```
+
+Both create a persistent `target/disk.img` in the launch directory.
+Use `DISK=none nix run` to skip disk creation.
 
 A normal boot opens an interactive shell. Run `help` to see the available commands.
 

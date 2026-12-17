@@ -11,29 +11,7 @@ ifneq ($(LAUNCH_GOALS),)
 $(call check-choice,LAUNCH_GOALS,run dev debug)
 $(call check-choice,IMAGE,base dev gpu wayland sway openssl)
 $(call check-choice,BUILD,default debug)
-$(call check-choice,GPU,virtio virgl gop none)
-$(call check-choice,NET,e1000 none)
-$(call check-choice,RNG,true false)
 $(call check-choice,SSHD,true false)
-$(call check-choice,KVM,true false)
-$(call check-choice,SOUND_CARD,ac97 hda)
-ifeq ($(shell printf '%s\n' '$(subst ','"'"',$(SMP))' | grep -Ex '[1-9][0-9]*'),)
-$(error SMP must be a positive integer)
-endif
-ifeq ($(shell printf '%s\n' '$(subst ','"'"',$(MEM))' | grep -Ex '[1-9][0-9]*[kKmMgGtTpPeE]?'),)
-$(error MEM must be a positive QEMU memory size such as 2G)
-endif
-ifeq ($(GPU),gop)
-$(call check-choice,BOOT,uefi)
-endif
-ifneq ($(filter wayland sway,$(IMAGE)),)
-$(call check-choice,BOOT,uefi)
-$(call check-choice,GPU,virtio virgl gop)
-endif
-ifneq ($(DEBUG_SSH),)
-$(call check-choice,IMAGE,base)
-$(call check-choice,NET,e1000)
-endif
 endif
 
 IMAGE_TARGET_base = $(DEBUG_INITRAMFS)
@@ -57,14 +35,13 @@ LAUNCH_DEV = $(and $(filter dev,$(IMAGE)),$(filter-out debug,$(LAUNCH_GOALS)),$(
 LAUNCH_PROFILE = $(if $(LAUNCH_DEV),$(DEV_KERNEL_PROFILE),dev)
 LAUNCH_KERNEL = $(call kernel-file,$(BOOT),$(LAUNCH_PROFILE))
 
-run dev debug: olddefconfig $(IMAGE_TARGET_$(IMAGE)) $(DISK_DEP)
-	@set -e; features="$(FEATURES)"; \
-	for driver in $(LAUNCH_DRIVERS); do \
-		case ",$$features," in *,"$$driver",*) continue ;; \
-			*,virtio-gpu-virgl,*) [ "$$driver" != virtio-gpu ] || continue ;; \
-		esac; \
-		echo "warning: $$driver disabled in .config (see make menuconfig)" >&2; \
-	done
+LAUNCH_SELECTION = $(BOOT) $(LAUNCH_GOALS) $(IMAGE) $(if $(DEBUG_SSH),true,false) $(LAUNCH_KERNEL)
+
+.PHONY: check-launch
+check-launch:
+	@$(LAUNCHER) check $(LAUNCH_SELECTION)
+
+run dev debug: check-launch olddefconfig $(IMAGE_TARGET_$(IMAGE))
 	$(call build-kernel,$(BOOT),$(LAUNCH_PROFILE))
-	INITRAMFS='$(IMAGE_FILE_$(IMAGE))' CMDLINE='$(strip $(IMAGE_CMD_$(IMAGE)) $(DEBUG_CMDLINE))' \
-		$(DEBUG_RUNNER) ./scripts/runner-$(BOOT)-x86_64.sh $(LAUNCH_KERNEL) $(LAUNCH_ARGS)
+	SAEOS_FEATURES='$(FEATURES)' INITRAMFS='$(IMAGE_FILE_$(IMAGE))' CMDLINE='$(strip $(IMAGE_CMD_$(IMAGE)) $(DEBUG_CMDLINE))' \
+		$(LAUNCHER) make $(LAUNCH_SELECTION)

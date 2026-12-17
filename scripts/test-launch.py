@@ -1,4 +1,6 @@
 """Check Make launch selection without building or starting a guest."""
+import os
+import shlex
 import subprocess
 import unittest
 
@@ -8,6 +10,20 @@ def dry(*args, valid=True):
         ["make", "-n", "KVM=false", "FEATURES=serial", *args],
         capture_output=True, text=True,
     )
+    if (result.returncode == 0) != valid:
+        raise AssertionError((args, result.stderr))
+    output = result.stdout.strip()
+    if args and args[0] in ("run", "dev", "debug") and valid:
+        output += "\n" + preview(*args)
+    return output
+
+
+def preview(*args, valid=True):
+    skip = ("olddefconfig", "initramfs", "initramfs-dev", "initramfs-dev-gnu",
+            "initramfs-wayland", "initramfs-sway", "initramfs-openssl", "ssh-dev-image")
+    result = subprocess.run(
+        ["make", "-s", *["-o"+name for name in skip], "build-kernel=", "FEATURES=serial",
+         "SAEOS_PRINT_COMMAND=1", "KVM=false", *args], capture_output=True, text=True)
     if (result.returncode == 0) != valid:
         raise AssertionError((args, result.stderr))
     return result.stdout.strip()
@@ -61,10 +77,30 @@ class LaunchTests(unittest.TestCase):
         self.assertIn("run-qemu-ssh.sh", dry("run", "SSHD=true"))
         self.assertIn("initramfs-dev-gnu.cpio", dry("dev", "GNU_CORE_UTILS=y"))
 
+    def test_package_parity(self):
+        for boot in ("bios", "uefi"):
+            for settings in ({}, {"MEM":"3G","GPU":"none","DISK":"none","NET":"none","SMP":"4"},
+                             {"SOUND":"pa","SOUND_CARD":"hda","RNG":"false","GPU":"virgl"}):
+                native = preview("run","BOOT="+boot,*[k+"="+v for k,v in settings.items()])
+                packaged = subprocess.check_output(
+                    ["python3","scripts/launch.py","package",boot,"/example"],
+                    env={**os.environ,**settings,"KVM":"false","SAEOS_PRINT_COMMAND":"1"},text=True)
+                self.assertEqual(shlex.split(native)[2:],shlex.split(packaged)[2:])
+
+    def test_raw_arguments(self):
+        command = subprocess.check_output(
+            ["python3", "scripts/launch.py", "package", "uefi", "/example",
+             "-name", "two words"],
+            env={**os.environ, "SAEOS_PRINT_COMMAND":"1",
+                 "QEMU_ARGS":'-display none -serial "file:a b"'},
+            text=True)
+        self.assertEqual(shlex.split(command)[-6:],
+                         ["-display","none","-serial","file:a b","-name","two words"])
+
     def test_rejections(self):
         for args in ("BOOT=bios GPU=gop", "BOOT=bios IMAGE=sway", "SSHD=true NET=none",
                      "SMP=0", "MEM=bad", "GPU=bad", "IMAGE=missing", "BUILD=bad"):
-            dry("run", *args.split(), valid=False)
+            preview("run", *args.split(), valid=False)
             dry("help", *args.split())
 
 
