@@ -2,8 +2,22 @@ RATCONF := cargo run --quiet -p ratconf --
 KERNEL := saeos
 BIOS_TARGET := x86_64-unknown-none
 UEFI_TARGET := x86_64-unknown-uefi
-FEATURES = $(shell if [ -f .config ]; then cargo run --quiet -p ratconf -- features 2>/dev/null; fi)
-FEATURE_ARGS = $(if $(FEATURES),--features $(FEATURES),)
+BOOT ?= uefi
+check-choice = $(if $(and $(filter 1,$(words $($1))),$(filter $2,$($1))),,$(error $1 must be one of [$2], got '$($1)'))
+
+# Fetch the selection once, after olddefconfig has finished. A Ratconf
+# failure must never silently become a kernel with no configured features.
+define read-features
+$(eval FEATURES := $(shell $(RATCONF) features))$(if $(filter-out 0,$(.SHELLSTATUS)),$(error Cannot resolve kernel features))$(FEATURES)
+endef
+FEATURES = $(read-features)
+FEATURE_ARGS = $(if $(FEATURES),--features $(FEATURES))
+
+# Firmware names are also the public kernel targets.
+kernel-target = $(if $(filter uefi,$1),$(UEFI_TARGET),$(BIOS_TARGET))
+profile-dir = $(if $(filter dev,$1),debug,$1)
+kernel-file = target/$(call kernel-target,$1)/$(call profile-dir,$2)/$(KERNEL)$(if $(filter uefi,$1),.efi)
+build-kernel = cargo build -p $(KERNEL) --profile $2 --target $(call kernel-target,$1) $(FEATURE_ARGS)
 
 # The initramfs (built from initramfs.toml) and kernel command line given to
 # the run and debug targets: make run BOOT=bios BUILD=debug CMDLINE="loglevel=debug".
@@ -23,7 +37,7 @@ DEV_INITRAMFS_GNU_IMAGE := target/initramfs-dev-gnu.cpio
 DEV_INITRAMFS_IMAGE := $(if $(GNU_CORE_UTILS_ENABLED),$(DEV_INITRAMFS_GNU_IMAGE),$(DEV_INITRAMFS_BASE_IMAGE))
 DEV_INITRAMFS_TARGET := $(if $(GNU_CORE_UTILS_ENABLED),initramfs-dev-gnu,initramfs-dev)
 DEV_KERNEL_PROFILE ?= dev-kernel
-DEV_KERNEL_DIR = $(if $(filter dev,$(DEV_KERNEL_PROFILE)),debug,$(DEV_KERNEL_PROFILE))
+DEV_KERNEL_DIR = $(call profile-dir,$(DEV_KERNEL_PROFILE))
 INITRAMFS_TEST_IMAGE := target/initramfs-test.cpio
 CMDLINE ?=
 SSH_DEV_DIR := target/ssh-dev

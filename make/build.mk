@@ -1,10 +1,12 @@
-all: bios
+# Only the default build selects a firmware implicitly.
+ifneq ($(filter all,$(or $(MAKECMDGOALS),all)),)
+$(call check-choice,BOOT,bios uefi)
+endif
 
-bios: olddefconfig
-	nix build path:.#bios
+all: $(BOOT) $(INITRAMFS_TARGET)
 
-uefi: olddefconfig
-	nix build path:.#uefi
+bios uefi: olddefconfig
+	$(call build-kernel,$@,dev)
 
 asm: asm-bios asm-uefi
 

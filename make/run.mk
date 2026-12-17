@@ -4,7 +4,6 @@ IMAGE ?= $(if $(filter dev,$(LAUNCH_GOALS)),dev,base)
 BUILD ?= default
 
 # Validate only explicit interactive requests. Other targets have their own machines.
-check-choice = $(if $(and $(filter 1,$(words $($1))),$(filter $2,$($1))),,$(error $1 must be one of [$2], got '$($1)'))
 ifneq ($(filter gdb,$(MAKECMDGOALS))$(LAUNCH_GOALS),)
 $(call check-choice,BOOT,bios uefi)
 endif

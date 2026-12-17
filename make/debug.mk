@@ -1,6 +1,6 @@
 gdb:
 ifeq ($(BOOT),bios)
-	gdb -x scripts/gdbinit target/$(BIOS_TARGET)/debug/$(KERNEL)
+	gdb -x scripts/gdbinit $(call kernel-file,bios,dev)
 else
 	gdb -x scripts/gdbinit-uefi
 endif
