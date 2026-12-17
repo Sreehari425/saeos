@@ -33,7 +33,6 @@ MULTI_GPU_B = -device virtio-gpu$(1)-pci,id=saeos-gpu-b,addr=0x06,disable-legacy
 VIRGL_GPU := -vga none $(call MULTI_GPU_B,-gl) -device VGA,addr=0x04 $(MULTI_GPU_A_DEVICE)
 
 # Interactive hardware only. Tests compose their own device lists.
-BOOT ?= uefi
 MEM ?= $(if $(filter file,$(origin RUN_MEM)),2G,$(RUN_MEM))
 SMP ?= 1
 GPU ?= virtio

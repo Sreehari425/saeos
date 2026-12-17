@@ -14,6 +14,25 @@ def dry(*args, valid=True):
 
 
 class LaunchTests(unittest.TestCase):
+    def test_native_builds(self):
+        for goal in ("all", "bios", "uefi", "iso", "run", "dev", "debug", "mrproper"):
+            with self.subTest(goal=goal):
+                self.assertNotRegex(dry(goal), r"\bnix(?:-|\s)")
+        self.assertIn("target/images/uefi/EFI/BOOT/BOOTX64.EFI", dry())
+        self.assertIn("target/images/bios/saeos.bin", dry("BOOT=bios"))
+        self.assertIn("--target x86_64-unknown-none", dry("bios", "BOOT=uefi"))
+        self.assertIn("--target x86_64-unknown-uefi", dry("uefi", "BOOT=bios"))
+        self.assertNotIn("result", dry("mrproper"))
+        dry("image", "BOOT=bad", valid=False)
+
+    def test_profiles(self):
+        self.assertIn("--profile dev-kernel ", dry("dev"))
+        for args in [("run",), ("dev", "BUILD=debug"), ("debug", "IMAGE=dev")]:
+            output = dry(*args)
+            self.assertIn("--profile dev ", output)
+            self.assertIn("runner-uefi-x86_64.sh target/x86_64-unknown-uefi/debug/saeos.efi", output)
+        self.assertNotIn("-S -gdb", dry("run", "BUILD=debug"))
+
     def test_common_machine(self):
         for action in ("run", "dev", "debug"):
             command = dry(action).splitlines()[-1]

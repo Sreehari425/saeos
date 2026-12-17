@@ -1,8 +1,6 @@
 ISO_IMAGE := target/saeos.iso
-iso: olddefconfig initramfs
-	cargo build -p $(KERNEL) --target $(BIOS_TARGET) $(FEATURE_ARGS)
-	cargo build -p $(KERNEL) --target $(UEFI_TARGET) $(FEATURE_ARGS)
-	CMDLINE='$(CMDLINE)' ./scripts/make-iso.sh target/$(BIOS_TARGET)/debug/$(KERNEL) target/$(UEFI_TARGET)/debug/$(KERNEL).efi $(INITRAMFS_IMAGE) $(ISO_IMAGE)
+iso: bios uefi $(INITRAMFS_TARGET)
+	CMDLINE='$(CMDLINE)' ./scripts/make-iso.sh $(call kernel-file,bios,dev) $(call kernel-file,uefi,dev) $(INITRAMFS_IMAGE) $(ISO_IMAGE)
 
 # Publish PXE files separately from the long-running LAN server.
 BOOT_TYPE ?= bios
@@ -17,23 +15,15 @@ $(error BOOT_TYPE must be bios or uefi, got '$(BOOT_TYPE)')
 endif
 endif
 endif
-ifeq ($(BOOT_TYPE),uefi)
-NETBOOT_TARGET := $(UEFI_TARGET)
-NETBOOT_KERNEL_SUFFIX := .efi
-NETBOOT_TEST_FEATURES := $(UEFI_TEST_FEATURES)
-else
-NETBOOT_TARGET := $(BIOS_TARGET)
-NETBOOT_KERNEL_SUFFIX :=
-NETBOOT_TEST_FEATURES := $(BIOS_TEST_FEATURES)
-endif
+NETBOOT_TARGET := $(call kernel-target,$(BOOT_TYPE))
+NETBOOT_TEST_FEATURES := $(if $(filter uefi,$(BOOT_TYPE)),$(UEFI_TEST_FEATURES),$(BIOS_TEST_FEATURES))
 NETBOOT_INITRAMFS_TARGET := $(if $(IS_DEV_ENABLED),$(DEV_INITRAMFS_TARGET),$(INITRAMFS_TARGET))
 NETBOOT_INITRAMFS_IMAGE := $(if $(IS_DEV_ENABLED),$(DEV_INITRAMFS_IMAGE),$(INITRAMFS_IMAGE))
-ifeq ($(IS_DEV_ENABLED),)
-NETBOOT_KERNEL := target/$(NETBOOT_TARGET)/debug/$(KERNEL)$(NETBOOT_KERNEL_SUFFIX)
-NETBOOT_KERNEL_BUILD = cargo build -p $(KERNEL) --target $(NETBOOT_TARGET) $(FEATURE_ARGS)
-else
-NETBOOT_KERNEL := target/$(NETBOOT_TARGET)/$(DEV_KERNEL_DIR)/$(KERNEL)$(NETBOOT_KERNEL_SUFFIX)
-NETBOOT_KERNEL_BUILD = cargo build -p $(KERNEL) --profile $(DEV_KERNEL_PROFILE) --target $(NETBOOT_TARGET) $(FEATURE_ARGS) --features e1000,rtc,virtio-rng,virtio-blk
+NETBOOT_PROFILE := $(if $(IS_DEV_ENABLED),$(DEV_KERNEL_PROFILE),dev)
+NETBOOT_KERNEL := $(call kernel-file,$(BOOT_TYPE),$(NETBOOT_PROFILE))
+NETBOOT_KERNEL_BUILD = $(call build-kernel,$(BOOT_TYPE),$(NETBOOT_PROFILE))
+ifneq ($(IS_DEV_ENABLED),)
+NETBOOT_KERNEL_BUILD += --features e1000,rtc,virtio-rng,virtio-blk
 endif
 ifeq ($(SWAY),y)
 ifneq ($(filter netboot netboot-serve netboot-test,$(MAKECMDGOALS)),)

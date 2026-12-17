@@ -4,7 +4,6 @@ IMAGE ?= $(if $(filter dev,$(LAUNCH_GOALS)),dev,base)
 BUILD ?= default
 
 # Validate only explicit interactive requests. Other targets have their own machines.
-check-choice = $(if $(and $(filter 1,$(words $($1))),$(filter $2,$($1))),,$(error $1 must be one of [$2], got '$($1)'))
 ifneq ($(filter gdb,$(MAKECMDGOALS))$(LAUNCH_GOALS),)
 $(call check-choice,BOOT,bios uefi)
 endif
@@ -52,25 +51,20 @@ IMAGE_FILE_openssl = target/initramfs-openssl.cpio
 IMAGE_CMD_gpu = saeos.tty=shared init=/bin/sh
 IMAGE_CMD_wayland = saeos.tty=shared XDG_RUNTIME_DIR=/run/user/0
 
-LAUNCH_TARGET = $(if $(filter uefi,$(BOOT)),$(UEFI_TARGET),$(BIOS_TARGET))
+# Only the development image normally uses the optimized development
+# profile. A debug launch or BUILD=debug always selects Cargo's dev profile.
 LAUNCH_DEV = $(and $(filter dev,$(IMAGE)),$(filter-out debug,$(LAUNCH_GOALS)),$(filter default,$(BUILD)))
-LAUNCH_DIR = $(if $(LAUNCH_DEV),$(DEV_KERNEL_DIR),debug)
-LAUNCH_KERNEL = target/$(LAUNCH_TARGET)/$(LAUNCH_DIR)/$(KERNEL)$(if $(filter uefi,$(BOOT)),.efi)
-# Nix packages include their own normal initramfs.
-USE_NIX := $(and $(filter run,$(LAUNCH_GOALS)),$(filter base,$(IMAGE)),$(filter default,$(BUILD)),$(if $(DEBUG_SSH)$(GNU_CORE_UTILS_ENABLED),,yes))
+LAUNCH_PROFILE = $(if $(LAUNCH_DEV),$(DEV_KERNEL_PROFILE),dev)
+LAUNCH_KERNEL = $(call kernel-file,$(BOOT),$(LAUNCH_PROFILE))
 
-run dev debug: olddefconfig $(if $(USE_NIX),,$(IMAGE_TARGET_$(IMAGE))) $(DISK_DEP)
-	@set -e; features="$$($(RATCONF) features)"; \
+run dev debug: olddefconfig $(IMAGE_TARGET_$(IMAGE)) $(DISK_DEP)
+	@set -e; features="$(FEATURES)"; \
 	for driver in $(LAUNCH_DRIVERS); do \
 		case ",$$features," in *,"$$driver",*) continue ;; \
 			*,virtio-gpu-virgl,*) [ "$$driver" != virtio-gpu ] || continue ;; \
 		esac; \
 		echo "warning: $$driver disabled in .config (see make menuconfig)" >&2; \
 	done
-ifneq ($(USE_NIX),)
-	CMDLINE='$(CMDLINE)' bash scripts/nix-launch.sh $(BOOT) $(LAUNCH_ARGS)
-else
-	cargo build -p $(KERNEL) $(if $(LAUNCH_DEV),--profile $(DEV_KERNEL_PROFILE)) --target $(LAUNCH_TARGET) $(FEATURE_ARGS)
+	$(call build-kernel,$(BOOT),$(LAUNCH_PROFILE))
 	INITRAMFS='$(IMAGE_FILE_$(IMAGE))' CMDLINE='$(strip $(IMAGE_CMD_$(IMAGE)) $(DEBUG_CMDLINE))' \
 		$(DEBUG_RUNNER) ./scripts/runner-$(BOOT)-x86_64.sh $(LAUNCH_KERNEL) $(LAUNCH_ARGS)
-endif
