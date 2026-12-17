@@ -4,6 +4,7 @@
 result
 /result
 /.config
+/.config.old
 /.config.cargo.toml
 /defconfig.toml
 /initramfs/output.wav

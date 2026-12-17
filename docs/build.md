@@ -243,9 +243,26 @@ which kernel features are enabled for a particular build.
 ```sh
 make menuconfig    # Configure interactively
 make defconfig     # Use the normal default configuration
+make randconfig    # Replace .config with randomized Boolean options
 make tinyconfig    # Use a minimal configuration
 make olddefconfig  # Refresh an existing configuration
 make savedefconfig # Save the current minimal configuration
 ```
 
 The checked-in configuration templates live in [`configs/`](../configs/).
+
+### Reproducing a random configuration
+
+Run `make randconfig` to assign each Boolean independently with equal
+probability, including test-only options. This replaces the active configuration,
+backs up the previous one to `.config.old` and refreshes `.config.cargo.toml`.
+The printed seed reproduces the same selection on the same option set.
+
+```sh
+make randconfig KCONFIG_SEED=0xDEADBEEF
+make check
+```
+
+Seeds are unsigned 32-bit decimal or hexadecimal integers. Cargo resolves
+feature dependencies. Random configurations can fail compilation or boot.
+To restore the backup, copy `.config.old` to `.config` and run `make olddefconfig`.

@@ -12,3 +12,7 @@ olddefconfig:
 
 savedefconfig:
 	$(RATCONF) savedefconfig
+
+.PHONY: randconfig
+randconfig:
+	$(RATCONF) randconfig

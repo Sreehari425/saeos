@@ -1,3 +1,5 @@
+mod randconfig;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
@@ -62,6 +64,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     match command.as_str() {
         "menuconfig" => menuconfig(&root, &modules)?,
+        "randconfig" => randconfig::generate(&root, &modules)?,
         "defconfig" => write_named_config(&root, &modules, "configs/defconfig.toml")?,
         "tinyconfig" => write_named_config(&root, &modules, "configs/tinyconfig.toml")?,
         "olddefconfig" => olddefconfig(&root, &modules)?,
@@ -78,6 +81,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 fn print_help() {
     println!("ratconf commands:");
     println!("  menuconfig     open the TUI");
+    println!("  randconfig     replace .config with random values (optional KCONFIG_SEED)");
     println!("  defconfig      write default config");
     println!("  tinyconfig     write tiny config");
     println!("  olddefconfig   preserve existing values and fill new defaults");
