@@ -16,5 +16,5 @@ TEST_MEM ?= 6G
 TEST_CMDLINE := loglevel=info saeos.test=boot
 QEMU_TEST := INITRAMFS=$(INITRAMFS_TEST_IMAGE) CMDLINE='$(TEST_CMDLINE)' ./scripts/run-qemu-test.sh
 # Every QEMU test runs one of these (options after the kernel go to QEMU).
-BIOS_TEST_IMAGE := ./scripts/runner-bios-x86_64.sh target/$(BIOS_TARGET)/debug/$(KERNEL) $(ACCEL_ARGS)
-UEFI_TEST_IMAGE := ./scripts/runner-uefi-x86_64.sh target/$(UEFI_TARGET)/debug/$(KERNEL).efi $(ACCEL_ARGS)
+BIOS_TEST_IMAGE = ./scripts/runner-bios-x86_64.sh target/$(BIOS_TARGET)/debug/$(KERNEL) $(ACCEL_ARGS)
+UEFI_TEST_IMAGE = ./scripts/runner-uefi-x86_64.sh target/$(UEFI_TARGET)/debug/$(KERNEL).efi $(ACCEL_ARGS)

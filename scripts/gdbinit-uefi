@@ -1,10 +1,10 @@
-# GDB setup for the UEFI kernel (used by `make gdb-uefi`; start QEMU with
-# `make debug-uefi` first).
+# GDB setup for the UEFI kernel (used by `make gdb`; start QEMU with
+# `make debug` first).
 #
 # The UEFI target emits CodeView/PDB debug info, which GDB cannot read, so
 # debugging here is at the assembly level. `ksym [address]` (default: $pc)
 # resolves an address to function and line through scripts/symbolize.sh.
-# For source-level stepping, use the BIOS build (`make debug` / `make gdb`).
+# For source-level stepping, use the BIOS build (`make debug BOOT=bios` / `make gdb BOOT=bios`).
 set pagination off
 set confirm off
 set disassembly-flavor intel

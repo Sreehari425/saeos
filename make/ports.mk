@@ -9,7 +9,7 @@ SAEOS_NM ?= llvm-nm
 MKHEADERS := cargo run --quiet -p mkheaders --
 
 .PHONY: c-sdk c-sdk-test nasm-port make-port nasm-port-test make-port-test c-port-fixture
-.PHONY: initramfs-dev run-dev run-dev-uefi native-toolchain dev-tools
+.PHONY: initramfs-dev native-toolchain dev-tools
 headers_install:
 	$(MKHEADERS) --output $(C_SDK)/include
 
@@ -123,7 +123,7 @@ doas-port: dynamic-sdk
 	@readelf -d $(C_PORTS)/opendoas/bin/doas | grep -q 'libc.so.1'
 	@test "$$(readelf -d $(C_PORTS)/opendoas/bin/doas | grep -c '(NEEDED)')" = 1
 
-.PHONY: wayland-abi-test wayland-fetch wayland-ports initramfs-wayland dev-wayland wayland-test
+.PHONY: wayland-abi-test wayland-fetch wayland-ports initramfs-wayland wayland-test
 wayland-abi-test: dynamic-sdk
 	mkdir -p $(C_SDK)/tests
 	SAEOS_CLANG=$(SAEOS_CLANG) $(C_SDK)/saeos-cc -pie -O2 $(C_SDK_SRC)/wayland/wayland-abi-test.c -o $(C_SDK)/tests/wayland-abi-test
@@ -147,11 +147,6 @@ else
 initramfs-wayland: initramfs-gnu wayland-ports
 	$(MKINITRAMFS) build target/initramfs-gnu.toml --add-manifest $(C_SDK_SRC)/wayland/wayland-initramfs.toml -o $(C_PORTS)/initramfs-wayland.cpio
 endif
-
-dev-wayland: olddefconfig initramfs-wayland
-	cargo build -p $(KERNEL) --target $(UEFI_TARGET) --features $(UEFI_TEST_FEATURES),rtc,virtio-gpu,gpm
-	INITRAMFS=$(C_PORTS)/initramfs-wayland.cpio CMDLINE='saeos.tty=shared XDG_RUNTIME_DIR=/run/user/0' \
-		./scripts/runner-uefi-x86_64.sh target/$(UEFI_TARGET)/debug/$(KERNEL).efi -m 2G -smp 2 -vga std -display gtk $(MULTI_GPU_A_DEVICE) $(QEMU_ARGS)
 
 wayland-test: initramfs-wayland
 	cargo build -p $(KERNEL) --target $(BIOS_TARGET) --features $(BIOS_TEST_FEATURES),rtc,user-test,virtio-gpu,gpm
@@ -201,7 +196,7 @@ make-port-test: nasm-port make-port c-port-fixture
 		./scripts/run-qemu-test.sh $(BIOS_TEST_IMAGE) -m 1G -smp 2
 
 # OpenSSL is opt-in: normal userspace/image targets never download its sources.
-.PHONY: openssl-port openssl-ca openssl-userspace initramfs-openssl run-openssl run-openssl-uefi openssl-test
+.PHONY: openssl-port openssl-ca openssl-userspace initramfs-openssl openssl-test
 openssl-port: c-sdk
 	SAEOS_AR=$(SAEOS_AR) bash userspace/c-sdk/openssl/build.sh $(C_SDK) $(C_PORTS)
 	./scripts/check-user-elf.sh $(C_PORTS)/bin/openssl
@@ -217,15 +212,6 @@ initramfs-openssl: userspace openssl-userspace openssl-ca
 	python3 scripts/openssl-image.py
 	$(MKINITRAMFS) build target/openssl-image.toml -o target/initramfs-openssl.cpio
 
-OPENSSL_NET ?= -nic user,model=e1000
-
-run-openssl: olddefconfig initramfs-openssl $(DISK_DEP)
-	cargo build -p $(KERNEL) --target $(BIOS_TARGET) $(FEATURE_ARGS) --features e1000,rtc,virtio-blk
-	INITRAMFS=target/initramfs-openssl.cpio CMDLINE='$(CMDLINE)' ./scripts/runner-bios-x86_64.sh target/$(BIOS_TARGET)/debug/$(KERNEL) -m $(RUN_MEM) $(ACCEL_ARGS) $(OPENSSL_NET) $(DISK_ARGS) $(QEMU_ARGS)
-
-run-openssl-uefi: olddefconfig initramfs-openssl $(DISK_DEP)
-	cargo build -p $(KERNEL) --target $(UEFI_TARGET) $(FEATURE_ARGS) --features e1000,rtc,virtio-blk
-	INITRAMFS=target/initramfs-openssl.cpio CMDLINE='$(CMDLINE)' ./scripts/runner-uefi-x86_64.sh target/$(UEFI_TARGET)/debug/$(KERNEL).efi -m $(RUN_MEM) $(ACCEL_ARGS) $(OPENSSL_NET) $(DISK_ARGS) $(QEMU_ARGS)
 
 LUA_DISTFILE := $(C_PORTS)/distfiles/lua-5.4.9.tar.gz
 

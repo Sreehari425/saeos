@@ -1,5 +1,5 @@
-# GDB setup for the BIOS kernel (used by `make gdb`; start QEMU with
-# `make debug` first). The ELF is linked at its runtime addresses, so
+# GDB setup for the BIOS kernel (used by `make gdb BOOT=bios`; start QEMU with
+# `make debug BOOT=bios` first). The ELF is linked at its runtime addresses, so
 # source-level debugging works directly.
 set pagination off
 set confirm off

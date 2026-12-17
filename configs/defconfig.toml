@@ -22,6 +22,10 @@ serial = true
 framebuffer = true
 vga_text = true
 keyboard = true
+gpm = true
+virtio_blk = true
+virtio_rng = true
+virtio_gpu = true
 bochs_vbe = true
 e1000 = true
 

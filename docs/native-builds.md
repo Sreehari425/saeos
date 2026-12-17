@@ -1,10 +1,10 @@
 # Native C development, Lua, and Bash
 
-`make run-dev` boots the BIOS development image. Use `make run-dev-uefi` for
+`make dev BOOT=bios` boots the BIOS development image. Use `make dev` for
 UEFI. The host needs Clang, LLD, LLVM archive tools, CMake, Ninja, GNU Make,
 Perl, curl, patch, xz, QEMU, and the project's Rust toolchain. The first host build
 downloads and builds the pinned tools. Use `SAEOS_LLVM_JOBS` to limit build
-parallelism and `RUN_MEM` to override the default 4 GiB guest memory.
+parallelism and `MEM` to override the default 2 GiB guest memory.
 
 Both development runners default to `DEV_KERNEL_PROFILE=dev-kernel`. This
 builds the kernel at optimization level 2 with debug information, debug
@@ -784,7 +784,7 @@ under `/usr/share/saeos-dev/coreutils/` and an in-guest bootstrap script at
 compiled natively inside SaeOS with guest `cc` as a dynamically linked PIE
 executable against `/lib/libc.so.1` and `/lib/ld-saeos-x86_64.so.1`.
 
-Boot the development image (`make run-dev`), then run:
+Boot the development image (`make dev BOOT=bios`), then run:
 
 ```sh
 cd /usr/share/saeos-dev
@@ -843,10 +843,10 @@ To boot SaeOS with dynamically linked GNU Coreutils 9.7 directly in `/bin`
 pass `GNU_CORE_UTILS=y` to any run target:
 
 ```sh
+make run BOOT=bios GNU_CORE_UTILS=y
 make run GNU_CORE_UTILS=y
-make run-uefi GNU_CORE_UTILS=y
-make run-debug GNU_CORE_UTILS=y
-make run-dev GNU_CORE_UTILS=y
+make run BOOT=bios BUILD=debug GNU_CORE_UTILS=y
+make dev BOOT=bios GNU_CORE_UTILS=y
 ```
 
 When enabled, SaeOS skips its overlapping Rust coreutils (`ls`, `cat`, `echo`,
