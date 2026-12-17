@@ -20,6 +20,7 @@ path = [
     "docs/**",
     "flake.lock",
     "flake.nix",
+    "nix/**",
     "initramfs.toml",
     "initramfs/**",
     "kernel/**",

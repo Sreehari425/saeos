@@ -52,7 +52,7 @@ These verification checks are opt-in and are not prerequisites of `make test`. T
 On supported `x86_64-linux` hosts, Kani and Verus are packaged directly in this project's Nix flake and included in the development shell:
 
 ```sh
-nix develop
+nix develop .#verification
 make kani
 make verus-check
 ```
