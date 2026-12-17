@@ -77,8 +77,8 @@ cross=(-DCMAKE_TOOLCHAIN_FILE="$port/cross.cmake" -DCMAKE_INSTALL_LIBDIR=lib
 
 if [[ ${4:-} != desktop ]]; then
 cmake -S "$src/llvm" -B "$work/host" "${common[@]}" -DLLVM_ENABLE_PROJECTS=clang \
-    -DCMAKE_C_COMPILER="$SAEOS_CLANG" -DCMAKE_CXX_COMPILER="$SAEOS_CLANGXX" \
-    -DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld
+    -DCMAKE_C_COMPILER="${SAEOS_HOST_CC:-$SAEOS_CLANG}" -DCMAKE_CXX_COMPILER="${SAEOS_HOST_CXX:-$SAEOS_CLANGXX}" \
+    -DCMAKE_EXE_LINKER_FLAGS="-fuse-ld=lld ${SAEOS_HOST_LDFLAGS:-}"
 cmake --build "$work/host" --parallel "$jobs" --target llvm-min-tblgen llvm-tblgen clang-tblgen
 fi
 

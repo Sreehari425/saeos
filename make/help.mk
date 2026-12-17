@@ -3,7 +3,7 @@ help:
 	@echo "  run | dev | debug (wait for make gdb)    BOOT=uefi|bios BUILD=debug"
 	@echo "  IMAGE=base|dev|gpu|wayland|sway|openssl  SSHD=true (base only)"
 	@echo "  MEM=2G SMP=1 GPU=virtio|virgl|gop|none NET=e1000|none RNG=true|false"
-	@echo "  DISK=target/disk.img|none SOUND=pipewire KVM=true|false CMDLINE= QEMU_ARGS="
+	@echo "  DISK=target/disk.img|none SOUND=pipewire KVM=auto|true|false CMDLINE= QEMU_ARGS="
 	@echo "  make dev IMAGE=gpu GPU=virgl    make dev IMAGE=sway GPU=gop"
 	@echo "  openssl-port initramfs-openssl openssl-test (opt-in)"
 	@echo "  GNU_CORE_UTILS=y (base, dev, wayland, sway and netboot)"

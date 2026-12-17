@@ -3,6 +3,8 @@
 set -euo pipefail
 : "${SAEOS_SYSROOT:?SAEOS_SYSROOT must point to staged Wayland sysroot}"
 export PKG_CONFIG_DIR=
+# The host shell can advertise incompatible libraries ahead of the guest sysroot.
+export PKG_CONFIG_PATH=
 export PKG_CONFIG_LIBDIR="$SAEOS_SYSROOT/usr/lib/pkgconfig:$SAEOS_SYSROOT/usr/share/pkgconfig"
 export PKG_CONFIG_SYSROOT_DIR="$SAEOS_SYSROOT"
 exec pkg-config "$@"

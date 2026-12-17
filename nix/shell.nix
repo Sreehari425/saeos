@@ -22,6 +22,8 @@ let
           gnupatch
           cmake
           glib.dev
+          glib.bin
+          openssl.bin
           gperf
           ncurses
           meson
@@ -42,13 +44,29 @@ let
           e2fsprogs
           file
           which
+          hostname
           unzip
           zip
           bc
+          perl
+          bison
+          flex
+          gettext
+          autoconf
+          automake
+          libtool
+          texinfo
+          zstd
           ffmpeg
         ]
+        ++ pkgs.lib.optional pkgs.stdenv.hostPlatform.isLinux pkgs.kmod
         ++ extra
         ++ deps.isoTools;
+      PKG_CONFIG_PATH_FOR_BUILD = "${pkgs.wayland-scanner.dev}/lib/pkgconfig";
+      # Host TableGen needs the Nix sysroot. Guest builds use unwrapped Clang.
+      SAEOS_HOST_CC = "${pkgs.llvmPackages.clang}/bin/clang";
+      SAEOS_HOST_CXX = "${pkgs.llvmPackages.clang}/bin/clang++";
+      SAEOS_HOST_LDFLAGS = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux "-Wl,-rpath,${pkgs.stdenv.cc.cc.lib}/lib";
       shellHook = ''
         # The UEFI runner needs firmware; keep a user-provided path.
         export OVMF_PATH="''${OVMF_PATH:-${pkgs.OVMF.fd}/FV/OVMF.fd}"

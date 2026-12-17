@@ -46,10 +46,14 @@ let
         runHook postInstall
       '';
     };
+  firmwareImages = {
+    bios = build "bios";
+    uefi = build "uefi";
+  };
+  defaults = builtins.fromTOML (builtins.readFile ../runtime.toml);
 in
-rec {
-  bios = build "bios";
-  uefi = build "uefi";
+firmwareImages
+// {
   iso = build "iso";
-  default = uefi;
+  default = firmwareImages.${defaults.boot.firmware};
 }

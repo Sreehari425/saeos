@@ -1,0 +1,25 @@
+[boot]
+firmware = "uefi"
+
+[machine]
+memory = "2G"
+cpus = 1
+kvm = "auto"
+
+[graphics]
+gpu = "virtio"
+display = "sdl,gl=core"
+
+[network]
+device = "e1000"
+
+[storage]
+disk = "target/disk.img"
+size = "4G"
+
+[devices]
+rng = true
+
+[audio]
+backend = ""
+card = "ac97"

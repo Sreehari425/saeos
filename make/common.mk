@@ -2,7 +2,10 @@ RATCONF := cargo run --quiet -p ratconf --
 KERNEL := saeos
 BIOS_TARGET := x86_64-unknown-none
 UEFI_TARGET := x86_64-unknown-uefi
-BOOT ?= uefi
+LAUNCHER := python3 scripts/launch.py
+ifeq ($(origin BOOT),undefined)
+BOOT := $(shell $(LAUNCHER) firmware)
+endif
 check-choice = $(if $(and $(filter 1,$(words $($1))),$(filter $2,$($1))),,$(error $1 must be one of [$2], got '$($1)'))
 
 # Fetch the selection once, after olddefconfig has finished. A Ratconf
@@ -45,8 +48,6 @@ SSHD ?= false
 DEBUG_SSH = $(or $(filter true,$(SSHD)),$(filter saeos.sshd=on,$(CMDLINE)))
 DEBUG_CMDLINE = $(if $(DEBUG_SSH),$(if $(filter saeos.sshd=on,$(CMDLINE)),$(CMDLINE),saeos.sshd=on $(CMDLINE)),$(CMDLINE))
 DEBUG_INITRAMFS = $(if $(DEBUG_SSH),ssh-dev-image,$(INITRAMFS_TARGET))
-DEBUG_RUNNER = $(if $(DEBUG_SSH),bash ./scripts/run-qemu-ssh.sh)
-DEBUG_CPU = $(if $(DEBUG_SSH),$(if $(filter -cpu,$(QEMU_ARGS)),,-cpu $(if $(filter true,$(KVM)),host,max)))
 
 .PHONY: check-std-lock userspace initramfs initramfs-test all bios uefi asm asm-bios asm-uefi symbolize check menuconfig defconfig tinyconfig olddefconfig savedefconfig
 .PHONY: net-test net-peer-test tcp-test prep-sshd ssh-dev-image ssh-test rng-test storage-test storage-bench mkdisk ensure-disk usb-keyboard-test usb-keyboard-iso

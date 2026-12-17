@@ -25,6 +25,7 @@ path = [
     "initramfs/**",
     "kernel/**",
     "rust-toolchain.toml",
+    "runtime.toml",
     "rustfmt.toml",
     "scripts/**",
     "shared/**",
